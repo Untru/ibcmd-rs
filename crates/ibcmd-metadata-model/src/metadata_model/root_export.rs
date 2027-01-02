@@ -1074,11 +1074,11 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     // The header, keyed by the module group, was checked by read_row.
     let head = &parsed.properties_header;
 
-    let compat_26 = stored_compatibility(t)?;
-    let compat_43 = packed(t, 43)?;
     // A physical V67 with a separately stored extension compatibility
     // also projects the reader edition on 8.3.27. Keep promoted tuples
     // and other unmeasured splits outside this exception.
+    let compat_26 = stored_compatibility(t)?;
+    let compat_43 = packed(t, 43)?;
     let split_v67 = promoted.is_none()
         && shape == ConfigurationShape::V67
         && platform.compatibility_packed() == 80327

@@ -1081,7 +1081,9 @@ pub fn compile_target_descriptor(
     };
     // Both 8.5 writers used the same records for every measured main mode.
     let compatibility = context.index.compatibility_version();
+    // Earlier modes never select an 8.5 record in the ordinary writer.
     if let Some((major, minor, patch)) = compatibility
+        && (major, minor, patch) >= (8, 5, 1)
         && [major, minor, patch] > ibcmd_platform::of_xml_dialect(target.xml_version()).release()
     {
         bail!("configuration mode {mode:?} is newer than the target {target:?}");

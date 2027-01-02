@@ -45,12 +45,7 @@ fn source(root: &Path, version: &str, mode: &str, color: &str) {
         );
     write("Configuration.xml", configuration.as_bytes());
     write(ENUM_PATH, status(version, color).as_bytes());
-    let mut report = include_str!(
-        "../fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/seed/Reports/FilterProbeReport.xml"
-    )
-    .replace("version=\"2.20\"", &format!("version=\"{version}\""))
-    .replace("Report.FilterProbeReport.Template.MainSchema", "")
-    .replace("<Template>MainSchema</Template>", "");
+    let mut report = descriptor_source::report(version);
     if version != "2.20" {
         report = report.replace(
             "<DefaultVariantForm/>",

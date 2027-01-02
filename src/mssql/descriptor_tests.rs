@@ -25,9 +25,6 @@ fn tree() -> Result<TestScratch> {
     let configuration = fs::read_to_string(seed.join("Configuration.xml"))?
         .replace("<Catalog>CorpusList</Catalog>", "<Enum>Status</Enum>")
         .replace("<Catalog>FilterProbe</Catalog>", "");
-    let report = fs::read_to_string(seed.join(REPORT_XML))?
-        .replace("Report.FilterProbeReport.Template.MainSchema", "")
-        .replace("<Template>MainSchema</Template>", "");
     for (path, xml) in [
         ("Configuration.xml", configuration),
         (
@@ -35,7 +32,7 @@ fn tree() -> Result<TestScratch> {
             fs::read_to_string(seed.join("Languages/Русский.xml"))?,
         ),
         (ENUM_XML, status("2.20", "")),
-        (REPORT_XML, report),
+        (REPORT_XML, descriptor_source::report("2.20")),
     ] {
         let path = root.join(path);
         fs::create_dir_all(path.parent().unwrap())?;

@@ -1,3 +1,11 @@
+fn report() -> String {
+    include_str!(
+        "../../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/seed/Reports/FilterProbeReport.xml"
+    )
+    .replace("Report.FilterProbeReport.Template.MainSchema", "")
+    .replace("<Template>MainSchema</Template>", "")
+}
+
 #[test]
 fn report_reference_edits_upgrade_only_when_the_field_needs_it() -> anyhow::Result<()> {
     use super::{DescriptorContext, RecordLayout, brace::parse_row, compile_target_descriptor};
@@ -5,11 +13,7 @@ fn report_reference_edits_upgrade_only_when_the_field_needs_it() -> anyhow::Resu
     use std::path::Path;
 
     let path = Path::new("Reports/FilterProbeReport.xml");
-    let xml = include_str!(
-        "../../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/seed/Reports/FilterProbeReport.xml"
-    )
-    .replace("Report.FilterProbeReport.Template.MainSchema", "")
-    .replace("<Template>MainSchema</Template>", "");
+    let xml = report();
     let mut cx = DescriptorContext::standalone("2.20");
     cx.index.compatibility_mode = Some("Version8_3_27".into());
     let old = compile_target_descriptor("Report", path, xml.as_bytes(), &cx, V8_3_27)?;
@@ -46,11 +50,7 @@ fn strict_report_check_uses_the_record_even_after_mode_projection() -> anyhow::R
 
     let dir = Path::new("closed-report-record");
     let path = dir.join("Reports/FilterProbeReport.xml");
-    let xml = include_str!(
-        "../../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/seed/Reports/FilterProbeReport.xml"
-    )
-    .replace("Report.FilterProbeReport.Template.MainSchema", "")
-    .replace("<Template>MainSchema</Template>", "");
+    let xml = report();
     for (version, mode, tag) in [
         ("2.21", "Version8_3_27", "20"),
         ("2.21", "Version8_5_1", "20"),

@@ -32,14 +32,14 @@ fn bootstrap_with_mode(
         .replace("Version8_3_27", mode)
         .replace("<Catalog>CorpusList</Catalog>", "<Enum>Status</Enum>")
         .replace("<Catalog>FilterProbe</Catalog>", "");
-    let report = read("Reports/FilterProbeReport.xml")
-        .replace("Report.FilterProbeReport.Template.MainSchema", "")
-        .replace("<Template>MainSchema</Template>", "");
     let language = "Languages/Русский.xml";
     for (path, xml) in [
         ("Configuration.xml", configuration),
         (language, read(language)),
-        ("Reports/FilterProbeReport.xml", report),
+        (
+            "Reports/FilterProbeReport.xml",
+            descriptor_source::report(version),
+        ),
         ("Enums/Status.xml", status(version, "")),
     ] {
         let path = input.join(path);
@@ -185,6 +185,17 @@ fn fresh_color_survives_while_a_patch_keeps_the_older_layout() -> anyhow::Result
     assert!(export_descriptor("Enum", &retained, &export)?.contains("<Color>auto</Color>"));
 
     context.index.compatibility_mode = Some("Version8_3_28".into());
+    let plain = status("2.21", "");
+    assert_eq!(
+        ibcmd_metadata_model::metadata_model::compile_target_descriptor(
+            "Enum",
+            &path,
+            plain.as_bytes(),
+            &context,
+            ibcmd_format_schema::ProfileId::V8_3_27,
+        )?,
+        compile_descriptor("Enum", &path, plain.as_bytes(), &context)?
+    );
     assert_eq!(
         compile_fresh_descriptor("Enum", &path, xml, &context)?,
         compile_descriptor("Enum", &path, xml, &context)?
