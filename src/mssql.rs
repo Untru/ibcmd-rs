@@ -2609,7 +2609,23 @@ pub(crate) fn compile_dcs_template_body(
 ) -> std::result::Result<Vec<u8>, crate::compiler::bodies::template::TemplateCodecError> {
     match source {
         Some(source) => {
-            let resolver = |name: &str| source.dcs_generated_type_id(name);
+            struct Resolver<'a>(&'a MetadataSourceContext);
+
+            impl ibcmd_xml::DcsStorageTypeResolver for Resolver<'_> {
+                fn generated_type_id(&self, name: &str) -> Option<String> {
+                    self.0.dcs_generated_type_id(name)
+                }
+
+                fn allow_unresolved_type(&self) -> bool {
+                    !self.0.requires_resolved_names()
+                }
+
+                fn allow_literal_style(&self, name: &str) -> bool {
+                    !self.0.requires_resolved_names()
+                        || ibcmd_1c_vocab::style_item::by_name(name).is_some()
+                }
+            }
+            let resolver = Resolver(source);
             // Only the new readable picture spelling needs the full picture
             // index; leave other template compilation independent of that scan.
             let readable_ns = b"http://v8.1c.ru/8.3/xcf/readable";

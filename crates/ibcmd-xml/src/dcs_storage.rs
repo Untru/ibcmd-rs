@@ -143,6 +143,16 @@ const REFERENCE_FAMILIES: [(&str, &str); 12] = [
 /// `CatalogRef.Валюты`, `Characteristic.ВидыСубконто`, `DocumentRef.X`.
 pub trait DcsStorageTypeResolver {
     fn generated_type_id(&self, qualified_name: &str) -> Option<String>;
+
+    /// Standalone conversion can preserve unresolved QNames. A writer
+    /// bound to a published configuration can require physical identities.
+    fn allow_unresolved_type(&self) -> bool {
+        true
+    }
+
+    fn allow_literal_style(&self, _name: &str) -> bool {
+        true
+    }
 }
 
 impl<F> DcsStorageTypeResolver for F
@@ -1769,6 +1779,14 @@ impl Writer<'_> {
                                 .insert(uuid.to_ascii_lowercase(), value_local.to_string());
                             format!("0:{uuid}")
                         } else {
+                            if key_out == "ref"
+                                && value_uri == STYLE
+                                && !self.types.allow_literal_style(value_local)
+                            {
+                                return Err(DcsSchemaTemplateError::Malformed(format!(
+                                    "unresolved DCS style {value_local}"
+                                )));
+                            }
                             declarations.qname(&value_uri, value_local, false)
                         }
                     }
@@ -1824,6 +1842,11 @@ impl Writer<'_> {
                                     .insert(uuid.to_ascii_lowercase(), local.to_string());
                                 format!("0:{uuid}")
                             } else {
+                                if text_uri == STYLE && !self.types.allow_literal_style(local) {
+                                    return Err(DcsSchemaTemplateError::Malformed(format!(
+                                        "unresolved DCS style {local}"
+                                    )));
+                                }
                                 declarations.qname(&text_uri, local, false)
                             }
                         }
@@ -2166,6 +2189,11 @@ impl Writer<'_> {
         }
         let (prefix, local) = split_qname(text.trim());
         let uri = resolve_with(source_scopes, &own, prefix).unwrap_or_default();
+        if uri == CURRENT_CONFIG && local.contains('&') && !self.types.allow_unresolved_type() {
+            return Err(DcsSchemaTemplateError::Malformed(format!(
+                "unresolved DCS type {local}"
+            )));
+        }
         if uri == CURRENT_CONFIG && !local.contains('&') {
             let resolved = if element.local() == "TypeSet" {
                 REFERENCE_FAMILIES
@@ -2185,6 +2213,11 @@ impl Writer<'_> {
                     uuid,
                     spelling,
                 });
+            }
+            if !self.types.allow_unresolved_type() {
+                return Err(DcsSchemaTemplateError::Malformed(format!(
+                    "unresolved DCS type {local}"
+                )));
             }
             return Ok(TypeMember::Literal {
                 element,

@@ -692,3 +692,65 @@ fn sparse_report_form_initializes_the_same_hidden_state_as_a_complete_tree() -> 
     assert_eq!(partial(&sparse, &[form], &before)?[&key], expected[&key]);
     Ok(())
 }
+
+const SCHEMA: &str = "Reports/FilterProbeReport/Templates/MainSchema/Ext/Template.xml";
+
+#[test]
+fn partial_schema_requires_stored_type_and_style_ids() -> Result<()> {
+    let root = fixture()?;
+    let style = "StyleItems/CorpusAccent.xml";
+    fs::create_dir_all(root.join("StyleItems"))?;
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "tests/fixtures/native-evidence/8.3.27.2214/dcs-area-style-item-uuid/seed/StyleItems-CorpusAccent.xml",
+        ),
+        root.join(style),
+    )?;
+    edit(
+        &root,
+        "Configuration.xml",
+        "</ChildObjects>",
+        "<StyleItem>CorpusAccent</StyleItem></ChildObjects>",
+    )?;
+    let before = compile(&root)?;
+    let schema = fs::read_to_string(root.join(SCHEMA))?;
+    let start = schema.find("<valueType>").unwrap();
+    let end = schema.find("</valueType>").unwrap();
+    edit(
+        &root,
+        SCHEMA,
+        &schema[start..end],
+        r#"<valueType>
+                <v8:Type xmlns:d4p1="http://v8.1c.ru/8.1/data/enterprise/current-config">d4p1:CatalogRef.CorpusList</v8:Type>
+            "#,
+    )?;
+    edit(&root, SCHEMA, "web:Red", "style:CorpusAccent")?;
+    let id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"),
+    )?)?
+    .uuid;
+    let key = format!("{id}.0");
+    let complete = partial(&root, &[SCHEMA], &before)?;
+    let plain = crate::module_blob::inflate_raw(&complete[&key])?;
+    let body = String::from_utf8_lossy(&plain);
+    assert!(body.contains("7d8f923c-dc24-4959-840a-6251eafb4fd4"));
+    assert!(body.contains("0:4a9d8536-ff59-4a90-a1cf-646d241dc53c"));
+    let no_style = copy_except(&root, style)?;
+    let sparse = copy_except(&no_style, "Catalogs/CorpusList.xml")?;
+    assert_eq!(partial(&sparse, &[SCHEMA], &before)?[&key], complete[&key]);
+    edit(&sparse, SCHEMA, "CorpusAccent", "UnknownAccent")?;
+    let error = partial(&sparse, &[SCHEMA], &before).unwrap_err();
+    assert!(format!("{error:#}").contains("UnknownAccent"), "{error:#}");
+    edit(
+        &root,
+        SCHEMA,
+        "CatalogRef.CorpusList",
+        "CatalogRef.UnknownCatalog",
+    )?;
+    let error = partial(&root, &[FORM, SCHEMA], &before).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("CatalogRef.UnknownCatalog"),
+        "{error:#}"
+    );
+    Ok(())
+}
