@@ -9,8 +9,9 @@ const DOCTYPE: &str = "\u{feff}<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Tran
 
 fn fixture() -> Result<TestScratch> {
     let root = TestScratch::new("selected-file");
-    let seed = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/native-evidence/8.3.27.2214/form-usual-group-options/seed-plain");
+    let evidence = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/native-evidence/8.3.27.2214/form-usual-group-options");
+    let seed = evidence.join("seed-plain");
     for entry in walkdir::WalkDir::new(&seed) {
         let file = entry?;
         if file.file_type().is_file() {
@@ -19,9 +20,12 @@ fn fixture() -> Result<TestScratch> {
             fs::copy(file.path(), path)?;
         }
     }
-    // Partial requests use the platform's exported form of the seed.
-    edit(&root, FORM, "<ChildItems/>", "")?;
-    edit(&root, FORM, "</MainTable>", "</MainTable><ListSettings/>")?;
+    // Native export replaces the group's empty ChildItems with an ExtendedTooltip
+    // and emits ListSettings. Start edits from that captured layout.
+    let encoded = fs::read_to_string(evidence.join("native-form-plain.xml.b64"))?;
+    let layout =
+        ibcmd_1c_text::decode_base64_mime(&encoded).context("invalid native form fixture")?;
+    fs::write(root.join(FORM), layout)?;
     Ok(root)
 }
 
