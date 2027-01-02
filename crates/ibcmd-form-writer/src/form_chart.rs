@@ -108,13 +108,22 @@ pub(crate) fn encode_form_chart(
     let mut encode = |node: &XmlNode| {
         if let Some(name) = leaf(node)?.trim().strip_prefix("style:") {
             let reference = format!("StyleItem.{name}");
-            if let Some(uuid) = resolve(&reference)? {
-                ensure!(
-                    is_uuid(&uuid) && uuid != NIL_UUID,
-                    "invalid UUID for {reference}"
-                );
-                refs.insert(uuid.clone(), reference);
-                return Ok(format!("{{3,3,{{0,{uuid}}}}}"));
+            match resolve(&reference) {
+                Ok(Some(uuid)) => {
+                    ensure!(
+                        is_uuid(&uuid) && uuid != NIL_UUID,
+                        "invalid UUID for {reference}"
+                    );
+                    refs.insert(uuid.clone(), reference);
+                    return Ok(format!("{{3,3,{{0,{uuid}}}}}"));
+                }
+                // A configuration style shadows the platform colour. Keep
+                // the missing input if neither source knows the name.
+                Err(error) if super::input_not_found(&error) => {
+                    return color(node).map_err(|_| error);
+                }
+                Err(error) => return Err(error),
+                Ok(None) => {}
             }
         }
         color(node)

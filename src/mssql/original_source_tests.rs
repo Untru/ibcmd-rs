@@ -436,6 +436,50 @@ const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 9] = [
     ),
 ];
 
+fn chart_form(xml: &str, color: &str) -> String {
+    let settings = include_str!("../../tests/fixtures/native-evidence/8.3.27.2214/form-chart-series-count/native/zero-series-settings.xml")
+        .replace("<d4p1:bkgColor>#FFFFFF", &format!("<d4p1:bkgColor>{color}"));
+    xml.replace("<Form ", r#"<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:d5p1="http://v8.1c.ru/8.2/data/chart" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#)
+        .replace("</Attribute>", &format!("{settings}</Attribute>"))
+}
+
+#[test]
+fn chart_build_uses_platform_color_only_when_configuration_style_is_absent() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let field = field_form("2.20", "Object", "d5p1:Chart", "");
+    let request = chart_form(&field, "style:FieldBackColor");
+    fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+    let build = || {
+        ibcmd_form_writer::pack_native_form_body_blob_through(
+            request.as_bytes(),
+            None,
+            Some(&fixture.source()),
+            None,
+        )
+    };
+    let body = |blob: &[u8]| -> Result<String> {
+        Ok(String::from_utf8(crate::module_blob::inflate_raw(blob)?)?.replace("\r\n", ""))
+    };
+    assert!(body(&build()?.blob)?.contains("{3,3,{-10}}"));
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        chart_form(&field, "#FFFFFF").as_bytes(),
+        None,
+        None,
+        None,
+    )?;
+    let row = stage_field(&fixture, &stored.blob, Some(&fixture.source()))?;
+    assert!(body(&row)?.contains("{3,3,{-10}}"));
+
+    let file = "StyleItems/FieldBackColor.xml";
+    fixture.write(file, br#"<MetaDataObject><StyleItem uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>FieldBackColor</Name></Properties></StyleItem></MetaDataObject>"#);
+    assert!(body(&build()?.blob)?.contains("{3,3,{0,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa}}"));
+    fixture.write(file, b"<");
+    let error = build().err().context("accepted a damaged style")?;
+    assert!(!error.is::<ibcmd_form_writer::MissingFormInput>());
+    Ok(())
+}
+
 fn field_request(
     fixture: &Fixture,
     version: &str,
@@ -450,12 +494,7 @@ fn field_request(
             fixture.write("Documents/Entry.xml", br#"<MetaDataObject><Document uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Entry</Name></Properties></Document></MetaDataObject>"#);
             xml
         }
-        "StyleItems/ChartInk.xml" => {
-            let settings = include_str!("../../tests/fixtures/native-evidence/8.3.27.2214/form-chart-series-count/native/zero-series-settings.xml")
-                .replace("<d4p1:ttlColor>#FFFFFF", "<d4p1:ttlColor>style:ChartInk");
-            xml.replace("<Form ", r#"<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:d5p1="http://v8.1c.ru/8.2/data/chart" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#)
-                .replace("</Attribute>", &format!("{settings}</Attribute>"))
-        }
+        "StyleItems/ChartInk.xml" => chart_form(&xml, "style:ChartInk"),
         "CommandGroups/Actions.xml" => {
             fixture.write("CommonCommands/Run.xml", br#"<MetaDataObject><CommonCommand uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Run</Name></Properties></CommonCommand></MetaDataObject>"#);
             xml.replace("</Form>", r#"<CommandInterface><NavigationPanel><Item><Command>CommonCommand.Run</Command>
