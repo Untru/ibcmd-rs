@@ -1609,3 +1609,75 @@ fn unknown_main_configuration_preparation_refuses_extension_publication() {
     assert!(!output.exists());
     assert_eq!(fs::read(path).unwrap(), before);
 }
+#[cfg(any(unix, windows))]
+#[test]
+fn extension_import_resolves_only_system_temp() {
+    let scratch = setup("system-temp", "applied");
+    let root = scratch.0.canonicalize().unwrap();
+    let db = root.join("1Cv8.1CD");
+    let before = fs::read(&db).unwrap();
+    let bundle = root.join("bundle");
+    let exported = export_all(&root, &bundle, "8.3.27.2214");
+    assert!(exported.status.success(), "{exported:?}");
+    let name = fs::read_dir(&bundle)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    let real = root.join("private");
+    let alias = root.join("var");
+    fs::create_dir_all(real.join("tmp")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd.exe")
+            .current_dir(&scratch.0)
+            .args(["/d", "/c", "mklink", "/J", "var", "private"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let temp = alias.join("tmp");
+    for named in [true, false] {
+        for explicit in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+            cmd.args(["infobase", "config", "import"]);
+            if named {
+                cmd.arg(format!("--extension={}", name.to_string_lossy()));
+            } else {
+                cmd.arg("all-extensions");
+            }
+            cmd.arg("--platform=8.3.27.2214")
+                .arg(format!("--db-path={}", root.display()));
+            for key in ["TMPDIR", "TEMP", "TMP"] {
+                cmd.env(key, &temp);
+            }
+            if explicit {
+                cmd.arg(format!("--temp={}", temp.display()));
+            }
+            let result = cmd
+                .arg(if named {
+                    bundle.join(&name)
+                } else {
+                    bundle.clone()
+                })
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.success(),
+                !explicit,
+                "named={named}, explicit={explicit}: {result:?}"
+            );
+            if explicit {
+                assert!(
+                    String::from_utf8_lossy(&result.stderr).contains("linked output path"),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(fs::read(&db).unwrap(), before);
+            assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+        }
+    }
+}
