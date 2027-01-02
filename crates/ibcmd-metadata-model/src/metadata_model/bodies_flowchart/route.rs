@@ -416,11 +416,7 @@ pub fn process_flowchart_route(plain: &[u8]) -> Result<ProcessFlowchart> {
         "flowchart item count differs"
     );
     let trailer = count(trailer)?;
-    ensure!(
-        trailer == n || n.checked_add(1) == Some(trailer),
-        "unmeasured flowchart trailing counter"
-    );
-    let mut ids = BTreeSet::new();
+    let mut ids = super::ItemCounter::default();
     let mut point_ids = BTreeSet::new();
     let mut uuids = BTreeSet::new();
     let mut connections = Vec::new();
@@ -447,7 +443,7 @@ pub fn process_flowchart_route(plain: &[u8]) -> Result<ProcessFlowchart> {
                 "unknown flowchart connection version"
             );
             let (id, _) = base(base_record)?;
-            ensure!(ids.insert(id), "duplicate flowchart item number");
+            ensure!(ids.register(id), "duplicate flowchart item number");
             ensure!(
                 num(decorative)? == 0,
                 "unmeasured decorative flowchart connection"
@@ -479,7 +475,7 @@ pub fn process_flowchart_route(plain: &[u8]) -> Result<ProcessFlowchart> {
         let (id, order) = base(base_record)?;
         let uuid = identity(point)?;
         ensure!(
-            ids.insert(id) && point_ids.insert(id) && uuids.insert(uuid),
+            ids.register(id) && point_ids.insert(id) && uuids.insert(uuid),
             "duplicate flowchart point number or UUID"
         );
         let [shape] = list(shape)? else {
@@ -534,6 +530,10 @@ pub fn process_flowchart_route(plain: &[u8]) -> Result<ProcessFlowchart> {
         }
         points.push(RoutePoint { uuid, order });
     }
+    ensure!(
+        ids.accepts(trailer),
+        "unmeasured flowchart trailing counter"
+    );
     ensure!(
         !points.is_empty()
             && connections
