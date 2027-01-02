@@ -26,3 +26,50 @@ fn keep_splices_raw_token_including_empty_module() -> Result<()> {
     }
     Ok(())
 }
+
+const FORM: &[u8] = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+</Form>"#;
+
+#[test]
+fn unchanged_export_skips_compilation_even_for_a_read_only_form() -> Result<()> {
+    let stored = deflate_raw(b"{4,{50,0},\"old\",0}")?;
+    let xml = br#"<Form version="2.20"><Unknown/></Form>"#;
+    let kept = replace_form_body(&stored, xml, FormModule::Keep, None, None, false, |_| {
+        Ok(xml.to_vec())
+    })?;
+    assert_eq!(kept.blob, stored);
+    let changed = replace_form_body(
+        &stored,
+        xml,
+        FormModule::Set(b"new\n"),
+        None,
+        None,
+        false,
+        |_| Ok(xml.to_vec()),
+    )?;
+    assert_eq!(inflate_raw(&changed.blob)?, b"{4,{50,0},\"new\n\",0}");
+    Ok(())
+}
+
+#[test]
+fn replacement_checks_the_final_blob_and_names_a_lost_property() -> Result<()> {
+    let stored = deflate_raw(b"{4,{50,0},\"raw\nmodule\",0}")?;
+    let mut renders = 0;
+    let failed = replace_form_body(&stored, FORM, FormModule::Keep, None, None, false, |blob| {
+        renders += 1;
+        if renders == 2 {
+            assert_eq!(parse_form_body_blob(blob)?.module_text, "raw\nmodule");
+        }
+        Ok(std::str::from_utf8(FORM)?
+            .replace("/>", "><Visible>false</Visible></AutoCommandBar>")
+            .into_bytes())
+    });
+    assert_eq!(renders, 2);
+    let reason = failed.err().context("accepted a changed bar")?.to_string();
+    assert!(
+        reason.contains("AutoCommandBar") && reason.contains("Visible"),
+        "{reason}"
+    );
+    Ok(())
+}
