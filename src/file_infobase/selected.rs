@@ -325,7 +325,7 @@ fn plan_published(
                 &published[&root.configuration_uuid],
             )?,
         )?;
-        let flags = snapshot::constant_flags(&configuration, &published)?;
+        let flags = snapshot::constant_flags(source.selection.files(), &configuration, &published)?;
         let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape_and_v79(
             &configuration,
         )?;
@@ -453,7 +453,7 @@ fn plan_members(
                     )?
                     .blob
                 }
-                "Catalog" | "Document" | "Form" | "Template" | "Recalculation" if partial => {
+                "Catalog" | "Form" | "Template" | "Recalculation" if partial => {
                     if kind == "Catalog" {
                         let retained = retained.context("missing stored Catalog")?;
                         partial::check_catalog_scalars(retained, &xml)
@@ -729,6 +729,7 @@ fn verify_selection(
     let mut warnings = Vec::new();
     let (tree, expected_files) = if let Some(files) = &mut before {
         partial::check_mixed_layouts(source.version, files, &originals)?;
+        partial::project_predefined_renames(files, &originals)?;
         warnings = partial::missing_help_attachments(files, &originals, source.held.baseline());
         files.extend(originals.clone());
         (

@@ -2088,6 +2088,26 @@ pub(crate) mod available {
     }
 }
 
+/// Diagnostics for a failed binding search. Calculated and manual fields
+/// are supported only when the available-field search proves their IDs.
+pub(crate) fn unresolved_fields_reason(form: Option<&str>, attribute: &str) -> &'static str {
+    let Some(settings) = form
+        .and_then(|form| settings_inner(form, attribute).ok())
+        .and_then(|inner| direct_children(inner).ok())
+    else {
+        return "missing or unreadable list settings";
+    };
+    if scalar(&settings, "AutoFillAvailableFields").as_deref() == Some("false") {
+        "AutoFillAvailableFields=false has no measured field mapping"
+    } else if element(&settings, "CalculatedField").is_some() {
+        "cannot establish field IDs with CalculatedField declarations"
+    } else if scalar(&settings, "ManualQuery").as_deref() == Some("true") {
+        "cannot establish the manual query projection and field IDs"
+    } else {
+        "cannot bind automatic fields to the stored table and common attributes"
+    }
+}
+
 pub(crate) fn native_query_fields(
     form: &str,
     attribute: &str,

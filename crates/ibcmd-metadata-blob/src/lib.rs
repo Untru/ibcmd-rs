@@ -722,7 +722,13 @@ impl MetadataSourceContext {
             return source
                 .read_original_path(path)
                 .map(SourceBytes::Shared)
-                .map_err(|error| std::io::Error::other(error.to_string()));
+                .map_err(|error| {
+                    if self.partial_descriptors && is_not_found(&error) {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, error.to_string())
+                    } else {
+                        std::io::Error::other(error.to_string())
+                    }
+                });
         }
         match self.preloaded.0.get(path) {
             Some(bytes) => Ok(SourceBytes::Shared(bytes.clone())),

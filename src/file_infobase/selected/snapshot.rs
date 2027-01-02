@@ -8,14 +8,14 @@ use sha2::{Digest, Sha256};
 struct Snapshot {
     held: Arc<HeldSourceRoot>,
     layout: crate::platform::FormLayout,
-    descriptors: BTreeMap<PathBuf, Arc<Vec<u8>>>,
+    metadata: BTreeMap<PathBuf, Arc<Vec<u8>>>,
     digests: BTreeMap<String, [u8; 32]>,
 }
 
 impl std::fmt::Debug for Snapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Snapshot")
-            .field("descriptors", &self.descriptors.len())
+            .field("metadata", &self.metadata.len())
             .finish()
     }
 }
@@ -41,11 +41,13 @@ impl OriginalSourceTree for Snapshot {
 
     fn read_original_path(&self, path: &Path) -> Result<Arc<Vec<u8>>> {
         let relative = path.strip_prefix(self.canonical_root())?;
-        if is_descriptor_xml(relative.to_str().context("non-Unicode descriptor path")?) {
-            return self.descriptors.get(path).cloned().ok_or_else(|| {
+        if is_descriptor_xml(relative.to_str().context("non-Unicode descriptor path")?)
+            || relative.ends_with("Ext/Predefined.xml")
+        {
+            return self.metadata.get(path).cloned().ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
-                    format!("no published metadata descriptor {}", relative.display()),
+                    format!("no published metadata file {}", relative.display()),
                 )
                 .into()
             });
@@ -67,11 +69,12 @@ pub(super) fn context(
     let mut snapshot = Snapshot {
         held: source.held.clone(),
         layout,
-        descriptors: BTreeMap::new(),
+        metadata: BTreeMap::new(),
         digests: BTreeMap::new(),
     };
     for (path, stored) in before {
-        if !is_descriptor_xml(path) {
+        let descriptor = is_descriptor_xml(path);
+        if !descriptor && !path.ends_with("/Ext/Predefined.xml") {
             continue;
         }
         let xml = if selected.contains(path) {
@@ -79,11 +82,13 @@ pub(super) fn context(
         } else {
             stored.clone()
         };
+        if descriptor {
+            snapshot
+                .digests
+                .insert(path.clone(), Sha256::digest(xml.as_slice()).into());
+        }
         snapshot
-            .digests
-            .insert(path.clone(), Sha256::digest(xml.as_slice()).into());
-        snapshot
-            .descriptors
+            .metadata
             .insert(source.held.canonical_root().join(path), xml);
     }
     ensure!(
@@ -97,9 +102,16 @@ pub(super) fn context(
 }
 
 pub(super) fn constant_flags(
+    selected: &[String],
     configuration: &crate::metadata_model::brace::Brace,
     published: &BTreeMap<String, Arc<Vec<u8>>>,
 ) -> Result<Vec<String>> {
+    if !selected
+        .iter()
+        .any(|path| path.ends_with("/Ext/Form.xml") || path.ends_with("/Ext/Form/Module.bsl"))
+    {
+        return Ok(Vec::new());
+    }
     let mut flags = Vec::new();
     for (kind, id) in crate::metadata_model::export::configuration_objects(configuration)? {
         if kind != "Constant" {

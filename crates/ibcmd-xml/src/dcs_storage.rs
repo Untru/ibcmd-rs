@@ -2238,6 +2238,11 @@ impl Writer<'_> {
                 });
             }
             if !self.types.allow_unresolved_type() {
+                if local.starts_with("DefinedType.") {
+                    return Err(DcsSchemaTemplateError::Malformed(format!(
+                        "cannot preserve DCS type {local}: the exporter retains its TypeId"
+                    )));
+                }
                 return Err(DcsSchemaTemplateError::Malformed(format!(
                     "unresolved DCS type {local}"
                 )));

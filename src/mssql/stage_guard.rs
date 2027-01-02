@@ -935,6 +935,7 @@ impl FileSink for TreeComparer {
                     return Some(Difference::Changed { leaves: vec![loss] });
                 }
                 if matches
+                    || partial_help_doctype_matches(&relative, bytes, source)
                     || (relative.ends_with("/Ext/Template.xml")
                         && ibcmd_xml::dcs_template_source_equivalent(source, bytes))
                 {
@@ -1130,6 +1131,19 @@ enum ContentKind {
     Xml,
     Text,
     Binary,
+}
+
+fn partial_help_doctype_matches(relative: &str, state: &[u8], source: &[u8]) -> bool {
+    let Some((_, page)) = relative.rsplit_once("/Ext/Help/") else {
+        return false;
+    };
+    if page.contains('/') || !page.ends_with(".html") {
+        return false;
+    }
+    let bare = source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source);
+    bare.starts_with(b"<html")
+        && state.ends_with(bare)
+        && crate::mssql_dump::normalize_help_html(source.to_vec(), |_| false) == state
 }
 
 fn content_kind(relative: &str) -> ContentKind {

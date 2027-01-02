@@ -2749,8 +2749,9 @@ fn native_dynamic_list_field_maps(
                 .as_ref()
                 .and_then(|settings| settings.main_table.as_deref())
                 .unwrap_or("manual query");
+            let reason = crate::dynamic_list::unresolved_fields_reason(form_text, &attribute.name);
             return Err(anyhow!(
-                "cannot resolve dynamic list {} for {table}",
+                "cannot resolve dynamic list {} for {table}: {reason}",
                 attribute.name
             ));
         }

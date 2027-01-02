@@ -186,6 +186,14 @@ pub fn predefined_item_id(
     item: &str,
     context: &DescriptorContext,
 ) -> Result<String> {
+    use ibcmd_metadata_blob::MetadataSource;
+    if context.source.requires_resolved_names() {
+        // Partial operations can share a directory but refer to different
+        // generations. A path-keyed disk cache cannot identify the snapshot.
+        return context
+            .source
+            .resolve_predefined_item_id(&format!("{kind}.{name}"), item);
+    }
     let entry = context
         .index
         .objects

@@ -267,6 +267,16 @@ impl Assets<'_> {
         let xml = self
             .input(&layout)
             .with_context(|| format!("rebuilding a form requires {layout} to preserve layout defaults during a module edit"))?;
+        let xml = if self.context.configuration_script_variant()
+            == Some(ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant::Russian)
+            && let Some(completed) = ibcmd_xml::source_defaults::partial_form_defaults(&xml)
+        {
+            let completed = Arc::new(completed);
+            self.originals.insert(layout.clone(), completed.clone());
+            completed
+        } else {
+            xml
+        };
         let document = crate::metadata_model::xml::parse_element_tree(&xml)?;
         let version = self.source.version.as_str();
         ensure!(
@@ -671,6 +681,94 @@ fn command_id(xml: &[u8], name: &str) -> Result<uuid::Uuid> {
 }
 
 type Files = BTreeMap<String, Arc<Vec<u8>>>;
+
+/// A stored reference keeps its UUID across a rename. The unselected
+/// form must still export byte for byte apart from that typed value.
+pub(super) fn project_predefined_renames(before: &mut Files, inputs: &Files) -> Result<()> {
+    fn names(xml: &[u8]) -> Result<BTreeMap<uuid::Uuid, String>> {
+        let document = crate::metadata_model::xml::parse_element_tree(xml)?;
+        let mut ids = BTreeMap::new();
+        let mut unique = BTreeSet::new();
+        let mut stack = vec![&document];
+        while let Some(parent) = stack.pop() {
+            for item in parent.children_named("Item") {
+                if let Some(children) = item.child("ChildItems") {
+                    stack.push(children);
+                }
+                let Some(name) = item.child_text("Name").filter(|name| !name.is_empty()) else {
+                    continue;
+                };
+                let id = uuid::Uuid::parse_str(item.attr("id").context("missing predefined ID")?)?;
+                ensure!(
+                    !id.is_nil()
+                        && unique.insert(name.to_lowercase())
+                        && ids.insert(id, name.to_owned()).is_none(),
+                    "ambiguous predefined item {name}"
+                );
+            }
+        }
+        Ok(ids)
+    }
+    let mut renames = BTreeMap::new();
+    for (path, xml) in inputs {
+        let Some(folder) = path.strip_suffix("/Ext/Predefined.xml") else {
+            continue;
+        };
+        let Some(stored) = before.get(path) else {
+            continue;
+        };
+        let owner = owner_name(&format!("{folder}.xml")).context("unknown predefined owner")?;
+        let requested = names(xml)?;
+        for (id, old) in names(stored)? {
+            if let Some(new) = requested.get(&id)
+                && *new != old
+                && old != "EmptyRef"
+                && new != "EmptyRef"
+            {
+                renames.insert(format!("{owner}.{old}"), format!("{owner}.{new}"));
+            }
+        }
+    }
+    if renames.is_empty() {
+        return Ok(());
+    }
+    for (path, xml) in before {
+        if inputs.contains_key(path) || !path.ends_with("/Ext/Form.xml") {
+            continue;
+        }
+        let content = xml.strip_prefix(b"\xef\xbb\xbf").unwrap_or(xml.as_slice());
+        let offset = xml.len() - content.len();
+        let mut reader = quick_xml::Reader::from_reader(content);
+        let mut replacements = Vec::new();
+        loop {
+            use quick_xml::events::Event;
+            match reader.read_event()? {
+                Event::Start(tag)
+                    if tag
+                        .try_get_attribute("xsi:type")?
+                        .is_some_and(|a| a.value.as_ref() == b"xr:DesignTimeRef") =>
+                {
+                    let start = offset + usize::try_from(reader.buffer_position())?;
+                    let text = reader.read_text(tag.name())?;
+                    if let Some(new) = renames.get(text.as_ref()) {
+                        let range = start..start + text.len();
+                        ensure!(
+                            xml.get(range.clone()) == Some(text.as_bytes()),
+                            "invalid reference range"
+                        );
+                        replacements.push((range, new));
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        for (range, new) in replacements.into_iter().rev() {
+            Arc::make_mut(xml).splice(range, new.bytes());
+        }
+    }
+    Ok(())
+}
 
 struct Before {
     root: PathBuf,

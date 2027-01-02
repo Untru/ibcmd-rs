@@ -86,6 +86,24 @@ fn edit(root: &Path, path: &str, old: &str, new: &str) -> Result<()> {
 }
 
 #[test]
+fn partial_form_accepts_the_measured_empty_group_and_list_defaults() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let expected = partial(&root, &[FORM], &before)?;
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/native-evidence/8.3.27.2214/form-usual-group-options/seed-plain");
+    fs::copy(seed.join(FORM), root.join(FORM))?;
+    let actual = partial(&root, &[FORM], &before)?;
+    let id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join(DESCRIPTOR),
+    )?)?
+    .uuid;
+    let key = format!("{id}.0");
+    assert_eq!(actual[&key], expected[&key]);
+    Ok(())
+}
+
+#[test]
 fn partial_owned_form_rebuilds_both_inputs_but_keeps_the_descriptor() -> Result<()> {
     let root = fixture()?;
     let before = compile(&root)?;
@@ -157,6 +175,25 @@ fn partial_descriptor_imports_its_tree_but_a_help_page_only_updates_help() -> Re
     assert_eq!(whole[&key], by_page[&key]);
     assert!(whole.contains_key(&format!("{owner}.0")));
     Ok(())
+}
+
+#[test]
+fn only_a_form_rebuild_requires_the_constant_census() {
+    let invalid = crate::metadata_model::brace::Brace::num(0);
+    let published = Rows::new();
+    let flags = |path: &str| snapshot::constant_flags(&[path.to_owned()], &invalid, &published);
+    assert!(
+        flags("CommonModules/Helper/Ext/Module.bsl")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        flags("Catalogs/Items/Ext/ObjectModule.bsl")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(flags(FORM).is_err());
+    assert!(flags(MODULE).is_err());
 }
 
 #[test]
@@ -284,6 +321,46 @@ fn sparse_layout_retains_the_active_module() -> Result<()> {
         new,
         crate::module_blob::parse_form_body_blob(&expected[&body])?
     );
+    Ok(())
+}
+
+#[test]
+fn partial_snapshot_resolves_predefined_data_and_absent_help_links() -> Result<()> {
+    use ibcmd_metadata_source::{HelpReference, MetadataSource};
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let mut files = partial::export_before(&before, version)?;
+    let path = "Catalogs/CorpusList/Ext/Predefined.xml";
+    let id = "7c008585-c84d-4335-8284-b4b39a9f7579";
+    let xml =
+        format!(r#"<PredefinedData><Item id="{id}"><Name>Sample</Name></Item></PredefinedData>"#);
+    files.insert(path.into(), Arc::new(xml.as_bytes().to_vec()));
+    let held = Arc::new(HeldSourceRoot::open_compiler_operation(&root)?);
+    let source = SelectedSource {
+        selection: select_native_file(held.canonical_root(), &[FORM.to_owned()], true)?,
+        held,
+        version,
+        partial: true,
+    };
+    let context = snapshot::context(
+        &source,
+        &files,
+        &BTreeSet::new(),
+        crate::platform::FormLayout::V8_3,
+    )?;
+    assert_eq!(
+        context.resolve_predefined_item_id("Catalog.CorpusList", "Sample")?,
+        id
+    );
+    assert!(matches!(
+        context.help_reference("Catalog.Missing")?,
+        HelpReference::Absent
+    ));
+    assert!(matches!(
+        context.help_reference("Catalog.CorpusList")?,
+        HelpReference::Resolved(_)
+    ));
     Ok(())
 }
 
@@ -486,6 +563,37 @@ fn selected_paths_keep_each_owner_and_collapse_overlapping_form_inputs() -> Resu
 }
 
 #[test]
+fn partial_predefined_rename_projects_only_references_with_the_same_id() -> Result<()> {
+    let predefined = "Catalogs/Items/Ext/Predefined.xml";
+    let id = "7c008585-c84d-4335-8284-b4b39a9f7579";
+    let items = |id: &str, name: &str| {
+        Arc::new(
+            format!(
+                r#"<PredefinedData><Item id="{id}"><Name>{name}</Name></Item></PredefinedData>"#
+            )
+            .into_bytes(),
+        )
+    };
+    let form = |name: &str| {
+        Arc::new(format!(r#"{bom}<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Title>Catalog.Items.Old</Title><Value xsi:type="xr:DesignTimeRef">Catalog.Items.{name}</Value></Form>"#, bom = '\u{feff}').into_bytes())
+    };
+    let mut files = BTreeMap::from([
+        (predefined.to_owned(), items(id, "Old")),
+        (FORM.to_owned(), form("Old")),
+    ]);
+    let mut inputs = BTreeMap::from([(
+        predefined.to_owned(),
+        items("11111111-1111-4111-8111-111111111111", "New"),
+    )]);
+    partial::project_predefined_renames(&mut files, &inputs)?;
+    assert_eq!(files[FORM], form("Old"));
+    inputs.insert(predefined.to_owned(), items(id, "New"));
+    partial::project_predefined_renames(&mut files, &inputs)?;
+    assert_eq!(files[FORM], form("New"));
+    Ok(())
+}
+
+#[test]
 fn partial_guard_rejects_an_unrequested_loss_even_outside_the_selected_owner() -> Result<()> {
     let root = fixture()?;
     let before = compile(&root)?;
@@ -647,6 +755,9 @@ fn selecting_a_catalog_includes_its_own_help_row() -> Result<()> {
     assert_ne!(single[&key], *before[&key]);
     let tree = partial(&root, &[owner], &before)?;
     assert_eq!(tree[&key], single[&key]);
+    edit(&root, page, DOCTYPE, "")?;
+    let bare = partial(&root, &[page], &before)?;
+    assert_ne!(bare[&key], *before[&key]);
     Ok(())
 }
 
@@ -677,6 +788,18 @@ fn sparse_list_uses_published_fields_and_configuration() -> Result<()> {
         "<Name>UnselectedField</Name>",
     )?;
     assert_eq!(partial(&root, &[FORM], &before)?[&key], expected[&key]);
+    let disabled = copy_except(&root, "Configuration.xml")?;
+    edit(
+        &disabled,
+        FORM,
+        "<ManualQuery>",
+        "<AutoFillAvailableFields>false</AutoFillAvailableFields><ManualQuery>",
+    )?;
+    let error = partial(&disabled, &[FORM], &before).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("AutoFillAvailableFields=false"),
+        "{error:#}"
+    );
     edit(&root, FORM, "Catalog.CorpusList", "Catalog.NoSuchList")?;
     let error = partial(&root, &[FORM], &before).unwrap_err();
     assert!(format!("{error:#}").contains("NoSuchList"), "{error:#}");
@@ -789,7 +912,20 @@ fn partial_list_reads_common_fields_from_the_same_snapshot_as_the_catalog() -> R
         )?
         .blob)
     };
-    let _with_field = build(&files)?;
+    let layout = std::str::from_utf8(&files[FORM])?.replace("Список.SortKey", "Список.Region");
+    assert!(layout.contains("Список.Region"));
+    files.insert(FORM.into(), Arc::new(layout.into_bytes()));
+    let with_field = String::from_utf8(crate::module_blob::inflate_raw(&build(&files)?)?)?;
+    assert!(
+        with_field
+            .replace("\r\n", "")
+            .split("\"FieldsMapItemName")
+            .skip(1)
+            .any(|pair| {
+                pair.split_once('"')
+                    .is_some_and(|(_, value)| value.starts_with(",{\"S\",\"Region\"}"))
+            })
+    );
     files.remove(attr);
     let error = build(&files).unwrap_err();
     assert!(
@@ -1247,6 +1383,18 @@ fn partial_schema_requires_stored_type_and_style_ids() -> Result<()> {
     let no_style = copy_except(&root, style)?;
     let sparse = copy_except(&no_style, "Catalogs/CorpusList.xml")?;
     assert_eq!(partial(&sparse, &[SCHEMA], &before)?[&key], complete[&key]);
+    let defined = copy_except(&sparse, "Configuration.xml")?;
+    edit(
+        &defined,
+        SCHEMA,
+        "CatalogRef.CorpusList",
+        "DefinedType.Sample",
+    )?;
+    let error = partial(&defined, &[SCHEMA], &before).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("DefinedType.Sample"),
+        "{error:#}"
+    );
     edit(&sparse, SCHEMA, "CorpusAccent", "UnknownAccent")?;
     let error = partial(&sparse, &[SCHEMA], &before).unwrap_err();
     assert!(format!("{error:#}").contains("UnknownAccent"), "{error:#}");
