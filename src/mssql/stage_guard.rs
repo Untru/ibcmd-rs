@@ -958,7 +958,6 @@ impl FileSink for TreeComparer {
                     return Some(Difference::Changed { leaves: vec![loss] });
                 }
                 if matches
-                    || (form && ibcmd_xml::appearance_styles::equivalent(source, bytes))
                     || partial_help_doctype_matches(&relative, bytes, source)
                     || (relative.ends_with("/Ext/Template.xml")
                         && ibcmd_xml::dcs_template_source_equivalent(source, bytes))
@@ -1283,14 +1282,11 @@ fn stored_form_import_equal(
     source: &[u8],
     warning: &mut Option<String>,
 ) -> bool {
-    ibcmd_xml::stored_form_equal(state, source)
-        || import_xml_matches(
-            relative,
-            state,
-            source,
-            warning,
-            ibcmd_xml::stored_form_equal,
-        )
+    fn matches(state: &[u8], source: &[u8]) -> bool {
+        ibcmd_xml::stored_form_equal(state, source)
+            || ibcmd_xml::appearance_styles::equivalent(state, source)
+    }
+    matches(state, source) || import_xml_matches(relative, state, source, warning, matches)
 }
 
 fn stored_form_difference(relative: &str, state: &[u8], source: &[u8]) -> Difference {
@@ -2288,15 +2284,55 @@ mod tests {
         target.finish()
     }
 
+    fn compare_partial_form(source: &str, back: &str) -> Result<Compared> {
+        let path = "CommonForms/Item/Ext/Form.xml";
+        let (_root, mut target) = comparer(&[(path, source.as_bytes())], &[]);
+        target.partial_inputs = Some(HashSet::from([path.to_owned()]));
+        produce(&target, path, back.as_bytes());
+        target.finish()
+    }
+
+    #[test]
+    fn stored_and_partial_forms_resolve_typed_style_aliases() -> Result<()> {
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"
+            xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xmlns:v8ui="http://v8.1c.ru/8.1/data/ui"
+            xmlns:p="http://v8.1c.ru/8.1/data/ui/style">
+            <Attributes><ConditionalAppearance>
+            <dcscor:value xsi:type="v8ui:Color">p:Accent</dcscor:value>
+            <dcscor:value xsi:type="v8ui:Font" ref="p:Caption"/>
+            </ConditionalAppearance></Attributes></Form>"#;
+        let back = source
+            .replace("xmlns:p=", "xmlns:style=")
+            .replace(">p:", ">style:")
+            .replace("ref=\"p:", "ref=\"style:");
+        for compare in [compare_stored_form, compare_partial_form] {
+            assert!(compare(source, &back)?.differences.is_empty());
+            for changed in ["Caption", "Accent", "/ui/style"] {
+                let result = compare(source, &back.replace(changed, "Other"))?;
+                assert_eq!(result.differences.len(), 1, "{changed}");
+            }
+        }
+        let input = source.replace(
+            "</Form>",
+            "<Events><Event name='OnOpen'>Old</Event><Event name='OnOpen'>Open</Event></Events></Form>",
+        );
+        let output = back.replace(
+            "</Form>",
+            "<Events><Event name='OnOpen'>Open</Event></Events></Form>",
+        );
+        let stored = compare_stored_form(&input, &output)?;
+        assert!(stored.differences.is_empty());
+        assert!(stored.warnings.join("\n").contains("Old"));
+        let partial = compare_partial_form(&input, &output)?;
+        assert!(matches!(&partial.differences[0].difference,
+            Difference::Changed { leaves } if leaves.iter().any(|leaf| leaf.contains("Old"))));
+        Ok(())
+    }
+
     #[test]
     fn partial_and_stored_forms_share_property_order_before_and_after_rewrites() -> Result<()> {
-        const PATH: &str = "CommonForms/Item/Ext/Form.xml";
-        fn partial(source: &str, back: &str) -> Result<Compared> {
-            let (_root, mut target) = comparer(&[(PATH, source.as_bytes())], &[]);
-            target.partial_inputs = Some(HashSet::from([PATH.to_owned()]));
-            produce(&target, PATH, back.as_bytes());
-            target.finish()
-        }
         let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Button name="Run" id="1"><Title> Run </Title><Enabled>true</Enabled></Button><InputField name="Cell" id="2"/></ChildItems></Form>"#;
         let back = source.replace(
             "<Title> Run </Title><Enabled>true</Enabled>",
@@ -2308,7 +2344,7 @@ mod tests {
         let moved = back
             .replace(field, "")
             .replace("<ChildItems>", &format!("<ChildItems>{field}"));
-        for compare in [compare_stored_form, partial] {
+        for compare in [compare_stored_form, compare_partial_form] {
             assert!(compare(source, &back)?.differences.is_empty());
             assert!(compare(&automatic, &back)?.differences.is_empty());
             for changed in [
@@ -2332,7 +2368,7 @@ mod tests {
         let stored = compare_stored_form(&input, &output)?;
         assert!(stored.differences.is_empty());
         assert!(stored.warnings.join("\n").contains("Old"));
-        let refused = partial(&input, &output)?;
+        let refused = compare_partial_form(&input, &output)?;
         assert!(matches!(&refused.differences[0].difference,
             Difference::Changed { leaves } if leaves.iter().any(|leaf| leaf.contains("Old"))));
         Ok(())
