@@ -550,8 +550,8 @@ pub(crate) fn compile_descriptor_with_reference(
     let mut headers = BTreeMap::new();
     collect_headers(original, context, &inherited, &mut headers)?;
     let mut row = crate::metadata_model::compile_object(&object, context)?;
-    if kind == ibcmd_format_schema::functional_options_parameter::KIND && is_adopted(original) {
-        count_adopted_parameter_use(&mut row)?;
+    if kind == ibcmd_format_schema::functional_options_parameter::KIND {
+        check_parameter_use(&mut row, is_adopted(original))?;
     }
     if kind == "Configuration" {
         let module = original
@@ -572,9 +572,9 @@ pub(crate) fn compile_descriptor_with_reference(
     Ok((serialize_row(&row), warnings))
 }
 
-// The ordinary compact encoder emits {0} for an empty Use. The extension
-// reader on all three profiles consumes a count even when there are no IDs.
-fn count_adopted_parameter_use(row: &mut Brace) -> Result<()> {
+// The ordinary compact encoder emits {0} for an empty Use. Only an adopted
+// parameter can omit the IDs in an extension, with an explicit zero count.
+fn check_parameter_use(row: &mut Brace, adopted: bool) -> Result<()> {
     use ibcmd_format_schema::{SlotAccounting, functional_options_parameter as parameter};
 
     let Some([_, Brace::List(fields), _]) = row.as_list_mut().map(Vec::as_mut_slice) else {
@@ -588,7 +588,12 @@ fn count_adopted_parameter_use(row: &mut Brace) -> Result<()> {
         .find(|(slot, _)| **slot == SlotAccounting::Field(parameter::F_USE))
         .and_then(|(_, field)| field.as_list_mut())
         .context("missing FunctionalOptionsParameter.Use list")?;
-    if matches!(list.as_slice(), [tag] if tag.as_atom() == Some("0")) {
+    let compact = matches!(list.as_slice(), [tag] if tag.as_atom() == Some("0"));
+    let counted = matches!(list.as_slice(), [tag, count] if tag.as_atom() == Some("0") && count.as_atom() == Some("0"));
+    if !adopted && (compact || counted) {
+        bail!("own FunctionalOptionsParameter.Use requires a reference");
+    }
+    if compact {
         list.push(Brace::num(0));
     }
     Ok(())
@@ -2391,6 +2396,25 @@ mod tests {
         assert_eq!(auto_payload[0].as_atom(), Some("5"));
         assert_eq!(auto_payload[3].as_atom(), Some("3"));
         Ok(())
+    }
+
+    #[test]
+    fn own_parameter_rejects_empty_use_in_an_extension() {
+        for version in ["2.20", "2.21", "2.22"] {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><FunctionalOptionsParameter uuid="00000000-0000-0000-0000-000000000007">
+                <Properties><Name>Scope</Name><Synonym/><Comment/><Use/></Properties>
+                </FunctionalOptionsParameter></MetaDataObject>"#
+            );
+            let err = compile_descriptor(
+                "FunctionalOptionsParameter",
+                Path::new("FunctionalOptionsParameters/Scope.xml"),
+                xml.as_bytes(),
+                &DescriptorContext::standalone(version),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("FunctionalOptionsParameter.Use"));
+        }
     }
 
     #[test]

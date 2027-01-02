@@ -125,7 +125,8 @@ mod file_infobase;
 mod postgres_infobase;
 #[doc(hidden)]
 pub use file_infobase::{
-    FileInfobaseConfig, file_extension_base_provider, file_infobase_config, file_infobase_effective,
+    FileInfobaseConfig, file_extension_base_from_rows, file_extension_base_provider,
+    file_infobase_config, file_infobase_effective,
 };
 pub use postgres_infobase::{
     PostgresExportSnapshot, PostgresExtensionPropertyWriter, PostgresExtensionStageScope,

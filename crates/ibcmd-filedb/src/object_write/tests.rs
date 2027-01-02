@@ -698,6 +698,83 @@ fn synthetic_object(images: &mut Vec<Row>, kind: &str, code: &str, body: &[u8]) 
 }
 
 #[test]
+fn zone_projection_checks_the_generation_and_all_three_leaves() {
+    for fault in [
+        "valid", "kind", "parent", "tree", "dbnames", "dbschema", "metadata",
+    ] {
+        let path = fixture();
+        let head = database_head(&path);
+        let mut session = open_for_write(&path).unwrap();
+        let mut images = session.rows(BLOBS).unwrap();
+        let mut generations = session.rows(GENERATIONS).unwrap();
+        let mut refs = session.rows(REFS).unwrap();
+        let db = generations.iter().find(|row| row[3] == head).unwrap();
+        let Cell::Binary(id) = &db[0] else {
+            panic!("missing db GENID")
+        };
+        let published = hex(id.as_slice().try_into().unwrap());
+        let metadata = format!("\u{feff}{{1,\"{published}\",\r\n{{0}}\r\n}}");
+        let mut dirs = Vec::new();
+        for (name, file, value) in [
+            ("dbnames", "100600 DBNames", "\u{feff}{0,\r\n{0}\r\n}"),
+            ("dbschema", "100600 data", "\u{feff}{0,\r\n{0},0}"),
+            ("metadata", "100600 data", metadata.as_str()),
+        ] {
+            let body = if fault == name { "invalid" } else { value };
+            let blob = synthetic_object(&mut images, "blob", "3", body.as_bytes());
+            let dir = synthetic_object(&mut images, "tree", "2", &entries(&[(file, blob)]));
+            dirs.extend(entries(&[(&format!("40000 {name}"), dir)]));
+        }
+        if fault == "tree" {
+            dirs.extend(entries(&[("40000 unknown", [9; 20])]));
+        }
+        let root = synthetic_object(&mut images, "tree", "2", &dirs);
+        let commit = format!(
+            "tree {}\nauthor  <> 0 +0000\ncommitter  <> 0 +0000\nencoding utf-8\n\n",
+            hex(&root)
+        );
+        let zone = synthetic_object(&mut images, "commit", "1", commit.as_bytes());
+        // The template already holds some of the empty objects.
+        let mut seen = std::collections::BTreeSet::new();
+        images.retain(|row| matches!(&row[0], Cell::Binary(id) if seen.insert(id.clone())));
+        let oid = Cell::Binary(zone.to_vec());
+        generations.push(vec![
+            Cell::Binary(root.to_vec()),
+            Cell::Binary(vec![u8::from(fault == "parent"); 20]),
+            Cell::Number(if fault == "kind" { "3" } else { "5" }.into()),
+            oid.clone(),
+        ]);
+        for name in ["zone:head:1".into(), format!("zone:tag:{published}")] {
+            refs.push(vec![Cell::String(name), oid.clone()]);
+        }
+        session
+            .mutate(&[
+                Mutation::Rows {
+                    table: BLOBS,
+                    rows: &images,
+                },
+                Mutation::Rows {
+                    table: GENERATIONS,
+                    rows: &generations,
+                },
+                Mutation::Rows {
+                    table: REFS,
+                    rows: &refs,
+                },
+            ])
+            .unwrap();
+        let mut db = FileDb::open(&path).unwrap();
+        assert!(db.object_base_descriptors().is_err());
+        let result = db.object_zone_descriptors();
+        if fault == "valid" {
+            assert!(result.unwrap().is_some());
+        } else {
+            assert!(result.is_err(), "{fault}");
+        }
+    }
+}
+
+#[test]
 fn applied_object_base_keeps_old_rows_and_the_reset_marker() {
     let path = fixture();
     let prepared = open_for_write(&path)

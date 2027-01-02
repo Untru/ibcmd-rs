@@ -312,6 +312,22 @@ pub fn mssql_active_extension_base_provider(
     census.finish()
 }
 
+fn verify_length_class(plain: &[u8], id: &str, expected: &str) -> Result<()> {
+    use ibcmd_metadata_model::metadata_model::export::names::visit_root_members;
+    let root = ibcmd_restructure::brace::parse_row(plain)?;
+    let mut declarations = Vec::new();
+    visit_root_members(&root, &mut |kind, uuid| {
+        if uuid.eq_ignore_ascii_case(id) {
+            declarations.push(kind);
+        }
+    });
+    ensure!(
+        declarations == [expected],
+        "ambiguous or wrong File length contributor class"
+    );
+    Ok(())
+}
+
 /// A forward-only identity in the length service belongs to the adopted
 /// catalog's predefined data. Never infer this from equal UUIDs alone.
 #[doc(hidden)]
@@ -321,6 +337,12 @@ pub fn verify_file_length_owner(
 ) -> Result<()> {
     use ibcmd_metadata_model::metadata_model::export::names::predefined_suffix;
     let adopted = owner.adopted.to_string();
+    let info = rows.get("configinfo").context("missing File manifest")?;
+    let manifest = crate::mssql_dump::cas::CasManifest::decode_source(info)?;
+    let configuration = rows
+        .get(&manifest.identity().configuration_id.to_string())
+        .context("missing File extension root")?;
+    verify_length_class(&inflate_complete_row(configuration)?, &adopted, owner.class)?;
     let descriptor = rows
         .get(&adopted)
         .context("missing File length contributor")?;
@@ -381,6 +403,18 @@ fn verify_predefined_identities(text: &str, expected: &BTreeSet<uuid::Uuid>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn length_contributor_must_appear_once_in_its_metadata_class() -> Result<()> {
+        use ibcmd_format_schema::configuration_root::{CATALOG_CLASS_ID, DOCUMENT_CLASS_ID};
+        let id = uuid::Uuid::from_u128(17).to_string();
+        let root = format!("{{{CATALOG_CLASS_ID},1,{id}}}");
+        verify_length_class(root.as_bytes(), &id, "Catalog")?;
+        assert!(verify_length_class(root.as_bytes(), &id, "Document").is_err());
+        let mixed = format!("{{{root},{{{DOCUMENT_CLASS_ID},1,{id}}}}}");
+        assert!(verify_length_class(mixed.as_bytes(), &id, "Catalog").is_err());
+        Ok(())
+    }
 
     #[test]
     fn forward_only_identity_requires_the_catalogs_adopted_predefined_item() -> Result<()> {

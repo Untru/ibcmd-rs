@@ -1,4 +1,6 @@
 //! Read-only named extension export from one locked file infobase.
+mod interrupted;
+
 use crate::{
     dropin::{
         extension_bundle::{ExtensionBundleReport, write_bundle},
@@ -277,14 +279,21 @@ fn capture_named_27(
     if registry.iter().any(|row| !ids.insert(row.physical_id)) {
         bail!("duplicate physical extension registry identity");
     }
-    // A pending main configuration can change the base-reference indexes.
-    // Its interaction with extension preparation has not been measured.
     let pending = match db.object_pending()? {
-        Some((pending, _)) => pending,
-        None => !read_rows(db, "CONFIGSAVE")?.is_empty(),
+        Some((true, _)) => {
+            bail!("prepared main configuration is not supported for file extension export")
+        }
+        Some((false, _)) => None,
+        None => {
+            let saved = read_rows(db, "CONFIGSAVE")?;
+            (!saved.is_empty()).then_some(saved)
+        }
     };
-    if pending {
-        bail!("prepared main configuration is not supported for file extension export");
+    if pending.is_some() {
+        ensure!(
+            registry.len() == 1 && db.config_headers("CONFIGCASSAVE")?.is_empty(),
+            "prepared main configuration with multiple or staged extensions"
+        );
     }
     ensure!(
         !selected.used_in_distributed_infobase,
@@ -365,7 +374,10 @@ fn capture_named_27(
         root
     };
     let image = resolve_file_cas_image(root, active.into_values().collect())?;
-    let base = crate::mssql_dump::file_extension_base_provider(db, version)?;
+    let base = match pending {
+        Some(saved) => interrupted::base(db, saved, &image)?,
+        None => crate::mssql_dump::file_extension_base_provider(db, version)?,
+    };
     Ok((image, base))
 }
 

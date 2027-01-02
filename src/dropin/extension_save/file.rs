@@ -101,7 +101,7 @@ pub(super) fn capture_classic_export(
     }
     let root = selected_digest(&registry_entries(db)?, name)?;
     let archive = capture_graph(db, root, requested)?;
-    schemas.verify_archive(&archive)?;
+    schemas.verify_archive(db, &archive)?;
     Ok(archive)
 }
 
@@ -131,7 +131,7 @@ pub(super) fn capture_object_export(
         let root = selected_digest(&registry_entries(db)?, name)?;
         let headers = db.config_headers("CONFIGCAS")?;
         let archive = read_file_archive_for(db, &headers, root, requested, true)?;
-        schemas.verify_archive(&archive)?;
+        schemas.verify_archive(db, &archive)?;
         archive
     } else {
         stage::capture(db, name, requested, Version::V2_22, &schemas)?
@@ -261,8 +261,26 @@ struct FileSchemas {
 }
 
 impl FileSchemas {
-    fn verify_archive(&self, archive: &ActiveArchive) -> Result<()> {
+    fn verify_archive(&self, db: &mut FileDb, archive: &ActiveArchive) -> Result<()> {
         if let Some(owner) = &self.lengths {
+            let bytes = if archive.version == Version::V2_22 {
+                db.object_zone_db_names()?
+            } else {
+                let names = BTreeSet::from(["DBNames".to_owned()]);
+                let rows = db.config_rows_named("PARAMS", &names)?;
+                let [row] = rows.as_slice() else {
+                    bail!("expected one main File DBNames")
+                };
+                ensure!(
+                    row.file_name == "DBNames"
+                        && row.part_no == 0
+                        && row.attributes == 0
+                        && row.data_size == u64::try_from(row.binary.len())?,
+                    "unclassified main DBNames framing"
+                );
+                ibcmd_restructure::configuration_service::inflate_complete_row(&row.binary)?
+            };
+            owner.verify_base(&ibcmd_restructure::names::DbNames::parse_strict(&bytes)?)?;
             crate::mssql_dump::extension::verify_file_length_owner(&archive.rows, owner)?;
         }
         Ok(())
@@ -513,7 +531,15 @@ fn length_services_bind_the_base_mapping_owner_and_published_width() -> Result<(
     ];
     let table = r#"{"Document59","N",59,"",{1,{"Number",0,{1,{"S",2147483660,0,"",0}},"",0}},{0},{0},1,"R",{0},{0},"",0,0"#;
     let schema = DbSchema::parse_strict(format!("{{0,{{1,{table}}}}}}}").as_bytes())?;
-    assert!(require_services(&rows, id, Some(&schema))?.is_some());
+    let binding =
+        require_services(&rows, id, Some(&schema))?.context("missing document service")?;
+    let book = |class: &str| {
+        ibcmd_restructure::names::DbNames::parse_strict(
+            format!(r#"{{59,{{1,{{{base},"{class}",59}}}}}}"#).as_bytes(),
+        )
+    };
+    binding.verify_base(&book("Document")?)?;
+    assert!(binding.verify_base(&book("Reference")?).is_err());
     assert!(require_services(&rows, id, None).is_err());
     let serial = DbSchema::parse_strict(format!("{{0,{{1,{table},{{0}}}}}},1}}").as_bytes())?;
     assert!(require_services(&rows, id, Some(&serial)).is_err());

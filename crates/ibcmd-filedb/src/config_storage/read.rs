@@ -74,6 +74,30 @@ impl FileDb {
         self.read_objects(ConfigHead::Database, Payload::ZoneDescriptors)
     }
 
+    /// Read the applied main allocation book for a structural extension.
+    /// PARAMS retains the initial book and the zone has its own empty one.
+    pub fn object_zone_db_names(&mut self) -> Result<Vec<u8>> {
+        if self.configuration_storage()? != ConfigStorage::Objects {
+            return Err(corrupt("no object storage for extension zone"));
+        }
+        let (_, db) = refs(&mut self.pager, &self.tables, true)?;
+        let row = by_oid(&mut self.pager, &self.tables[GENERATIONS], &db)?;
+        if number(&row, "KIND")? != 3 {
+            return Err(corrupt("DBNames requires an applied generation"));
+        }
+        let root = oid(&row, "GENID")?;
+        let blobs = &self.tables[BLOBS];
+        let bytes = super::object(&mut self.pager, blobs, &root, "tree")?;
+        let folder = entry(&tree(&bytes)?, "dbnames", true)?;
+        let bytes = super::object(&mut self.pager, blobs, &folder, "tree")?;
+        let files = tree(&bytes)?;
+        if files.len() != 1 {
+            return Err(corrupt("unexpected applied DBNames tree"));
+        }
+        let book = entry(&files, "DBNames", false)?;
+        super::object(&mut self.pager, blobs, &book, "blob")
+    }
+
     /// Compare heads and count only the main inventory when they differ.
     /// An empty store may hide a classic stage until the first apply.
     pub fn object_pending(&mut self) -> Result<Option<(bool, usize)>> {

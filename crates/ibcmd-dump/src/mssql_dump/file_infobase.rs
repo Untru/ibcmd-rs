@@ -439,6 +439,15 @@ pub fn file_extension_base_provider(
             .map_err(read_error)?;
         file_infobase_config(rows)?.published
     };
+    file_extension_base_from_rows(published, version)
+}
+
+/// The applied descriptor set after the extension reader checked a pending apply.
+#[doc(hidden)]
+pub fn file_extension_base_from_rows(
+    published: BTreeMap<String, Vec<u8>>,
+    version: crate::legacy_version::InfobaseConfigSourceVersion,
+) -> Result<super::extension::BaseIndexProvider> {
     let rows = published
         .into_iter()
         .filter(|(name, _)| !name.contains('.'))

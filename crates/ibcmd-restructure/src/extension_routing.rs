@@ -94,6 +94,31 @@ pub struct FileLengthOwner {
     pub base: Uuid,
     pub class: &'static str,
     pub predefined: BTreeSet<Uuid>,
+    table: u64,
+    catalog_info: Option<u64>,
+}
+
+impl FileLengthOwner {
+    /// Both catalog tables must belong to the same UUID in the applied main
+    /// DBNames. A reciprocal adoption alone says nothing about its class.
+    pub fn verify_base(&self, book: &crate::names::DbNames) -> Result<()> {
+        let ledger = book.structural_allocation_ledger()?;
+        let base = self.base.to_string();
+        let owns = |number, kind: &str| {
+            ledger
+                .get(&number)
+                .is_some_and(|entry| entry.uuid.eq_ignore_ascii_case(&base) && entry.kind == kind)
+        };
+        let valid = match (self.class, self.catalog_info) {
+            ("Catalog", Some(info)) => owns(self.table, "Reference") && owns(info, "RefSInf"),
+            ("Document", None) => owns(self.table, "Document"),
+            _ => false,
+        };
+        if !valid {
+            bail!("File length service disagrees with applied DBNames");
+        }
+        Ok(())
+    }
 }
 
 impl IdentityMap {
@@ -226,9 +251,10 @@ impl IdentityMap {
             bail!("inconsistent File length contributor");
         }
         parse_id(correlation)?;
-        let (table, class, family, collections, names) = match schema.tables() {
+        let (table, catalog_info, class, family, collections, names) = match schema.tables() {
             [document] => (
                 TableView::new(document)?,
+                None,
                 "Document",
                 "Document",
                 DocumentLayout::COLLECTIONS,
@@ -241,6 +267,7 @@ impl IdentityMap {
                 }
                 (
                     TableView::new(catalog)?,
+                    Some(info.number()?),
                     "Catalog",
                     "Reference",
                     CatalogueLayout::COLLECTIONS,
@@ -292,6 +319,8 @@ impl IdentityMap {
             base,
             class,
             predefined,
+            table: table.number()?,
+            catalog_info,
         })
     }
 
@@ -1000,6 +1029,20 @@ mod tests {
         let binding = check(&bytes, delta)?;
         assert_eq!(binding.adopted, adopted);
         assert_eq!(binding.predefined, BTreeSet::from([item]));
+        let mut book = crate::names::DbNames::parse_strict(
+            format!(r#"{{77,{{2,{{{base},"Reference",56}},{{{base},"RefSInf",77}}}}}}"#).as_bytes(),
+        )?;
+        binding.verify_base(&book)?;
+        for index in [0, 1] {
+            let mut foreign = book.clone();
+            foreign.entries[index].uuid = item.to_string();
+            assert!(binding.verify_base(&foreign).is_err());
+        }
+        book.entries[0].kind = "Document".into();
+        assert!(binding.verify_base(&book).is_err());
+        book.entries[0].kind = "Reference".into();
+        book.entries[0].number = 55;
+        assert!(binding.verify_base(&book).is_err());
         for pair in [(adopted, adopted), (base, base), (item, Uuid::from_u128(8))] {
             assert!(check(&mapping(&[(adopted, base), pair], &reverse), delta).is_err());
         }
