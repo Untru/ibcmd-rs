@@ -6440,6 +6440,35 @@ fn load_cf_without_native(case: &Path, db: &Path, cf: &Path, platform: &str) -> 
 }
 
 #[test]
+fn staged_8327_forms_match_native_854_without_resaving() {
+    use crate::coverage_corpus::{assert_legacy_forms_854, decode_base64, read_tree};
+
+    let case = scratch("legacy-forms-854");
+    let cf = case.join("source.cf");
+    let set = fixtures().join("../1c-fixtures/coverage/8.3.27.2214/corpus-managed-forms");
+    fs::write(
+        &cf,
+        decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+    )
+    .unwrap();
+    let db = infobase(&case, "empty");
+    ok(&load_cf_without_native(&case, &db, &cf, "8.3.27.2214"));
+    let out = case.join("export");
+    ok(&cf_source_command(
+        &case,
+        &[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(&db),
+            "--platform=8.5.4.2145".into(),
+            out.as_os_str().to_owned(),
+        ],
+    ));
+    assert_legacy_forms_854(&read_tree(&out));
+}
+
+#[test]
 fn ordinary_cf_load_stages_the_one_uncounted_body_in_pinned_form_archives() {
     use crate::coverage_corpus::{decode_base64, read_tree};
     use ibcmd_restructure::{

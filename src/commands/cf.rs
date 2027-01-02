@@ -1827,23 +1827,19 @@ fn export_with_locks(
     let mut export = export;
     // A failed row can still have useful output, but it can never authorize
     // withdrawing the previous tree. An update requires a supported root.
+    let unaccounted = export.storage.entries.iter().any(|row| row.unaccounted());
+    let partial = export.storage.failed > 0 || unaccounted;
     let keep_existing = if let Some(stage) = &mut overwrite {
-        export.storage.failed > 0 && !stage.restrict_to_empty().map_err(export_error)?
+        partial && !stage.restrict_to_empty().map_err(export_error)?
     } else {
-        aside.is_some() && export.storage.failed > 0
+        aside.is_some() && partial
     };
     let missing_root = if is_external || (!args.update && export.has_diagnostic_configuration()) {
         None
     } else {
         export.missing_configuration_reason().map(str::to_owned)
     };
-    if keep_existing
-        || (args.fail_on_opaque && (export.storage.opaque > 0 || export.storage.failed > 0))
-        || missing_root.is_some()
-    {
-        // Full update exports are still isolated here: neither the original
-        // tree nor its index has changed. Keep every per-entry reason in the
-        // report even when the rejected temporary export is removed.
+    if partial || (args.fail_on_opaque && export.storage.opaque > 0) || missing_root.is_some() {
         export.output_dir = args.output_dir.clone();
         let mut errors = Vec::new();
         if let Some(message) = missing_root {
@@ -1853,14 +1849,33 @@ fn export_with_locks(
                 format!("{message}{recovery}. See export.storage.entries for names and reasons"),
             ));
         }
-        if args.fail_on_opaque && export.storage.opaque > 0 {
-            errors.push(diagnostic(
-                "opaque_export_refused",
-                format!(
-                    "--fail-on-opaque refused {} opaque CF storage entries; see export.storage.entries for names and reasons; no index was published",
-                    export.storage.opaque
-                ),
-            ));
+        // Only a non-strict diagnostic render with a root may populate an
+        // empty destination. The restricted stage rechecks it at publication.
+        if !keep_existing
+            && !args.fail_on_opaque
+            && errors.is_empty()
+            && let Some(stage) = overwrite
+        {
+            stage.publish().map_err(export_error)?;
+        }
+        if (args.fail_on_opaque && export.storage.opaque > 0) || unaccounted {
+            let mut message = format!("{} opaque CF storage entries", export.storage.opaque);
+            if unaccounted {
+                let names = export
+                    .storage
+                    .entries
+                    .iter()
+                    .filter(|row| row.unaccounted())
+                    .map(|row| row.logical_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                message.push_str(&format!(". Missing source files for {names}"));
+            }
+            message.push_str(". See export.storage.entries for reasons. No index was published");
+            if keep_existing {
+                message.push_str(&format!(". {}", crate::update::KEPT_EXPORT));
+            }
+            errors.push(diagnostic("opaque_export_refused", message));
         }
         if export.storage.failed > 0 {
             let message = if keep_existing {
@@ -1916,11 +1931,8 @@ fn export_with_locks(
     } else {
         &target
     };
-    // An overwrite publishes its index with the staged data. A partial
-    // result accepted without --fail-on-opaque cannot certify a later no-op.
-    let failed = export.storage.failed;
+    // Only a successful export publishes its index with the staged data.
     if write_index
-        && failed == 0
         && let Err(source) = crate::load::write_tree_index(
             index_root,
             &args.input,
@@ -1950,11 +1962,11 @@ fn export_with_locks(
             format!("{source:#}"),
         ));
     }
-    let mut report = CfExportReport {
+    let report = CfExportReport {
         warnings: Vec::new(),
         schema_version: REPORT_SCHEMA_VERSION,
         command: "export",
-        ok: failed == 0,
+        ok: true,
         input: display_path(&args.input),
         output_dir: display_path(&args.output_dir),
         source_version: args.source_version.as_str(),
@@ -1963,15 +1975,6 @@ fn export_with_locks(
         update,
         errors: Vec::new(),
     };
-    if failed > 0 {
-        report.errors.push(diagnostic(
-            "entry_export_failed",
-            format!("{failed} CF storage entries could not be exported"),
-        ));
-        return Err(CfCommandError {
-            report: Box::new(CfCommandReport::Export(report)),
-        });
-    }
     Ok(CfCommandReport::Export(report))
 }
 

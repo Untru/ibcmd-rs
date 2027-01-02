@@ -9,6 +9,71 @@ pub const COMMON_FORM_KIND: &str = "CommonForm";
 /// DefaultLanguage reference within the Configuration properties tuple.
 pub const DEFAULT_LANGUAGE_SLOT: usize = 10;
 
+/// Detect a multi-supplier header even if the remaining records are unknown.
+pub fn has_multiple_suppliers(fields: &[&str]) -> bool {
+    matches!(fields, ["6", _, count, ..] if count.parse::<usize>().is_ok_and(|n| n > 1))
+}
+
+/// Supplier identities and quoted names in a flat version 6 distribution.
+/// Each supplier header ends with the number of four-field item bindings
+/// (EDT DistributionSupport, see the parent_distribution reader). Only
+/// accept consecutive complete records. Do not search opaque data for IDs.
+/// The caller must match each exported body to its supplier ID.
+pub fn distribution_suppliers<'a>(fields: &[&'a str]) -> Option<Vec<(&'a str, &'a str)>> {
+    let ["6", "0" | "1", count, remaining @ ..] = fields else {
+        return None;
+    };
+    let mut rest = remaining;
+    let count = count.parse::<usize>().ok()?;
+    let mut suppliers = Vec::new();
+    let uuid = |id: &str| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok();
+    for _ in 0..count {
+        let [
+            id,
+            "0" | "1",
+            version,
+            release,
+            provider,
+            name,
+            items,
+            tail @ ..,
+        ] = rest
+        else {
+            return None;
+        };
+        if !uuid(id)
+            || !uuid(version)
+            || ![release, provider, name]
+                .iter()
+                .all(|field| field.starts_with('"') && field.ends_with('"'))
+        {
+            return None;
+        }
+        suppliers.push((*id, *name));
+        rest = tail;
+        for _ in 0..items.parse::<usize>().ok()? {
+            let [
+                "0" | "1" | "2",
+                "-1" | "0" | "1" | "2",
+                user,
+                parent,
+                tail @ ..,
+            ] = rest
+            else {
+                return None;
+            };
+            if !uuid(user) || !uuid(parent) {
+                return None;
+            }
+            rest = tail;
+        }
+    }
+    // Trailing distribution flags do not supply names or file identities.
+    rest.iter()
+        .all(|field| matches!(*field, "0" | "1"))
+        .then_some(suppliers)
+}
+
 const CHILD_XML_ORDER: &[&str] = &[
     "Language",
     "Subsystem",

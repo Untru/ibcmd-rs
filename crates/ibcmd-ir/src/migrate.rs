@@ -51,7 +51,8 @@ pub fn migrate_object(object: &mut IrObject, from: ProfileId, to: ProfileId) -> 
 ///   - `Group`: unset -> `"HorizontalIfPossible"`.
 ///   - `ControlRepresentation`: `"Picture"` -> `"Button"`, any other value fails closed.
 /// - **PictureDecoration / PictureField**:
-///   - `PictureColor`: unset & `TextColor` present -> copies `TextColor`.
+///   - `PictureColor`: 2.21 keeps an explicit value and copies `TextColor` when unset;
+///     2.22 never carries it.
 /// - **Fields (`InputField`, `CheckBoxField`, `PictureField`, `Field`)**:
 ///   - `AutoEditMode` unset & `EditMode="EnterOnInput"` -> `"true"`;
 ///     `EditMode` unset/`"Directly"` kept; any other value fails closed.

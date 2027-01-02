@@ -359,6 +359,7 @@ fn dir_from_full(full: &str) -> Option<PathBuf> {
 /// A partial inventory can still name some owners without a complete XML index.
 pub(super) struct SourceRows<'a> {
     pub(super) texts: &'a [MetadataTextRow],
+    orphans: Option<&'a super::OrphanDescriptors>,
     dirs: OnceLock<BTreeMap<String, PathBuf>>,
     partial: OnceLock<BTreeMap<String, String>>,
 }
@@ -375,9 +376,22 @@ impl<'a> SourceRows<'a> {
         });
         Self {
             texts,
+            orphans: None,
             dirs,
             partial: OnceLock::new(),
         }
+    }
+
+    pub(super) fn with_orphans(mut self, orphans: &'a super::OrphanDescriptors) -> Self {
+        self.orphans = Some(orphans);
+        self
+    }
+
+    // A stale owner can still list a child that moved to a live owner.
+    // Exclude it before deciding whether that child's parent is unique.
+    pub(super) fn may_own(&self, row: &MetadataTextRow) -> bool {
+        self.orphans
+            .is_none_or(|orphans| !orphans.contains_row(&row.file_name))
     }
 
     // Form and template paths can request directories before object references.

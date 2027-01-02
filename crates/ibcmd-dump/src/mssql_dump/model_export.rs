@@ -192,6 +192,18 @@ fn note_unplanned_children(names: &mut NameIndex, row: &MetadataTextRow) {
     }
 }
 
+// An unlisted row has no kind from the root. Accept its declarations only
+// when the schema reader recognizes the original row and its own identity.
+fn detached_members(row: &MetadataTextRow, stored: &ConfigRow) -> Option<ObjectNames> {
+    use ibcmd_metadata_model::metadata_model::brace::parse_row_strict;
+
+    let kind = row.kind.as_deref()?;
+    let tree = parse_row_strict(&raw_row_text(stored).ok()?).ok()?;
+    let names = object_names(kind, &tree).ok()?;
+    (names.uuid.eq_ignore_ascii_case(&row.file_name) && names.has_generated_types_for(kind))
+        .then_some(names)
+}
+
 // ---------------------------------------------------------------------------
 // The plan.
 
@@ -437,6 +449,8 @@ impl ModelPlan {
                 };
                 Some(owned_objects(&tree))
             };
+            // An empty fallback is useful for name discovery only. Before
+            // dropping any descriptor, verify_ownership checks the lists.
             read().unwrap_or_default()
         };
         let mut pending = parallel::install_memory_bound_or_inline(|| {
@@ -523,6 +537,71 @@ impl ModelPlan {
 
     pub(super) fn has_root(&self) -> bool {
         self.root.is_some()
+    }
+
+    /// The tolerant name reader can recover some children from a damaged
+    /// descriptor. Only a complete traversal can establish non-membership.
+    /// Pay for this check only when a stored descriptor would be dropped.
+    pub(super) fn verify_ownership(&self, texts: &[MetadataTextRow]) -> Result<()> {
+        use ibcmd_metadata_model::metadata_model::brace::parse_row_strict;
+        use ibcmd_metadata_model::metadata_model::export::names::owned_objects_strict;
+
+        // The cached tree accepts empty fields for name recovery. A missing
+        // member must not turn into evidence of an empty list.
+        let strict_tree = |row: &MetadataTextRow| {
+            let raw = self
+                .inputs
+                .get(&row.file_name)
+                .map_or(row.text.as_str(), |input| input.raw.as_str());
+            parse_row_strict(raw.as_bytes())
+        };
+        let root = self.root.as_deref().context("no configuration root")?;
+        let mut roots = texts
+            .iter()
+            .filter(|row| is_configuration_metadata_row(row));
+        let configuration = roots.next().context("missing configuration descriptor")?;
+        if roots.next().is_some() {
+            bail!("multiple configuration descriptors");
+        }
+        strict_tree(configuration).with_context(|| format!("unreadable configuration {root}"))?;
+        let layout = parse_configuration_root_layout(&configuration.text, root)
+            .with_context(|| format!("unreadable configuration lists in {root}"))?;
+        for family in layout.child_families {
+            for id in family.children {
+                if family.kind.is_none() || self.kinds.get(&id).copied() != family.kind {
+                    bail!("unresolved declaration {id} in configuration {root}");
+                }
+            }
+        }
+
+        let mut pending = self
+            .kinds
+            .iter()
+            .chain(&self.owned_kinds)
+            .filter(|(_, kind)| !is_independent_leaf(kind))
+            .map(|(id, _)| id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        for row in texts {
+            let id = row.file_name.as_str();
+            if !pending.remove(id) {
+                continue;
+            }
+            if row.header.is_none() {
+                bail!("unreadable owner header {id}");
+            }
+            let tree = strict_tree(row).with_context(|| format!("unreadable owner {id}"))?;
+            let children = owned_objects_strict(&tree)
+                .with_context(|| format!("unreadable child list in owner {id}"))?;
+            for (kind, child) in children {
+                if self.owned_kinds.get(&child) != Some(&kind) {
+                    bail!("unresolved {kind} {child} in owner {id}");
+                }
+            }
+        }
+        if let Some(id) = pending.into_iter().min() {
+            bail!("missing or unreadable owner {id}");
+        }
+        Ok(())
     }
 
     pub(super) fn has_descriptors(&self) -> bool {
@@ -621,6 +700,8 @@ impl ModelPlan {
 /// The legacy indexes the row-built index borrows names from, for the kinds
 /// without `object_names`.
 pub(super) struct LegacyNames<'a> {
+    pub(super) orphans: &'a OrphanDescriptors,
+    pub(super) include_config_save: bool,
     pub(super) object_refs: &'a BTreeMap<String, String>,
     pub(super) type_index: &'a BTreeMap<String, String>,
     pub(super) form_refs: &'a BTreeMap<String, FormSourceReference>,
@@ -1056,8 +1137,15 @@ impl ModelExport {
         // resolve references, but cannot vouch for a row's generated types.
         let mut decoded = std::collections::HashSet::new();
         let mut enum_owners = Vec::new();
+        let check_detached_members = extension_context.is_none()
+            && plan.full_inventory.is_none()
+            && legacy.is_some_and(|names| {
+                names.include_config_save
+                    && names.orphans.uncertainty.is_none()
+                    && !names.orphans.unclaimed.is_empty()
+            });
         let proves_identity = |id: &str, kind: &str, names: &ObjectNames| {
-            plan.full_inventory.is_some()
+            (plan.full_inventory.is_some() || check_detached_members)
                 && names.uuid.eq_ignore_ascii_case(id)
                 && names.has_generated_types_for(kind)
         };
@@ -1067,7 +1155,9 @@ impl ModelExport {
                 Ok((names, prepared)) => {
                     if proves_identity(file_name, kind, &names) {
                         decoded.insert(file_name);
-                        if kind == ibcmd_format_schema::enum_object::KIND {
+                        if plan.full_inventory.is_some()
+                            && kind == ibcmd_format_schema::enum_object::KIND
+                        {
                             enum_owners.push(file_name);
                         }
                     }
@@ -1257,6 +1347,9 @@ impl ModelExport {
         // and generated types of those kinds from the legacy object
         // references and type index.
         drop(inputs);
+        // A row outside the plan forces names_from_rows_alone to return false.
+        // Keep the template accounting exception out of the reference index.
+        let detached = |id: &str| legacy.is_some_and(|names| names.orphans.contains_row(id));
         if let Some(legacy) = legacy {
             report.used_legacy_indexes = true;
             for (uuid, form_ref) in legacy.form_refs {
@@ -1267,14 +1360,17 @@ impl ModelExport {
                 }
             }
             for (uuid, template_ref) in legacy.template_refs {
-                if let Some(name) = template_source_reference_name(template_ref)
+                if !detached(uuid)
+                    && let Some(name) = template_source_reference_name(template_ref)
                     && index.insert_name(uuid, &name)
                 {
                     report.legacy_owned_names += 1;
                 }
             }
             for (uuid, name) in legacy.object_refs {
-                if root_kind(name) == "Configuration" {
+                if detached(uuid)
+                    || root_kind(name) == ibcmd_schema::metadata_kind::CONFIGURATION_KIND
+                {
                     continue;
                 }
                 if index.insert_name(uuid, name) {
@@ -1403,8 +1499,16 @@ impl ModelExport {
             index.note_object(id);
         }
         if extension_context.is_none()
-            && let Some(inventory) = plan.full_inventory.take()
+            && let Some(mut inventory) = plan.full_inventory.take()
         {
+            // The physical row is real, but no longer a reference target.
+            if let Some(names) = legacy {
+                for id in names.orphans.unclaimed.keys() {
+                    if detached(id) {
+                        inventory.remove(&id.to_ascii_lowercase());
+                    }
+                }
+            }
             // Only a verified inventory distinguishes an empty list
             // from a body that was present but skipped or unreadable.
             for (uuid, kind) in &plan.kinds {
@@ -1419,10 +1523,31 @@ impl ModelExport {
             index.set_absent_targets(inventory, pass);
         } else {
             for id in raw_by_name.keys().filter(|id| !id.contains('.')) {
-                index.note_object(id);
+                if extension_context.is_none() && detached(id) {
+                    index.note_detached_object(id);
+                } else {
+                    index.note_object(id);
+                }
             }
+            // A failed live decoder could hide a second declaration of the
+            // same attribute or type. Never infer absence from that gap.
+            let complete = check_detached_members
+                && plan.unfetched_owned.is_empty()
+                && plan
+                    .root
+                    .iter()
+                    .chain(plan.kinds.keys())
+                    .chain(plan.owned_kinds.keys())
+                    .all(|id| decoded.contains(id.as_str()));
             for row in texts {
-                if plan.kind_of(&row.file_name).is_none() {
+                if detached(&row.file_name) {
+                    if complete
+                        && let Some(stored) = raw_by_name.get(row.file_name.as_str())
+                        && let Some(names) = detached_members(row, stored)
+                    {
+                        index.note_detached_members(&names);
+                    }
+                } else if plan.kind_of(&row.file_name).is_none() {
                     note_unplanned_children(&mut index, row);
                 }
             }
@@ -1589,6 +1714,10 @@ impl ModelExport {
 
     pub(super) fn names(&self) -> &NameIndex {
         &self.context.names
+    }
+
+    pub(super) fn declared_kind(&self, id: &str) -> Option<&'static str> {
+        self.plan.kind_of(id)
     }
 
     /// A ready XML descriptor has already passed the IR decoder. Its path
@@ -2139,6 +2268,8 @@ pub fn audit_name_index(
     let predefined_rows =
         fetch_config_rows(&sql, "", "Config", &plan.predefined_body_file_names())?;
     let legacy = LegacyNames {
+        include_config_save: false,
+        orphans: &OrphanDescriptors::default(),
         object_refs: &object_refs,
         type_index: &type_index,
         form_refs: &form_refs,
@@ -3696,6 +3827,7 @@ mod tests {
                     "",
                     &BTreeSet::new(),
                     plan,
+                    None,
                     &dir,
                     true,
                     false,

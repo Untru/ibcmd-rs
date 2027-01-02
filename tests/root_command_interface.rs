@@ -19,6 +19,15 @@ fn an_empty_root_command_interface_is_named_but_not_written() {
         "{}",
         String::from_utf8_lossy(&run.stdout)
     );
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let entries = report["export"]["storage"]["entries"].as_array().unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|row| row["no_file_kind"] == "EmptyCommandInterface")
+            .count(),
+        2
+    );
     let mut ext = fs::read_dir(out.join("Ext"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

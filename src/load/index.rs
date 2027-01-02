@@ -13,7 +13,7 @@
 //! has another mtime than the kept one and is hashed.
 //!
 //! ```text
-//! # ibcmd-rs tree index 2
+//! # ibcmd-rs tree index 3
 //! base<TAB><sha256 of the exported file>
 //! dialect<TAB>2.20
 //! written<TAB><unix time, ns>
@@ -43,7 +43,8 @@ use crate::{
 
 pub use ibcmd_xml::source_tree::INDEX_DIR;
 const INDEX_FILE: &str = "index.tsv";
-const HEADER: &str = "# ibcmd-rs tree index 2";
+const HEADER: &str = "# ibcmd-rs tree index 3";
+const PREVIOUS_HEADER: &str = "# ibcmd-rs tree index 2";
 const UPDATE_MARK: &str = "update-in-progress";
 /// Files written this close before the index was are hashed anyway: a
 /// filesystem's mtime granularity can put an edit made right after the
@@ -51,6 +52,8 @@ const UPDATE_MARK: &str = "update-in-progress";
 const MARGIN_NS: u128 = 2_000_000_000;
 
 pub struct TreeIndex {
+    /// Version 2 indexes may describe exports with unaccounted rows.
+    pub accounted: bool,
     pub base: String,
     pub dialect: String,
     written_ns: u128,
@@ -68,6 +71,14 @@ struct IndexedFile {
 }
 
 impl TreeIndex {
+    fn header(&self) -> &'static str {
+        if self.accounted {
+            HEADER
+        } else {
+            PREVIOUS_HEADER
+        }
+    }
+
     /// Output path → storage key, as `keys_by_output` gives it.
     pub fn keys(&self) -> BTreeMap<String, String> {
         self.files
@@ -140,7 +151,7 @@ fn an_index_is_unreadable_during_either_kind_of_publication() -> Result<()> {
 }
 
 #[test]
-fn a_missing_derived_inventory_allows_both_update_paths() -> Result<()> {
+fn a_missing_derived_inventory_requires_a_full_refresh() -> Result<()> {
     let root = crate::test_scratch::TestScratch::new("index-optional-inventory");
     let input = root.join("base.cf");
     let tree = root.join("tree");
@@ -156,8 +167,9 @@ fn a_missing_derived_inventory_allows_both_update_paths() -> Result<()> {
              {digest}\t-\t4.1\tConfiguration.xml\n{digest}\t-\t4.1\tConfigDumpInfo.xml\n"
         ),
     )?;
-    assert!(crate::update::already_current(&tree, &input, version).is_some());
+    assert!(crate::update::already_current(&tree, &input, version).is_none());
     assert_eq!(crate::update::preflight(&tree), Ok(false));
+    assert!(crate::update::plan(&tree, &[], version).is_err());
     Ok(())
 }
 
@@ -260,6 +272,7 @@ pub fn write_tree_index(
         .collect::<Result<BTreeMap<_, _>>>()?;
     write_index_text(
         tree,
+        HEADER,
         &file_sha256(base)?,
         dialect.as_str(),
         now_ns(),
@@ -294,6 +307,7 @@ pub fn refresh_tree_index(
     }
     write_index_text(
         tree,
+        index.header(),
         &file_sha256(base)?,
         &index.dialect,
         written,
@@ -332,6 +346,7 @@ pub fn update_tree_index(
     }
     write_index_text(
         tree,
+        index.header(),
         &file_sha256(base)?,
         &index.dialect,
         written,
@@ -341,8 +356,10 @@ pub fn update_tree_index(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_index_text(
     tree: &Path,
+    header: &str,
     base_sha256: &str,
     dialect: &str,
     written: u128,
@@ -351,7 +368,7 @@ fn write_index_text(
     keys: &BTreeMap<String, String>,
 ) -> Result<()> {
     let mut text =
-        format!("{HEADER}\nbase\t{base_sha256}\ndialect\t{dialect}\nwritten\t{written}\n");
+        format!("{header}\nbase\t{base_sha256}\ndialect\t{dialect}\nwritten\t{written}\n");
     for (entry, version) in versions {
         text.push_str(&format!("version\t{entry}\t{version}\n"));
     }
@@ -374,9 +391,11 @@ pub fn read_tree_index(tree: &Path) -> Option<TreeIndex> {
     }
     let text = fs::read_to_string(index_path(tree)).ok()?;
     let mut lines = text.lines();
-    if lines.next()? != HEADER {
-        return None;
-    }
+    let accounted = match lines.next()? {
+        HEADER => true,
+        PREVIOUS_HEADER => false,
+        _ => return None,
+    };
     let mut field = |name: &str| {
         lines
             .next()
@@ -408,6 +427,7 @@ pub fn read_tree_index(tree: &Path) -> Option<TreeIndex> {
         );
     }
     Some(TreeIndex {
+        accounted,
         base,
         dialect,
         written_ns,

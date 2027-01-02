@@ -794,14 +794,17 @@ fn convert_items_checked(
     let kept = members
         .len()
         .checked_sub(appended)
-        .ok_or_else(|| anyhow!("8.5 form item {id} is shorter than its appended members"))?;
+        .filter(|&len| len > 1)
+        .ok_or_else(|| {
+            anyhow!("8.5 form item {id} revision {revision} has no complete header before its tail")
+        })?;
     let tail = members.split_off(kept);
     if initial
         && !form_schema::button_importance_is_known(&revision, tail.len(), |slot| {
             tail.get(slot).and_then(Node::as_leaf)
         })
     {
-        bail!("unknown button importance in modern form control");
+        bail!("8.5 form Button id {id} has unknown ButtonImportance");
     }
     members[0] = Node::Leaf(v8_3.to_owned());
     let mut item_facts = FormItemFactsV8_5_1 {
@@ -811,7 +814,16 @@ fn convert_items_checked(
     };
     // The optional common prefix is a tuple ahead of the kind code and shifts
     // every later member, the bag with them.
-    item_facts.prefix_offset = usize::from(matches!(members.get(5), Some(Node::List(_))));
+    let has_prefix = matches!(members.get(5), Some(Node::List(_)));
+    item_facts.prefix_offset =
+        form_schema::modern_item_prefix(&item_facts.revision, kept, has_prefix).ok_or_else(
+            || {
+                anyhow!(
+                    "8.5 form item {id} revision {} has unsupported prefix length {kept}",
+                    item_facts.revision
+                )
+            },
+        )?;
     item_facts.record = members.clone();
     if let Some(base) = bag_base_slot(v8_3) {
         let offset = item_facts.prefix_offset;
@@ -968,6 +980,23 @@ mod tests {
                 expected,
                 "{input}"
             );
+        }
+    }
+
+    #[test]
+    fn table_suffix_cannot_consume_the_form_item_header() {
+        let (_, appended) = item_revision("73").unwrap();
+        let mut members = vec![Node::Leaf("0".into()); appended];
+        members[0] = Node::Leaf("73".into());
+        members[1] = Node::List(vec![
+            Node::Leaf("17".into()),
+            Node::Leaf(FORM_ITEM_CLASS_UUID.into()),
+        ]);
+        let error =
+            convert_items(Node::List(members), &mut FormFactsV8_5_1::default(), None).unwrap_err();
+        let message = error.to_string();
+        for part in ["form item 17", "revision 73", "header"] {
+            assert!(message.contains(part), "{message}");
         }
     }
 

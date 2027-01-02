@@ -86,8 +86,7 @@ fn named_member(context: &DescriptorContext, full: &str, kind: &str, name: &str)
     identity(&entry.uuid)
 }
 
-/// Inline ChoiceForm already accepts CommonForm. For default slots this
-/// target was measured only in the 2.20 layout.
+/// Inline ChoiceForm and measured default slots may reference a CommonForm.
 fn form_reference(context: &DescriptorContext, text: &str, allow_common: bool) -> Result<Brace> {
     if text.is_empty() {
         return Ok(Brace::nil_uuid());
@@ -113,7 +112,12 @@ fn form_reference(context: &DescriptorContext, text: &str, allow_common: bool) -
 }
 
 fn default_form_reference(context: &DescriptorContext, text: &str) -> Result<Brace> {
-    let measured = context.version == ibcmd_platform::XmlFormat::V2_20.as_str();
+    use ibcmd_platform::XmlFormat;
+
+    let measured = matches!(
+        XmlFormat::from_dialect(&context.version),
+        Some(XmlFormat::V2_20 | XmlFormat::V2_21 | XmlFormat::V2_22)
+    );
     form_reference(context, text, measured)
 }
 
@@ -750,12 +754,14 @@ mod tests {
     #[test]
     fn default_form_reference_checks_the_indexed_kind_and_dialect() -> Result<()> {
         let id = uuid::Uuid::from_u128(1).to_string();
-        for version in ["2.20", "2.21", "2.22"] {
+        for version in ["2.20", "2.21", "2.22", "2.23"] {
             let mut cx = DescriptorContext::standalone(version);
+            assert_eq!(default_form_reference(&cx, "")?, Brace::nil_uuid());
+            assert!(default_form_reference(&cx, "CommonForm.Missing").is_err());
             for (kind, accepted) in [
                 (
                     ibcmd_schema::configuration_root::COMMON_FORM_KIND,
-                    version == "2.20",
+                    version != "2.23",
                 ),
                 (schema::FORM_KIND, true),
                 (ibcmd_schema::metadata_kind::CATALOG_KIND, false),

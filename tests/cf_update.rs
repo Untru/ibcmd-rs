@@ -289,7 +289,12 @@ fn first_extension_update_checks_the_manifest_before_creating_the_tree() {
     let (ok, report) = update_status(&bad, &tree);
     assert!(!ok, "{report}");
     assert_eq!(report["errors"][0]["code"], "export_failed", "{report}");
-    assert!(report.to_string().contains("CFE manifest"), "{report}");
+    assert!(
+        report.to_string().contains(
+            "CFE storage row 11111111-1111-4111-8111-111111111111 is absent from configinfo"
+        ),
+        "{report}"
+    );
     assert!(!tree.exists());
 
     let good = common::fixture("test_extension/input.cfe");

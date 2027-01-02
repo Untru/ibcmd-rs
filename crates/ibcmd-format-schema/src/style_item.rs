@@ -24,30 +24,43 @@ pub const COLOR_TYPE_UUID: &str = "9cd510c7-abfc-11d4-9434-004095e12fc7";
 pub const FONT_TYPE_UUID: &str = "9cd510c8-abfc-11d4-9434-004095e12fc7";
 pub const BORDER_TYPE_UUID: &str = "4d10ca00-111a-4d43-9c96-92cd773716de";
 
+/// Packed WindowsFont, StyleItem and AutoFont rows carry six optional
+/// members and a scale bit. The marker and scale slots are unconditional.
+pub const FONT_SCALE_MASK: i64 = 1 << 9;
+pub const PACKED_FONT_MASK: i64 = 0x3f | FONT_SCALE_MASK;
+pub const FONT_LINE_HEIGHT_MASK: i64 = 1 << 8;
+
 /// Revision seven may use a zero mask only with the full absolute-font
 /// layout, including the face, unit and scale. Writers still emit 575.
 pub fn matches_zero_mask_absolute_font<'a>(
     fields: impl ExactSizeIterator<Item = Option<&'a str>>,
 ) -> bool {
-    const FIXED: &[(usize, &str)] = &[
-        (0, "7"),
-        (1, "0"),
-        (2, "0"),
-        (4, "0"),
-        (5, "0"),
-        (6, "0"),
-        (11, "0"),
-        (12, "0"),
-        (13, "0"),
-        (14, "0"),
-        (15, "0"),
-        (17, "1"),
-    ];
-    fields.len() == 19
-        && fields.enumerate().all(|(index, atom)| {
-            FIXED
-                .iter()
-                .all(|&(position, expected)| position != index || atom == Some(expected))
+    matches_absolute_font_layout(fields, "7", "0", 19)
+}
+
+/// Revision eight adds bit 256 to mask 575 for explicit `lineHeight="0"`.
+/// Only zero after scale is evidenced. Native XML omits the attribute.
+pub fn matches_extended_absolute_font<'a>(
+    fields: impl ExactSizeIterator<Item = Option<&'a str>>,
+) -> bool {
+    matches_absolute_font_layout(fields, "8", "831", 20)
+}
+
+fn matches_absolute_font_layout<'a>(
+    fields: impl ExactSizeIterator<Item = Option<&'a str>>,
+    revision: &str,
+    mask: &str,
+    arity: usize,
+) -> bool {
+    fields.len() == arity
+        && fields.enumerate().all(|(index, atom)| match index {
+            0 => atom == Some(revision),
+            2 => atom == Some(mask),
+            1 | 4..=6 | 11..=15 | 19 => atom == Some("0"),
+            17 => atom == Some("1"),
+            // Height, weight, flags, face and scale have typed readers.
+            3 | 7..=10 | 16 | 18 => true,
+            _ => false,
         })
 }
 

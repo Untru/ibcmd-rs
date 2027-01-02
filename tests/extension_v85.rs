@@ -167,19 +167,24 @@ fn adopted_form_interceptors_without_a_base_form() {
 #[test]
 fn legacy_adopted_form_upgrades_both_levels_for_854() {
     let scratch = crate::coverage_corpus::TempDirectory::new();
-    let export = crate::coverage_corpus::cf_export(
-        &common::fixture("adopted/form_events/input.cfe"),
-        &scratch.0.join("export"),
-        "2.22",
+    let input = common::fixture("adopted/form_events/input.cfe");
+    let export =
+        crate::coverage_corpus::cf_export(&input, &scratch.0.join("export"), "2.22").unwrap();
+    assert!(export.refusal.is_none(), "{:?}", export.refusal);
+    let build = crate::coverage_corpus::cf_export_with_selector(
+        &input,
+        &scratch.0.join("build"),
+        ["--platform", "8.5.4.2145"],
+        None,
     )
     .unwrap();
-    assert!(export.refusal.is_none(), "{:?}", export.refusal);
-    let form = export
+    assert!(build.refusal.is_none(), "{:?}", build.refusal);
+    let (path, form) = export
         .files
         .iter()
         .find(|(path, _)| path.ends_with("/Form.xml"))
-        .unwrap()
-        .1;
+        .unwrap();
+    assert_eq!(&build.files[path], form);
     let (outer, base) = std::str::from_utf8(form)
         .unwrap()
         .split_once("<BaseForm version=\"2.22\">")

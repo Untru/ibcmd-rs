@@ -1,0 +1,8 @@
+{"schemaVersion":1,"source":{"product":"1C:Enterprise","release":"8.5.4.2145","derivation":"Isolated synthetic XML 2.22 form contrasts against native storage and export","inputSha256":"00d83d2e04a9476a0aaf5a59a6b524202fb7b928ee1c27f150e5ab9234f584a5"},"build":"8.5.4.2145","base":"8.5.1.1621","controls":{
+ "PictureDecoration":{
+  "TextColor":{"slot_access":[[14,1],[14,2,0],[14,3]]}
+ },
+ "PictureField":{
+  "TextColor":{"slot_access":[[39,10,1],[39,10,2,0],[39,10,3],[39,25,1],[39,25,2,0],[39,25,3]]}
+ }
+}}

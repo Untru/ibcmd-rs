@@ -804,6 +804,7 @@ impl ReferenceInputs<'_> {
                 | InflatedBase64OrBinary
                 | InflatedBinary
                 | ParentConfigurationFile
+                | UnresolvedParentList(_)
                 | Schedule
                 | TemplateGeographicalSchema
                 | UndeclaredFormType
@@ -1483,7 +1484,9 @@ mod publication {
     };
     use crate::mssql_dump::{
         output_writer::publish_inventory,
-        source_assets::{parent_configuration_entry, template_body_source_asset},
+        source_assets::{
+            multiple_parent_configurations, parent_configuration_entry, template_body_source_asset,
+        },
     };
     use ibcmd_1c_text::is_source_path_segment;
     use ibcmd_compiler_families::compiler::families::assets::SourceAssetCodec;
@@ -1518,6 +1521,7 @@ mod publication {
         Form(String),
         Template { kind: String, pages: Vec<String> },
         Parent(String),
+        Parents(Vec<String>),
         Picture(String),
         Pages(Vec<String>),
     }
@@ -1806,8 +1810,15 @@ mod publication {
     fn companion(root: &Path, primary: &str, codec: SourceAssetCodec) -> Option<Variant> {
         let bytes = old_file(root, primary)?;
         if codec == SourceAssetCodec::OpaqueSupport {
-            let (_, name) = parent_configuration_entry(std::str::from_utf8(&bytes).ok()?)?;
-            return Some(Variant::Parent(name));
+            let text = std::str::from_utf8(&bytes).ok()?;
+            if let Some((_, name)) = parent_configuration_entry(text) {
+                return Some(Variant::Parent(name));
+            }
+            let names = multiple_parent_configurations(text)?
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect();
+            return Some(Variant::Parents(names));
         }
         match codec {
             SourceAssetCodec::Picture => parse_ext_picture_file_name_from_xml(&bytes)
@@ -1871,6 +1882,13 @@ mod publication {
                 if is_source_path_segment(name) =>
             {
                 paths.files.insert(format!("{folder}/{name}.cf"));
+            }
+            (SourceAssetCodec::OpaqueSupport, Variant::Parents(names)) => {
+                // The recovery sidecar is also an input. Recheck each
+                // component before it can identify a removal candidate.
+                for name in names.iter().filter(|name| is_source_path_segment(name)) {
+                    paths.files.insert(format!("{folder}/{name}.cf"));
+                }
             }
             _ => {}
         }

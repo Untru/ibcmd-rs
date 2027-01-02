@@ -632,6 +632,28 @@ impl ExtensionContext {
         self.diagnostics.lock().ok()?.get(row).cloned()
     }
 
+    fn explain_omission(&self, entry: &mut StorageExportEntryReport) {
+        let Some(reason) = self.diagnostic(&entry.logical_name) else {
+            return;
+        };
+        match entry.disposition {
+            StorageExportDisposition::Failed => match &mut entry.message {
+                Some(message) if !message.contains(&reason) => {
+                    message.push_str(": ");
+                    message.push_str(&reason);
+                }
+                None => entry.message = Some(reason),
+                Some(_) => {}
+            },
+            StorageExportDisposition::Opaque => {
+                entry.message = Some(format!(
+                    "no legacy family decoder recognized this storage entry: {reason}"
+                ));
+            }
+            StorageExportDisposition::Supported => {}
+        }
+    }
+
     pub(crate) fn with_packed_sha1(mut self, packed_sha1: BTreeMap<String, [u8; 20]>) -> Self {
         self.packed_sha1 = Some(packed_sha1);
         self
@@ -1610,6 +1632,7 @@ pub fn export_extension_entries_after_validation(
         ));
     // The index has been consumed and its full graph and packed digests checked.
     let index = report.storage.entries.last_mut().expect("manifest report");
+    index.no_file_kind = Some("ExtensionManifest");
     index.message =
         Some("validated CFE configuration identity and packed SHA-1 manifest".to_owned());
     report.storage = StorageExportReport::from_parts(
@@ -1775,24 +1798,17 @@ fn export_extension_records_to_source(
             entry.message = Some(reason);
             continue;
         }
-        if entry.disposition == StorageExportDisposition::Opaque
-            && let Some(reason) = context.diagnostic(&entry.logical_name)
-        {
-            entry.message = Some(format!(
-                "no legacy family decoder recognized this storage entry: {reason}"
-            ));
+        if entry.disposition != StorageExportDisposition::Supported {
+            context.explain_omission(entry);
+            continue;
         }
-        if entry.disposition == StorageExportDisposition::Supported
-            && let Err(error) = adjust_form_files(output_dir, entry, &context).and_then(|()| {
-                adjust_predefined_files(output_dir, entry, &context, &original_payloads)
-            })
+        if let Err(error) = adjust_form_files(output_dir, entry, &context)
+            .and_then(|()| adjust_predefined_files(output_dir, entry, &context, &original_payloads))
         {
             fail_outputs(output_dir, entry, error);
             continue;
         }
-        if !adopted_rows.contains_key(&entry.logical_name)
-            || entry.disposition != StorageExportDisposition::Supported
-        {
+        if !adopted_rows.contains_key(&entry.logical_name) {
             continue;
         }
         if let Err(error) = project_outputs(output_dir, entry, &context) {
@@ -1873,7 +1889,7 @@ pub fn read_base_descriptor_sources(
             descriptors: BTreeMap::new(),
         });
     }
-    let types = super::build_metadata_type_indexes_from_texts(&texts);
+    let types = super::build_extension_type_indexes(&texts);
     let forms = super::build_complete_form_source_reference_index(&texts);
     let templates = super::refs::build_template_source_reference_index_from_texts(&rows, &texts);
     // The base reader deliberately renders upgraded text. Only unchanged
@@ -1903,6 +1919,8 @@ pub fn read_base_descriptor_sources(
             super::fetch::fetch_config_rows(sql, database, "Config", &predefined_names)?
         };
         let legacy = super::model_export::LegacyNames {
+            include_config_save: false,
+            orphans: &super::OrphanDescriptors::default(),
             object_refs: &objects.references,
             type_index: &types.references,
             form_refs: &forms,
@@ -2000,7 +2018,7 @@ fn base_indexes_from_texts(
     texts: &[super::MetadataTextRow],
     source_version: InfobaseConfigSourceVersion,
 ) -> ResolvedIndexes {
-    let types = super::build_metadata_type_indexes_from_texts(texts);
+    let types = super::build_extension_type_indexes(texts);
     let objects = super::refs::build_metadata_object_reference_indexes_from_texts(texts);
     let declarations = super::refs::build_metadata_field_declaration_index_from_texts(
         texts,
@@ -2454,6 +2472,25 @@ fn project_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_extension_rows_keep_the_output_and_decoder_diagnostics() {
+        let context = ExtensionContext::new([]);
+        let id = "10000000-0000-4000-8000-000000000001";
+        context.note_diagnostic(id, "unsupported controlled property".to_owned());
+        let mut entry = StorageExportEntryReport::failed_packed(
+            id,
+            id,
+            1,
+            16,
+            format!("required source file not written [id={id}]"),
+        );
+        context.explain_omission(&mut entry);
+        assert_eq!(entry.disposition, StorageExportDisposition::Failed);
+        let message = entry.message.unwrap();
+        assert!(message.contains(id) && message.contains("required source file not written"));
+        assert!(message.contains("unsupported controlled property"));
+    }
 
     #[test]
     fn controlled_common_form_type_does_not_inherit_the_base_declaration() {

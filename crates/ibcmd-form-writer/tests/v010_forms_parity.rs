@@ -1830,8 +1830,19 @@ mod layout_85 {
                 let xml = form(version, "", &items);
                 let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
                 let (legacy, modern) = readback(&body)?;
-                for exported in [legacy, modern] {
-                    assert_eq!(exported.matches(text.as_str()).count(), 3, "{exported}");
+                // E16. The 2.21 reader uses the black suffix of a revision 8
+                // decoration for both colours. Its tooltip keeps its own colour.
+                let black = version == "2.22";
+                assert_eq!(
+                    modern.matches("<TextColor>#000000</TextColor>").count(),
+                    usize::from(black)
+                );
+                assert_eq!(
+                    modern.contains("<PictureColor>#000000</PictureColor>"),
+                    black
+                );
+                for (exported, count) in [(legacy, 3), (modern, if black { 2 } else { 3 })] {
+                    assert_eq!(exported.matches(text.as_str()).count(), count, "{exported}");
                     assert!(!exported.contains("d3p1:Red"), "{exported}");
                 }
             }
@@ -1871,7 +1882,7 @@ mod layout_85 {
     }
 
     #[test]
-    fn picture_records_use_the_851_colour_in_both_dialects() -> Result<()> {
+    fn picture_records_keep_the_measured_colour_for_each_revision() -> Result<()> {
         for (text, expected) in [
             ("", "{4,4,{0},4}"),
             ("<TextColor>#112233</TextColor>", "{4,0,{3351057},0}"),
@@ -1898,20 +1909,36 @@ mod layout_85 {
                 parse_raw_node(&parse_form_body_plain(&body)?.layout)
             };
             let reference = compile("2.21", text, "")?;
-            for picture in ["", "<PictureColor>#445566</PictureColor>"] {
-                let layout = compile("2.22", text, picture)?;
-                for (name, slot, revision, colour) in
-                    [(r#""Logo""#, 18, "6", 14), (r#""Preview""#, 39, "12", 25)]
-                {
-                    let item = record(&layout, name).unwrap();
-                    assert_eq!(item, record(&reference, name).unwrap(), "{name} {text}");
-                    let bag = members(&item[slot]);
-                    assert_eq!(bag[0].as_leaf(), Some(revision));
-                    assert_eq!(bag[colour].to_text(), expected, "{name} {text}");
-                    let original = if revision == "6" { &item[14] } else { &bag[10] };
-                    assert_eq!(original, &bag[colour]);
+            // E16 and the 2.22 body census (3,764 decorations and 1,226
+            // fields). Only the field mirrors TextColor in the new suffix.
+            let modern = compile("2.22", text, "")?;
+            for (name, slot, old, new, colour) in [
+                (r#""Logo""#, 18, "6", "8", 14),
+                (r#""Preview""#, 39, "12", "14", 25),
+            ] {
+                let before = record(&reference, name).unwrap();
+                let after = record(&modern, name).unwrap();
+                let old_bag = members(&before[slot]);
+                let new_bag = members(&after[slot]);
+                assert_eq!(old_bag[0].as_leaf(), Some(old));
+                assert_eq!(new_bag[0].as_leaf(), Some(new));
+                assert_eq!(old_bag[colour].to_text(), expected, "{name} {text}");
+                assert_eq!(&before[..slot], &after[..slot]);
+                assert_eq!(&before[slot + 1..], &after[slot + 1..]);
+                assert_eq!(&old_bag[1..colour], &new_bag[1..colour]);
+                assert_eq!((old_bag.len(), new_bag.len()), (colour + 1, colour + 1));
+                if new == "8" {
+                    assert_eq!(before[14], old_bag[colour]);
+                    assert_eq!(new_bag[colour].to_text(), "{4,0,{0},0}");
+                } else {
+                    assert_eq!(old_bag[10], old_bag[colour]);
+                    assert_eq!(new_bag[10], new_bag[colour]);
                 }
             }
+            assert_eq!(
+                compile("2.22", text, "<PictureColor>#445566</PictureColor>")?,
+                modern
+            );
             if !text.is_empty() {
                 let alias = text.replace("TextColor", "PictureColor");
                 for original in ["", "<TextColor>#445566</TextColor>"] {
@@ -1938,6 +1965,7 @@ mod layout_85 {
                 "0",
             ),
             ("ProgressBarField", "<MinWidth>5</MinWidth>", 13, "5"),
+            ("PictureField", "<MinWidth>5</MinWidth>", 19, "5"),
         ] {
             let item = format!(
                 r#"<{tag} name="Probe" id="1"><Enabled>false</Enabled>{property}
@@ -1963,14 +1991,34 @@ mod layout_85 {
             None,
             None,
         )?;
-        for (root, item, name) in [
-            ("<FutureSetting/>", "", "FutureSetting"),
-            ("<ScaleVariant>Compact</ScaleVariant>", "", "ScaleVariant"),
+        // The 8.5.4 sweep stores Compact as 2 in the final root member
+        // and PictureField.MinWidth in [39][19]. Overlay still rejects 2.22.
+        let scale = "<ScaleVariant>Compact</ScaleVariant>";
+        let xml = form("2.22", scale, "");
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let layout = parse_raw_node(&parse_form_body_plain(&body)?.layout)?;
+        assert_eq!(members(&layout).last().and_then(Node::as_leaf), Some("2"));
+        for (root, item) in [
+            (scale, ""),
             (
                 "",
                 r#"<PictureField name="Image" id="1"><MinWidth>5</MinWidth></PictureField>"#,
-                "MinWidth",
             ),
+        ] {
+            let xml = form("2.22", root, item);
+            assert!(
+                pack_form_body_blob_from_form_xml_through(
+                    &old.blob,
+                    xml.as_bytes(),
+                    None,
+                    None,
+                    None
+                )
+                .is_err()
+            );
+        }
+        for (root, item, name) in [
+            ("<FutureSetting/>", "", "FutureSetting"),
             (
                 "",
                 r#"<Table name="Rows" id="1"><FutureBWA>true</FutureBWA></Table>"#,

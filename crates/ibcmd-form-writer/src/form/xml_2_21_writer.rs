@@ -8,7 +8,7 @@
 //! writes the listed element value. A code a rule does not list refuses the
 //! form instead of writing a guessed spelling.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_form_schema::{
     FormRootChildItemsTitleLocationSchema, FormTableHierarchyPanelLocationSchema,
     FormTableMarkRequiredCompleteSchema,
@@ -17,11 +17,64 @@ use ibcmd_format_schema::form_v85_rules::{
     COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID as COMPLEX_SETTINGS_VIEW_MODE_TYPE, FACT_OBJECT_RULES,
     FACT_RULES, FactObject, FactSource,
 };
+use ibcmd_format_schema::form_v85_slots::{self as rules, SERVER_BEHAVIOR};
+use ibcmd_schema::form_slots;
 pub use ibcmd_xml::{XmlEditElement as XmlElement, XmlEdits};
 
 use ibcmd_form_body::layout_8_5_1::{
     FormFactsV8_5_1, FormItemFactsV8_5_1, Node, group_event_name_8_5_1,
 };
+
+pub(super) mod slots {
+    //! Extensions to the paired-corpus facts for whole managed forms.
+    //! The isolated scalar domains coincide on both builds. XML 2.22 also
+    //! isolates two structured TextColor properties handled by the colour codec.
+    use std::borrow::Cow;
+
+    use anyhow::{Result, bail};
+    use ibcmd_schema::form_slots::{Build, Property};
+
+    pub(crate) fn property(tag: &str, name: &str) -> Option<&'static Property> {
+        Build::V851.property(tag, name)
+    }
+
+    pub(crate) fn scalar_xml(tag: &str, name: &str, code: &str) -> Result<Option<&'static str>> {
+        let Some(spec) = property(tag, name) else {
+            bail!("no 8.5 scalar measurement for {tag}.{name}");
+        };
+        if let Some(xml) = spec.xml(code) {
+            return Ok(Some(xml));
+        }
+        if spec.code_or_default(None) == Some(code) {
+            return Ok(None);
+        }
+        bail!("{tag}.{name} has unknown 8.5 code {code}")
+    }
+
+    // A numeric probe identifies the XML type. Only enum probes supply codes.
+    pub(crate) fn number(tag: &str, name: &str, value: &str) -> Result<Option<u32>> {
+        if property(tag, name).is_some_and(|spec| spec.number_probe.is_some()) {
+            let Ok(number) = value.trim_ascii().parse::<u32>() else {
+                bail!("Form <{tag}> <{name}> requires an unsigned 32-bit integer");
+            };
+            return Ok(Some(number));
+        }
+        Ok(None)
+    }
+
+    // Merge insertion anchors without reordering any existing siblings. The
+    // native field header precedes the kind-specific options on all 20 kinds.
+    pub(crate) fn child_order(tag: &str) -> Option<Cow<'static, [&'static str]>> {
+        let base = ibcmd_format_schema::form_xml_order::child_order_2_21(tag);
+        let Some(properties) = Build::V854.controls().get(tag) else {
+            if tag == ibcmd_form_schema::measured_order::TOOLTIP {
+                return ibcmd_form_schema::measured_order::modern(tag, base, std::iter::empty());
+            }
+            return base;
+        };
+        ibcmd_form_schema::measured_order::modern(tag, base, properties.keys().map(String::as_str))
+    }
+}
 
 pub const FIELD_TAGS: &[&str] = ibcmd_format_schema::form_v85_rules::FORM_FIELD_TAGS;
 
@@ -122,11 +175,20 @@ fn fact_node<'f>(
             _ => None,
         },
         FactSource::Bag(revision, index) => match item {
-            Some(item) if item.bag_revision.as_deref() == Some(revision) => Some(
-                item.bag_tail
-                    .get(index)
-                    .ok_or_else(|| anyhow!("8.5 property bag appends no member {index}"))?,
-            ),
+            Some(item)
+                if item.bag_revision.as_deref() == Some(revision)
+                    || ibcmd_format_schema::form::matches_picture_bag(
+                        revision,
+                        item.bag_revision.as_deref(),
+                        item.kind.as_deref(),
+                    ) =>
+            {
+                Some(
+                    item.bag_tail
+                        .get(index)
+                        .ok_or_else(|| anyhow!("8.5 property bag appends no member {index}"))?,
+                )
+            }
             _ => None,
         },
         FactSource::BagMember(revision, index) => match item {
@@ -137,11 +199,12 @@ fn fact_node<'f>(
             ),
             _ => None,
         },
-        FactSource::ItemPair(..) => unreachable!("pairs are read by apply_rules"),
+        FactSource::ItemPair(..) => bail!("expected a single member instead of a pair"),
         FactSource::ItemMember(revision, index) => match item {
             Some(item) if item.revision == revision => Some(
-                item.record
-                    .get(index + item.prefix_offset)
+                index
+                    .checked_add(item.prefix_offset)
+                    .and_then(|slot| item.record.get(slot))
                     .ok_or_else(|| anyhow!("8.5 item record has no member {index}"))?,
             ),
             _ => None,
@@ -165,7 +228,11 @@ fn apply_complex_settings_view_mode(
     table: usize,
     item: &FormItemFactsV8_5_1,
 ) -> Result<()> {
-    let stored = match item.record.get(58 + item.prefix_offset) {
+    let record = item
+        .record
+        .get(item.prefix_offset..)
+        .context("invalid ComplexSettingsViewMode prefix")?;
+    let stored = match record.get(rules::TABLE_COMPLEX_SETTINGS_MEMBER) {
         Some(Node::List(members))
             if members.len() == 3
                 && members[0].as_leaf() == Some("\"#\"")
@@ -334,6 +401,9 @@ fn apply_rules(
     writes_picture_color: bool,
 ) -> Result<()> {
     let tag = edits.elements[element].tag.clone();
+    let read = |source, property: &str| {
+        fact_node(source, facts, item, command).with_context(|| format!("<{property}>"))
+    };
     for rule in FACT_OBJECT_RULES {
         if !rule.tags.contains(&tag.as_str()) {
             continue;
@@ -346,7 +416,28 @@ fn apply_rules(
             }
             if writes_picture_color {
                 let text_color = child_text(edits, element, "TextColor")?;
-                if let Some(node) = fact_node(rule.source, facts, item, command)?
+                let stored = read(rule.source, rule.element)?;
+                // When 8.5.1 reads the newer decoration it uses the last
+                // colour in the bag for both XML values (raw-85x, E16).
+                if tag == rules::PICTURE_DECORATION
+                    && item.and_then(|f| f.bag_revision.as_deref())
+                        == Some(rules::DECORATION_BAG_2_22)
+                {
+                    let Some(colour) = stored else {
+                        bail!("missing PictureColor");
+                    };
+                    if colour.to_text() != rules::BLACK_COLOR {
+                        bail!("unexpected revision 8 PictureColor");
+                    }
+                    if let Some((child, _)) = text_color {
+                        edits.remove(child);
+                    }
+                    for name in ["TextColor", rule.element] {
+                        add_simple(edits, element, name, "#000000")?;
+                    }
+                    continue;
+                }
+                if let Some(node) = stored
                     && fact_object_xml(rule.object, rule.element, node, object_refs, &mut None)?
                         .is_some()
                     && text_color.is_none()
@@ -359,7 +450,7 @@ fn apply_rules(
             }
             continue;
         }
-        let Some(node) = fact_node(rule.source, facts, item, command)? else {
+        let Some(node) = read(rule.source, rule.element)? else {
             continue;
         };
         let mut payload = None;
@@ -367,7 +458,7 @@ fn apply_rules(
             .map_err(|error| anyhow!("<{tag}> {error}"))?;
         if let Some((file_name, content)) = payload {
             let item_name = element_name(edits, element)
-                .ok_or_else(|| anyhow!("<{tag}> with an inline picture has no name"))?;
+                .ok_or_else(|| anyhow!("inline <{}> has no owner name", rule.element))?;
             assets.push(ibcmd_form_body::FormItemAsset {
                 item_name,
                 file_name,
@@ -384,7 +475,7 @@ fn apply_rules(
     if tag == FormRootChildItemsTitleLocationSchema::FORM_XML_NAME && !facts.root_tail.is_empty() {
         let schema = FormRootChildItemsTitleLocationSchema::from_raw_layout(facts.root_tail.len());
         if schema.is_none() {
-            bail!("Form has an unsupported root tail shape");
+            bail!("unsupported Form trailer for ChildItemsTitleLocation");
         }
     }
     if let Some(item) = item {
@@ -401,7 +492,9 @@ fn apply_rules(
                     item.tail.len(),
                 );
                 if hierarchy_schema.is_none() || mark_required_schema.is_none() {
-                    bail!("Table has an unsupported hierarchy-panel or mark-required tail shape");
+                    bail!(
+                        "unsupported Table trailer for HierarchyPanelLocation and MarkRequiredComplete"
+                    );
                 }
                 apply_complex_settings_view_mode(edits, element, item)?
             }
@@ -413,14 +506,48 @@ fn apply_rules(
             _ => {}
         }
     }
+    for (name, source) in rules::scalars(&tag) {
+        let Some(node) = read(source, name)? else {
+            continue;
+        };
+        let code = node
+            .as_leaf()
+            .ok_or_else(|| anyhow!("{tag}.{name} is not scalar"))?;
+        for child in edits.direct_children(element, name) {
+            edits.remove(child);
+        }
+        if let Some(number) = slots::number(&tag, name, code)? {
+            if number != rules::OMITTED_DIMENSION {
+                add_simple(edits, element, name, &number.to_string())?;
+            }
+        } else if let Some(value) = slots::scalar_xml(&tag, name, code)? {
+            add_simple(edits, element, name, value)?;
+        }
+    }
+    if let Some(item) = item {
+        if item.revision == rules::FIELD_REVISION
+            && FIELD_TAGS.contains(&tag.as_str())
+            && let Some((child, value)) = child_text(edits, element, SERVER_BEHAVIOR)?
+        {
+            // Both modern exports repeat the one field member three times.
+            edits.remove(child);
+            for _ in 0..3 {
+                add_simple(edits, element, SERVER_BEHAVIOR, value)?;
+            }
+        }
+        if tag == rules::INPUT_TAG && item.bag_revision.as_deref() == Some(rules::INPUT_BAG) {
+            emit_multiple_values_picture(edits, element, item, object_refs, assets)
+                .context(rules::MULTIPLE_PICTURE)?;
+        }
+    }
     for rule in FACT_RULES {
         if !rule.tags.contains(&tag.as_str()) {
             continue;
         }
         let code = match rule.source {
             FactSource::ItemPair(revision, first, second) => {
-                let first = fact_node(FactSource::Item(revision, first), facts, item, command)?;
-                let second = fact_node(FactSource::Item(revision, second), facts, item, command)?;
+                let first = read(FactSource::Item(revision, first), rule.element)?;
+                let second = read(FactSource::Item(revision, second), rule.element)?;
                 match (
                     first.and_then(Node::as_leaf),
                     second.and_then(Node::as_leaf),
@@ -434,7 +561,7 @@ fn apply_rules(
                 }
             }
             source => {
-                let Some(node) = fact_node(source, facts, item, command)? else {
+                let Some(node) = read(source, rule.element)? else {
                     continue;
                 };
                 node.as_leaf()
@@ -445,12 +572,14 @@ fn apply_rules(
             }
         };
         let code = code.as_str();
-        let value = rule
+        let value = match rule
             .values_for(&tag)
             .iter()
             .find(|entry| entry.brace == code)
-            .map(|entry| entry.xml)
-            .ok_or_else(|| anyhow!("<{tag}> {}: unknown 8.5 code {code}", rule.element))?;
+        {
+            Some(entry) => entry.xml,
+            None => slots::scalar_xml(&tag, rule.element, code)?,
+        };
         for old in std::iter::once(rule.element).chain(rule.replaces.iter().copied()) {
             for child in edits.direct_children(element, old) {
                 edits.remove(child);
@@ -473,9 +602,8 @@ fn apply_rules(
     // (88 buttons of the БСП 8.5 ServiceDesk extension, none of them the other
     // way round), while the 8.3.27 slot that also says so is set on six of the
     // eight default buttons and left `0` on two.
-    if tag == "Button"
-        && fact_node(FactSource::Item("34", 5), facts, item, command)?.and_then(Node::as_leaf)
-            == Some("0")
+    if ibcmd_form_schema::FormButtonCommonSchema::is_item_tag(&tag)
+        && read(rules::BUTTON_IMPORTANCE, "ButtonImportance")?.and_then(Node::as_leaf) == Some("0")
         && edits.direct_children(element, "DefaultButton").is_empty()
     {
         edits.insert_child(
@@ -483,6 +611,49 @@ fn apply_rules(
             "DefaultButton",
             "<DefaultButton>true</DefaultButton>\r\n",
         )?;
+    }
+    Ok(())
+}
+
+fn emit_multiple_values_picture(
+    edits: &mut XmlEdits<'_>,
+    element: usize,
+    item: &FormItemFactsV8_5_1,
+    object_refs: &std::collections::BTreeMap<String, String>,
+    assets: &mut Vec<ibcmd_form_body::FormItemAsset>,
+) -> Result<()> {
+    let Some(Node::List(block)) = item.bag.get(form_slots::MULTIPLE_VALUES_BLOCK) else {
+        bail!("missing multiple-value settings");
+    };
+    if matches!(block.as_slice(), [node] if node.as_leaf() == Some(form_slots::INACTIVE_BLOCK)) {
+        return Ok(());
+    }
+    let fields: Vec<_> = block.iter().map(|n| n.as_leaf().unwrap_or("")).collect();
+    if !form_slots::is_multiple_values_tuple(&fields) {
+        bail!("unknown multiple-value settings");
+    }
+    let name = rules::MULTIPLE_PICTURE;
+    let mut payload = None;
+    let picture = block
+        .get(form_slots::MULTIPLE_VALUES_PICTURE)
+        .context("missing picture member")?;
+    if let Some(body) = fact_object_xml(
+        FactObject::Picture,
+        name,
+        picture,
+        object_refs,
+        &mut payload,
+    )? {
+        if let Some((file_name, content)) = payload {
+            let item_name = element_name(edits, element)
+                .ok_or_else(|| anyhow!("anonymous InputField with an inline picture"))?;
+            assets.push(ibcmd_form_body::FormItemAsset {
+                item_name,
+                file_name,
+                content,
+            });
+        }
+        edits.insert_child(element, name, &body)?;
     }
     Ok(())
 }
@@ -613,8 +784,15 @@ pub fn apply_form_facts_for_dialect(
     writes_picture_color: bool,
 ) -> Result<(String, Vec<ibcmd_form_body::FormItemAsset>)> {
     let mut assets = Vec::new();
-    let mut edits = XmlEdits::new(&xml)?;
+    let mut edits = XmlEdits::new(&xml).context("8.5 Form.xml")?;
     let root = edits.root()?;
+    let refusal = |edits: &XmlEdits<'_>, element: usize, error: anyhow::Error| {
+        let version = if writes_picture_color { "2.21" } else { "2.22" };
+        let tag = &edits.elements[element].tag;
+        let name = element_name(edits, element).unwrap_or_default();
+        let id = edits.elements[element].id.as_deref().unwrap_or("-");
+        anyhow!("{version} Form.xml <{tag}> {name} (id {id}) {error:#}")
+    };
     apply_rules(
         &mut edits,
         root,
@@ -625,8 +803,10 @@ pub fn apply_form_facts_for_dialect(
         adoption,
         &mut assets,
         writes_picture_color,
-    )?;
-    apply_choice_value_pictures(&mut edits, facts, object_refs)?;
+    )
+    .map_err(|error| refusal(&edits, root, error))?;
+    apply_choice_value_pictures(&mut edits, facts, object_refs)
+        .context("Form.xml ChoiceList.Picture")?;
     match facts.root_scale.as_deref() {
         None | Some("100") => {}
         Some(scale) => {
@@ -678,7 +858,8 @@ pub fn apply_form_facts_for_dialect(
                 adoption,
                 &mut assets,
                 writes_picture_color,
-            )?;
+            )
+            .map_err(|error| refusal(&edits, element, error))?;
             if edits.elements[element].tag == "HTMLDocumentField"
                 && let Some(Node::List(tuple)) = item.bag_tail.first()
                 && let [_, _, _, code, width, _, _] = tuple.as_slice()
@@ -701,10 +882,12 @@ pub fn apply_form_facts_for_dialect(
                 &edits.elements[element].tag,
                 &item.revision,
             ) {
-                omit_automatic_button_background(&mut edits, element)?;
+                omit_automatic_button_background(&mut edits, element)
+                    .map_err(|error| refusal(&edits, element, error))?;
             }
             if writes_default_button_importance {
-                default_button_importance(&mut edits, element, item)?;
+                default_button_importance(&mut edits, element, item)
+                    .map_err(|error| refusal(&edits, element, error))?;
             }
         }
     }
@@ -720,10 +903,14 @@ pub fn apply_form_facts_for_dialect(
                 adoption,
                 &mut assets,
                 writes_picture_color,
-            )?;
+            )
+            .map_err(|error| refusal(&edits, element, error))?;
         }
     }
-    Ok((finish_xml_2_21_edits(edits)?, assets))
+    let xml = edits
+        .finish_with_order(slots::child_order)
+        .map_err(|error| anyhow!("8.5 Form.xml child order {error}"))?;
+    Ok((xml, assets))
 }
 
 #[cfg(test)]
@@ -754,12 +941,161 @@ mod tests {
             revision: "34".to_owned(),
             // Members 0..=5 appended; member 5 is the importance.
             tail: (0..6)
-                .map(|index| Node::Leaf(if index == 5 { importance } else { "0" }.to_owned()))
+                .map(|index| match index {
+                    1 => Node::Leaf(ibcmd_format_schema::form::EMPTY_PICTURE_BRACE.to_owned()),
+                    5 => Node::Leaf(importance.to_owned()),
+                    _ => Node::Leaf("0".to_owned()),
+                })
                 .collect(),
             // The record ahead of them; its last member (51) is the
             // main-server-unavailable behavior.
             record: vec![Node::Leaf("0".to_owned()); 60],
             ..FormItemFactsV8_5_1::default()
+        }
+    }
+
+    #[test]
+    fn all_modern_siblings_together_follow_native_constraints() -> Result<()> {
+        use ibcmd_schema::form_slots::Build;
+        use std::collections::BTreeSet;
+
+        // Each line is an ordered chain, independent of the other lines.
+        // The transitive reduction retains every observed comparison without
+        // imposing a tie-break on unrelated siblings. See form-slots-85.md.
+        let cases = include_str!("native_sibling_order.txt").replace("\r\n", "\n");
+        for (build, version) in [(Build::V851, "2.21"), (Build::V854, "2.22")] {
+            let mut owners = BTreeSet::new();
+            for case in cases.trim().split("\n\n") {
+                let (header, chains) = case.split_once('\n').expect("owner and sibling chains");
+                let (dialect, tag) = header.split_once(' ').expect("dialect and owner");
+                if dialect != "*" && dialect != version {
+                    continue;
+                }
+                assert!(owners.insert(tag), "{version} duplicate <{tag}>");
+                let mut names: BTreeSet<_> = chains.split_ascii_whitespace().collect();
+                let probes = build.controls().get(tag);
+                if let Some(properties) = probes {
+                    names.extend(properties.keys().map(String::as_str));
+                }
+                // Ordering only. These placeholders need no property values,
+                // bindings or mutually exclusive control modes.
+                let source = format!("<{tag}>\r\n</{tag}>");
+                let mut edits = XmlEdits::new(&source)?;
+                for &name in names.iter().rev() {
+                    edits.insert_child(0, name, &format!("<{name}/>\r\n"))?;
+                }
+                let xml = edits.finish_with_order(slots::child_order)?;
+                let result = XmlEdits::new(&xml)?;
+                let ranks: BTreeMap<_, _> = result.elements[0]
+                    .children
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &child)| (result.elements[child].tag.as_str(), i))
+                    .collect();
+                assert_eq!(ranks.len(), names.len(), "{version} <{tag}>");
+                for chain in chains.lines() {
+                    let path: Vec<_> = chain.split_ascii_whitespace().collect();
+                    for pair in path.windows(2) {
+                        assert!(
+                            ranks[pair[0]] < ranks[pair[1]],
+                            "{version} <{tag}> expected {} before {}",
+                            pair[0],
+                            pair[1]
+                        );
+                    }
+                }
+                // The isolated field sweeps supply these anchors even for
+                // the four kinds absent from the native trees.
+                if FIELD_TAGS.contains(&tag) {
+                    for name in probes.expect("field sweep").keys() {
+                        let rank = ranks[name.as_str()];
+                        assert!(
+                            ranks["DataPath"] < rank && rank < ranks["ContextMenu"],
+                            "{version} <{tag}> {name} outside the field anchors"
+                        );
+                    }
+                }
+            }
+            assert_eq!(owners.len(), build.controls().len() + 2);
+            for tag in build.controls().keys() {
+                assert!(owners.contains(tag.as_str()), "{version} missing <{tag}>");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_edit_follows_the_column_header_footer_and_required_mark() -> Result<()> {
+        let xml = concat!(
+            "<InputField>\r\n",
+            "\t<EditMode>EnterOnInput</EditMode>\r\n",
+            "\t<ShowInHeader>false</ShowInHeader>\r\n",
+            "\t<FooterDataPath>Rows</FooterDataPath>\r\n",
+            "\t<MarkRequiredComplete>true</MarkRequiredComplete>\r\n",
+            "\t<CellHyperlinkRepresentation>Show</CellHyperlinkRepresentation>\r\n",
+            "</InputField>"
+        );
+        let mut edits = XmlEdits::new(xml)?;
+        add_simple(&mut edits, 0, "AutoEditMode", "true")?;
+        assert_eq!(
+            edits.finish_with_order(slots::child_order)?,
+            xml.replace(
+                "\t<CellHyperlinkRepresentation>",
+                "\t<AutoEditMode>true</AutoEditMode>\r\n\t<CellHyperlinkRepresentation>"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_scalar_domains_reject_unknown_wire_codes() {
+        for (tag, name) in [
+            ("Table", "RowActionsShowType"),
+            ("Button", "PictureLocation"),
+            ("InputField", "TimeChoiceMode"),
+        ] {
+            assert!(slots::scalar_xml(tag, name, "999").is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_slots_report_the_form_owner_and_property() {
+        for (tag, property, item) in [
+            (
+                "Button",
+                "BackPicture",
+                FormItemFactsV8_5_1 {
+                    revision: "34".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "InputField",
+                "MultipleValuesPicture",
+                FormItemFactsV8_5_1 {
+                    bag_revision: Some("38".into()),
+                    bag_tail: vec![
+                        Node::Leaf("{1,0}".into()),
+                        Node::Leaf(ibcmd_format_schema::form::EMPTY_PICTURE_BRACE.into()),
+                        Node::Leaf("{1,0}".into()),
+                    ],
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let xml = form(&format!("<{tag} name=\"Probe\" id=\"17\"></{tag}>"));
+            let facts = FormFactsV8_5_1 {
+                items: BTreeMap::from([("17".into(), item)]),
+                ..Default::default()
+            };
+            let Err(error) = apply_form_facts_8_5_1(xml, &facts, &BTreeMap::new(), None, false)
+            else {
+                panic!("Form <{tag}> accepted missing {property}");
+            };
+            let message = format!("{error:#}");
+            for part in ["Form", tag, "Probe", "17", property] {
+                assert!(message.contains(part), "{message}");
+            }
         }
     }
 
@@ -963,6 +1299,7 @@ mod tests {
         let block = format!("{{1,{event_id},\"ClickHandler\",1,0,{event_id},0,1}}");
         let adoption = adoption_without_base_form(&block).unwrap();
         let mut tail = vec![Node::Leaf("0".to_owned()); 13];
+        tail[3] = Node::Leaf(ibcmd_format_schema::form::EMPTY_PICTURE_BRACE.to_owned());
         tail[4] = ibcmd_form_body::layout_8_5_1::parse_node(&block).unwrap();
         let mut facts = FormFactsV8_5_1::default();
         facts.items.insert(

@@ -317,14 +317,16 @@ fn rewrite_report(
         if let Some(bytes) = stored(&entry.logical_name) {
             entry.packed_bytes = bytes;
         }
+        // Drop the inventory before a real descriptor can acquire the same
+        // path when its internal folder is stripped.
+        entry
+            .outputs
+            .retain(|output| output != "ConfigDumpInfo.xml");
         for output in &mut entry.outputs {
             if let Some(rest) = output.strip_prefix(&prefix) {
                 *output = rest.to_owned();
             }
         }
-        entry
-            .outputs
-            .retain(|output| output != "ConfigDumpInfo.xml");
         if let Some(message) = &mut entry.message {
             *message = message
                 .replace(&format!(" {prefix}"), " ")
@@ -342,26 +344,17 @@ fn rewrite_report(
             packed_bytes: bytes,
             disposition: StorageExportDisposition::Supported,
             outputs: Vec::new(),
+            no_file_kind: Some("ExternalReferences"),
+            warning: None,
             message: Some("configuration references, used to resolve types".into()),
         });
     }
-    storage.physical_entries = entries.len();
-    let count = |d: StorageExportDisposition| {
-        storage
-            .entries
-            .iter()
-            .filter(|entry| entry.disposition == d)
-            .count()
-    };
-    let (supported, opaque, failed) = (
-        count(StorageExportDisposition::Supported),
-        count(StorageExportDisposition::Opaque),
-        count(StorageExportDisposition::Failed),
+    *storage = ibcmd_cf::export::StorageExportReport::from_parts(
+        storage.source_profile.take(),
+        entries.len(),
+        storage.entries.len(),
+        std::mem::take(&mut storage.entries),
     );
-    storage.supported = supported;
-    storage.opaque = opaque;
-    storage.failed = failed;
-    storage.logical_entries = storage.entries.len();
 }
 
 #[cfg(test)]
@@ -410,7 +403,7 @@ mod tests {
                 3,
                 vec![
                     entry(&main.object_id, 99, &["DataProcessors/Ввод.xml"], None),
-                    entry("versions", 77, &[], None),
+                    entry("versions", 77, &["ConfigDumpInfo.xml"], None),
                     entry(
                         "root",
                         10,
@@ -434,6 +427,7 @@ mod tests {
         );
         assert_eq!(main_entry.outputs, vec!["Ввод.xml".to_owned()]);
         assert_eq!(storage.entries[1].packed_bytes, 30);
+        assert!(storage.entries[1].outputs.is_empty());
         assert_eq!(
             storage.entries[2].message.as_deref(),
             Some("Ввод/Forms/Ф/Ext/Form.xml withheld (x)")

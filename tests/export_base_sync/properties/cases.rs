@@ -48,6 +48,123 @@ fn vendor_body_is_exported_without_invalidating_listed_rows() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_supplier_list_rename_rebuilds_the_cf_tree() -> Result<()> {
+    let dir = common::temp_dir("cf-rename-vendor");
+    let mut rows = Rows::load(&dir);
+    let supplier = b"unchanged vendor";
+    let vendors = vendor_rows(CONFIG, &rows.0[CONFIG], supplier)?;
+    let list = vendors[0].0.clone();
+    rows.0.extend(vendors);
+    let renamed = rows.plain(&list)?.replace("Supplier", "Renamed");
+    rows.pair(&dir, &list, renamed.as_bytes())?;
+    let tree = dir.join("indexed");
+    for (name, flag) in [("old.cf", "--index"), ("new.cf", "--update")] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(dir.join(name))
+            .arg(&tree)
+            .arg(flag)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        if flag == "--update" {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(report["update"]["mode"], "full", "{report}");
+            assert_eq!(
+                report["update"]["reason"], "a supplier list changed",
+                "{report}"
+            );
+        }
+    }
+    let files = tree.join("Ext/ParentConfigurations");
+    assert!(!files.join("Supplier.cf").exists());
+    assert_eq!(fs::read(files.join("Renamed.cf"))?, supplier);
+    Ok(())
+}
+
+#[test]
+fn an_incremental_cf_update_keeps_the_missing_supplier_warning() -> Result<()> {
+    let dir = common::temp_dir("cf-update-missing-supplier");
+    let mut rows = Rows::load(&dir);
+    let other = "22222222-2222-4222-8222-222222222222";
+    let vendors = vendor_rows(CONFIG, &rows.0[CONFIG], b"present")?;
+    let list = vendors[0].0.clone();
+    rows.0.extend(vendors);
+    let suppliers = format!(
+        r#"{{6,0,2,{VENDOR},0,{CONFIG},"1","A","First",0,{other},0,{CONFIG},"1","B","Second",0,1,0}}"#
+    );
+    rows.insert(&list, suppliers.as_bytes())?;
+    let interface = "00000000-0000-0000-0000-000000000002.a";
+    rows.insert(interface, br#"{7,1,1,{0},{0,{0,{"B",1},0}},0,0,0,0,0}"#)?;
+    rows.pair(&dir, interface, b"{7,0,0,0,0,0,0}")?;
+    let tree = dir.join("tree");
+    for (name, flag) in [("old.cf", "--index"), ("new.cf", "--update")] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(dir.join(name))
+            .arg(&tree)
+            .arg(flag)
+            .output()?;
+        let warning = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{warning}");
+        assert!(
+            warning.lines().any(|line| {
+                line.contains("unresolved_parent_configurations")
+                    && line.contains(&list)
+                    && line.contains("Second.cf")
+                    && !line.contains("First.cf")
+            }),
+            "{warning}"
+        );
+        if flag == "--update" {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(report["update"]["mode"], "incremental", "{report}");
+            assert!(!tree.join("Ext/CommandInterface.xml").exists());
+        }
+        assert_eq!(
+            fs::read(tree.join("Ext/ParentConfigurations/First.cf"))?,
+            b"present"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sync_removes_only_the_renamed_supplier_from_an_existing_tree() -> Result<()> {
+    let dir = common::temp_dir("sync-multi-vendor");
+    let mut rows = Rows::load(&dir);
+    let other = "22222222-2222-4222-8222-222222222222";
+    let vendors = vendor_rows(CONFIG, &rows.0[CONFIG], b"first")?;
+    let list = vendors[0].0.clone();
+    rows.0.extend(vendors);
+    rows.insert(&format!("{CONFIG}.{other}"), &deflate_raw(b"second")?)?;
+    let old = format!(
+        r#"{{6,0,2,{VENDOR},0,{CONFIG},"1","A","First",0,{other},0,{CONFIG},"1","B","Second",0,1,0}}"#
+    );
+    rows.insert(&list, old.as_bytes())?;
+    rows.pair(&dir, &list, old.replace("Second", "Renamed").as_bytes())?;
+    let synced = dir.join("synced");
+    let files = synced.join("Ext/ParentConfigurations");
+    let old_rows = dir.join("old");
+    let new_rows = dir.join("new");
+    rows_of(&dir.join("old.cf"), &old_rows);
+    rows_of(&dir.join("new.cf"), &new_rows);
+    dump(&old_rows, &synced, &[]);
+    assert_eq!(fs::read(files.join("Second.cf"))?, b"second");
+    fs::write(files.join("Local.cf"), b"unlisted")?;
+    let base = synced.join("ConfigDumpInfo.xml");
+    dump(
+        &new_rows,
+        &synced,
+        &["--base".as_ref(), base.as_os_str(), "--sync".as_ref()],
+    );
+    assert!(!files.join("Second.cf").exists());
+    assert_eq!(fs::read(files.join("First.cf"))?, b"first");
+    assert_eq!(fs::read(files.join("Renamed.cf"))?, b"second");
+    assert_eq!(fs::read(files.join("Local.cf"))?, b"unlisted");
+    Ok(())
+}
+
 fn add_interface(rows: &mut Rows, id: &str) -> Result<()> {
     let interface = r#"{7,1,1,{0,TARGET},{0,{0,{"B",1},0}},0,0,0,0,0}"#.replace("TARGET", id);
     rows.insert(

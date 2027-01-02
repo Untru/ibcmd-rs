@@ -253,6 +253,44 @@ mod tests {
     use ibcmd_format_schema::form_xml_order::child_order_2_21;
 
     #[test]
+    fn child_items_width_is_preserved_and_checked_on_each_owner() {
+        for target in [ProfileId::V8_5_1, ProfileId::V8_5_4] {
+            for owner in ["Form", "Page", "UsualGroup"] {
+                let upgrade = |width: &str| {
+                    let property = format!("<ChildItemsWidth>{width}</ChildItemsWidth>");
+                    let content = if owner == "Form" {
+                        format!("\t{property}\r\n")
+                    } else {
+                        format!(
+                            "\t<ChildItems>\r\n\t\t<{owner} name=\"Item\" id=\"1\">\r\n\
+                             \t\t\t{property}\r\n\t\t</{owner}>\r\n\t</ChildItems>\r\n"
+                        )
+                    };
+                    migrate_form_xml(
+                        &format!("<Form>\r\n{content}</Form>\r\n"),
+                        ProfileId::V8_3_27,
+                        target,
+                        child_order_2_21,
+                    )
+                };
+                for width in [
+                    "Equal",
+                    "LeftWide",
+                    "LeftWidest",
+                    "LeftNarrow",
+                    "LeftNarrowest",
+                ] {
+                    let xml = upgrade(width).unwrap();
+                    assert_eq!(xml.matches("<ChildItemsWidth>").count(), 1);
+                    assert!(xml.contains(&format!("<ChildItemsWidth>{width}</ChildItemsWidth>")));
+                }
+                let error = upgrade("UnknownWidth").unwrap_err().to_string();
+                assert!(error.contains("ChildItemsWidth") && error.contains("UnknownWidth"));
+            }
+        }
+    }
+
+    #[test]
     fn upgrades_all_seven_managed_form_families_via_form_ir_migration() {
         let input = concat!(
             "<Form>\r\n",
@@ -287,6 +325,9 @@ mod tests {
             "\t\t<PictureField name=\"PF\" id=\"8\">\r\n",
             "\t\t\t<TextColor>style:AccentColor</TextColor>\r\n",
             "\t\t</PictureField>\r\n",
+            "\t\t<Table name=\"Alternating\" id=\"9\">\r\n",
+            "\t\t\t<UseAlternationRowColor>true</UseAlternationRowColor>\r\n",
+            "\t\t</Table>\r\n",
             "\t</ChildItems>\r\n",
             "</Form>\r\n",
         );
@@ -298,6 +339,8 @@ mod tests {
         assert!(!actual.contains("LockOwnerWindow"));
         assert!(actual.contains("<ShowCommandBar>true</ShowCommandBar>"));
         assert!(actual.contains("<RowSelectionMode>Cell</RowSelectionMode>"));
+        assert!(!actual.contains("<UseAlternationRowColor>"));
+        assert_eq!(actual.matches("<UseAlternationRowColorBWA>").count(), 1);
         assert!(actual.contains("<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>"));
         assert!(actual.contains("<HorizontalLinesBWA>false</HorizontalLinesBWA>"));
         assert!(!actual.contains("<HorizontalLines>"));
@@ -317,20 +360,49 @@ mod tests {
         );
         assert!(!actual.contains("<CheckBoxType>Auto</CheckBoxType>"));
         assert!(actual.contains("<PictureColor>style:AccentColor</PictureColor>"));
+        let expected_222: String = actual
+            .split_inclusive('\n')
+            .filter(|line| !line.contains("<PictureColor>"))
+            .collect();
         for (xml, from) in [
             (input, ProfileId::V8_3_27),
             (actual.as_str(), ProfileId::V8_5_1),
         ] {
             let modern = migrate_form_xml(xml, from, ProfileId::V8_5_4, child_order_2_21).unwrap();
             assert!(!modern.contains("PictureColor"));
-            assert!(modern.contains("<TextColor>#112233</TextColor>"));
-            assert!(modern.contains("<TextColor>style:AccentColor</TextColor>"));
+            assert_eq!(modern, expected_222, "{from:?}");
         }
 
         // Table must NOT synthesize MarkRequiredComplete from AutoMarkIncomplete (#905).
         let table_start = actual.find("<Table").unwrap();
         let table_end = actual.find("</Table>").unwrap();
         assert!(!actual[table_start..table_end].contains("MarkRequiredComplete"));
+    }
+
+    #[test]
+    fn legacy_upgrade_keeps_explicit_picture_colors_only_in_2_21() {
+        let controls = concat!(
+            "\t<ChildItems>\r\n",
+            "\t\t<PictureDecoration name=\"Icon\" id=\"1\">\r\n",
+            "\t\t\t<TextColor>#112233</TextColor>\r\n",
+            "\t\t\t<PictureColor>#445566</PictureColor>\r\n",
+            "\t\t</PictureDecoration>\r\n",
+            "\t\t<PictureField name=\"Image\" id=\"2\">\r\n",
+            "\t\t\t<PictureColor>style:AccentColor</PictureColor>\r\n",
+            "\t\t</PictureField>\r\n",
+            "\t</ChildItems>\r\n",
+        );
+        let input = format!("<Form>\r\n{controls}</Form>\r\n");
+        for target in [ProfileId::V8_5_1, ProfileId::V8_5_4] {
+            let xml =
+                migrate_form_xml(&input, ProfileId::V8_3_27, target, child_order_2_21).unwrap();
+            assert!(xml.contains("<WindowOpeningMode>DontBlock</WindowOpeningMode>"));
+            let expected: String = controls
+                .split_inclusive('\n')
+                .filter(|line| target == ProfileId::V8_5_1 || !line.contains("<PictureColor>"))
+                .collect();
+            assert!(xml.contains(&expected), "{target:?}");
+        }
     }
 
     #[test]

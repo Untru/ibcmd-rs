@@ -78,12 +78,17 @@ literal input number. Zero omits the XML property. The codec uses the same
 `u32` type as the other dimensions. The probes establish the encoding,
 not the platform's upper bound.
 
+The 8.5.1.1621 (XML 2.21) and 8.5.4.2145 (XML 2.22) sweeps covered 1 and 2.
+The same admission rule covers revision 48 records on 8.5. The native
+measurements for 17 and 300 cover only 8.3.27.2214.
+
 For stored edits, only an explicit `PeriodField.MinWidth` requests this
 cell. An explicit zero clears the value. Omission or numeric equality leaves
 the cell untouched. The patcher requires a unique stored field with a header
 and options recognized by `FormPeriodFieldSchema`. It refuses a missing,
 ambiguous or unknown target by property name. This comparison establishes
 no reset rule for omitted sizes or coordinates for other kinds of fields.
+XML 2.22 overlays remain unsupported.
 
 ## Limits
 

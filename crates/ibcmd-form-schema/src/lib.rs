@@ -494,14 +494,9 @@ pub fn form_item_spacing_xml(raw: &str) -> Option<&'static str> {
 }
 
 pub fn form_children_width_xml(raw: &str) -> Option<&'static str> {
-    match raw.trim() {
-        "1" => Some("Equal"),
-        "2" => Some("LeftWide"),
-        "3" => Some("LeftWidest"),
-        "4" => Some("LeftNarrow"),
-        "5" => Some("LeftNarrowest"),
-        _ => None,
-    }
+    ibcmd_format_schema::form::CHILD_ITEMS_WIDTH_VALUES
+        .from_brace(raw.trim())?
+        .xml
 }
 
 pub fn form_group_horizontal_align_xml(raw: &str) -> Option<&'static str> {
@@ -4774,6 +4769,10 @@ impl FormPeriodFieldSchema {
     pub fn item_tag_from_raw_layout(wrapper: &str, fields: &[&str]) -> Option<&'static str> {
         (matches!(wrapper, "37" | "48") && Self::options_slot_for_record(fields).is_some())
             .then_some(Self::XML_TAG)
+    }
+
+    pub fn record_options_are_measured(fields: &[&str], options: &[&str]) -> bool {
+        matches!(fields.first().copied(), Some("37" | "48")) && Self::options_are_measured(options)
     }
 
     /// Admit the measured geometry cohort; event and appearance variants

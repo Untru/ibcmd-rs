@@ -626,7 +626,7 @@ pub(crate) fn encode_field_value(
         (IrValue::Int(n), ValueKind::Int) => Ok(Brace::num(*n)),
         (IrValue::UInt(n), ValueKind::UInt) => Ok(Brace::atom(*n)),
         (IrValue::Str(s), ValueKind::EnumValueColor) => {
-            crate::application_codec::encode_color(s, resolver)
+            crate::application_codec::encode_color(s, profile, resolver)
         }
         (IrValue::Str(s), ValueKind::Str) => Ok(Brace::str(to_crlf(s))),
         (IrValue::Str(s), ValueKind::WrappedStr { trailing_const }) => Ok(brace_list![
@@ -1693,7 +1693,7 @@ pub fn decode_common_template_row(
     Ok(object)
 }
 
-// Both descriptor readers can use a newer schema than the requested profile.
+// Descriptor readers can use a newer schema than the requested profile.
 // Only project the public fields. Keep the stored header for later rewrites.
 pub(crate) fn project_extension_actions(object: &mut IrObject, profile: ProfileId) {
     use ibcmd_format_schema::md_object::{
@@ -1927,12 +1927,12 @@ pub fn encode_form_descriptor_row(object: &IrObject, profile: ProfileId) -> Resu
     crate::db_object_codec::encode_form_descriptor_row(object, profile)
 }
 
-/// Decodes an owned `Template` descriptor-only row (`{1, {2, <type>, <header>}, 0}`).
+/// Decodes an owned `Template` descriptor by its stored revision.
 pub fn decode_template_descriptor_row(row: &Brace, profile: ProfileId) -> Result<IrObject> {
     crate::db_object_codec::decode_template_descriptor_row(row, profile)
 }
 
-/// Encodes an owned `Template` descriptor-only row (`{1, {2, <type>, <header>}, 0}`).
+/// Encodes an owned `Template` descriptor using the profile's revision.
 pub fn encode_template_descriptor_row(object: &IrObject, profile: ProfileId) -> Result<Brace> {
     crate::db_object_codec::encode_template_descriptor_row(object, profile)
 }

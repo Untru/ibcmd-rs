@@ -9478,6 +9478,7 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
     use ibcmd_form_schema::FormPeriodFieldSchema as Period;
     validate_form_document_with(
         xml,
+        writes_8_5_layout(xml),
         Period::supports_xml_property,
         Period::xml_scalar_is_measured,
     )
@@ -9489,6 +9490,7 @@ pub fn validate_stored_form_xml_document(xml: &[u8]) -> Result<()> {
     use ibcmd_form_schema::FormPeriodFieldSchema as Period;
     validate_form_document_with(
         xml,
+        false,
         Period::supports_stored_xml_property,
         Period::stored_xml_scalar_is_measured,
     )
@@ -9496,15 +9498,20 @@ pub fn validate_stored_form_xml_document(xml: &[u8]) -> Result<()> {
 
 fn validate_form_document_with(
     xml: &[u8],
+    modern: bool,
     supports_period_property: fn(&str) -> bool,
     period_scalar_is_measured: fn(&str, &str) -> bool,
 ) -> Result<()> {
+    use form::load_8_5_1::extra_period_scalar;
+    use ibcmd_format_schema::form_v85_slots as sweep;
+
     let mut reader = quick_xml::NsReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut root_seen = false;
     let mut root_closed = false;
     let mut depth = 0usize;
     let mut period_depth = None;
+    let mut period_behavior = Vec::<String>::new();
     let mut period_properties = BTreeSet::new();
     loop {
         match reader.read_event_into(&mut buffer) {
@@ -9523,12 +9530,16 @@ fn validate_form_document_with(
                     ));
                 }
 
-                if period_depth == Some(depth) && !supports_period_property(&local) {
+                if period_depth == Some(depth)
+                    && !(supports_period_property(&local)
+                        || modern && extra_period_scalar(&local, None))
+                {
                     return Err(anyhow!("PeriodField property <{local}> is not measured"));
                 }
                 if period_depth == Some(depth)
                     && (event.name().as_ref() != local.as_bytes()
-                        || !period_properties.insert(local.clone()))
+                        || !(period_properties.insert(local.clone())
+                            || modern && local == sweep::SERVER_BEHAVIOR))
                 {
                     return Err(anyhow!(
                         "PeriodField has a duplicate or qualified property <{local}>"
@@ -9560,6 +9571,7 @@ fn validate_form_document_with(
                         ));
                     }
                     period_properties.clear();
+                    period_behavior.clear();
                     period_depth = Some(depth + 1);
                 }
                 if period_depth == Some(depth)
@@ -9589,10 +9601,15 @@ fn validate_form_document_with(
                             "PeriodField scalar <{local}> shape is not measured"
                         ));
                     }
-                    if !period_scalar_is_measured(&local, &value) {
+                    if !(period_scalar_is_measured(&local, &value)
+                        || modern && extra_period_scalar(&local, Some(&value)))
+                    {
                         return Err(anyhow!(
                             "PeriodField scalar <{local}> value or shape is not measured"
                         ));
+                    }
+                    if modern && local == sweep::SERVER_BEHAVIOR {
+                        period_behavior.push(value);
                     }
                     buffer.clear();
                     continue;
@@ -9651,6 +9668,15 @@ fn validate_form_document_with(
             }
             Ok(Event::End(_)) => {
                 if period_depth == Some(depth) {
+                    if period_behavior.len() > 1
+                        && (period_behavior.len() != 3
+                            || !period_behavior.windows(2).all(|p| p[0] == p[1]))
+                    {
+                        return Err(anyhow!(
+                            "Form.xml PeriodField has unexpected {} copies",
+                            sweep::SERVER_BEHAVIOR
+                        ));
+                    }
                     period_depth = None;
                 }
                 if depth == 0 {

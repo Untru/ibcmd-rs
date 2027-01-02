@@ -231,7 +231,21 @@ fn run(
         }
         Commands::Rows(command) => ibcmd_rs::commands::rows::run(command)?,
         Commands::Cf(args) => match ibcmd_rs::commands::cf::run(args) {
-            Ok(report) => println!("{}", serde_json::to_string_pretty(&report)?),
+            Ok(report) => {
+                if let ibcmd_rs::commands::cf::CfCommandReport::Export(result) = &report
+                    && let Some(export) = &result.export
+                {
+                    for row in &export.storage.entries {
+                        if let Some(code) = row.warning {
+                            eprintln!(
+                                "warning ({code}): {}",
+                                row.message.as_deref().unwrap_or(&row.logical_name)
+                            );
+                        }
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
             Err(error) => {
                 let rendered = serde_json::to_string_pretty(error.report())
                     .unwrap_or_else(|_| "{\"schema_version\":1,\"command\":\"cf\",\"ok\":false,\"errors\":[{\"code\":\"report_serialization_failed\",\"message\":\"failed to serialize CF error report\"}]}".to_owned());
@@ -828,6 +842,11 @@ fn run(
             };
             ibcmd_rs::settings::commands::prepare_dump_config(&mut args, subcommand)?;
             let report = ibcmd_rs::stored_objects::dump_config_locked(&args, lock.as_ref())?;
+            for warning in &report.warnings {
+                if warning != ibcmd_dump::mssql_dump::EXPORT_LOCK_WARNING {
+                    eprintln!("warning: {warning}");
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::MssqlSaveConfig(args) => {

@@ -71,6 +71,25 @@ fn a_59_tuple_gives_its_forms_the_compatibility_mode() {
 }
 
 #[test]
+fn rewriting_the_extension_root_preserves_the_module() {
+    let module_text = |case: &str| {
+        let bytes = fs::read(common::fixture(case).join("input.cfe")).unwrap();
+        let archive = ibcmd_v8::format15::parse(&bytes).unwrap();
+        let module = archive
+            .elements
+            .iter()
+            .find(|entry| entry.name.ends_with(".0"))
+            .expect("common module body");
+        ibcmd_module_blob::unpack_module_blob_text(module.data.as_deref().unwrap())
+            .expect("the extension stores a deflated module container")
+    };
+    assert_eq!(
+        module_text("old_roots/ext_v66"),
+        module_text("extension_roots/values")
+    );
+}
+
+#[test]
 fn an_extension_root_in_the_66_shape_is_written() {
     // ИР 7.77 (`{66,…}`) lost its whole extension Configuration.xml: the
     // writer looked for `{68,` or `{76,` only.
@@ -82,10 +101,16 @@ fn an_extension_root_in_the_66_shape_is_written() {
     );
     assert!(
         run.status.success(),
-        "{case}: {}",
-        String::from_utf8_lossy(&run.stdout)
+        "{case}: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
     );
     let expected = fs::read(common::fixture("extension_roots/values/Configuration.xml")).unwrap();
+    assert!(
+        common::files(&out.join("CommonModules"))
+            .iter()
+            .any(|(path, bytes)| path.ends_with("/Ext/Module.bsl") && !bytes.is_empty())
+    );
     let actual = fs::read(out.join("Configuration.xml")).unwrap_or_default();
     assert!(
         expected == actual,

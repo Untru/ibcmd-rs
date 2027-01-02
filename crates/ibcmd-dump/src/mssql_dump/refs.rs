@@ -37,7 +37,7 @@ use super::{
 use ibcmd_format_schema::configuration_root::{
     ROOT_ENVELOPE_TAG, ROOT_NON_SECTION_FIELDS, ROOT_SECTIONS, root_class_kind,
 };
-use ibcmd_format_schema::{basic_db_object as db, catalog, constant, enum_object};
+use ibcmd_format_schema::{basic_db_object as db, catalog, constant, enum_object, queue};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 #[allow(dead_code)]
@@ -51,8 +51,18 @@ pub(super) fn build_metadata_command_reference_index(
 pub(super) fn build_metadata_command_reference_index_from_texts(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, MetadataCommandReference> {
+    build_metadata_command_reference_index_from_sources(&SourceRows::new(rows, None))
+}
+
+pub(super) fn build_metadata_command_reference_index_from_sources(
+    sources: &SourceRows<'_>,
+) -> BTreeMap<String, MetadataCommandReference> {
+    let rows = sources.texts;
     // Read in parallel, inserted in row order.
     let per_row = |row: &MetadataTextRow| {
+        if !sources.may_own(row) {
+            return None;
+        }
         let (Some(kind), Some(header)) = (row.kind.as_deref(), row.header.as_ref()) else {
             return None;
         };
@@ -1203,8 +1213,8 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
 ) -> MetadataObjectReferenceIndexes {
     let rows = sources.texts;
     let mut index = MetadataObjectReferenceIndexes::default();
-    let subsystem_refs = build_subsystem_source_reference_index_from_texts(rows);
-    let recalculation_refs = build_calculation_recalculation_reference_index(rows);
+    let subsystem_refs = build_subsystem_refs_for_rows(sources);
+    let recalculation_refs = build_calculation_recalculation_reference_index(sources);
     // EDS children are named by their whole chain, not by `kind.name`.
     // An incomplete graph cannot drive the XML writer. Still retain the
     // owners recoverable from a partial inventory in that case.
@@ -1213,6 +1223,11 @@ pub(super) fn build_metadata_object_reference_indexes_with_children(
     // in row order: the index (and which uuids it saw twice) comes out
     // exactly as the sequential walk made it.
     let per_row = |(row, children): (&MetadataTextRow, &Option<RowChildReferences>)| {
+        // Skip the whole contribution, including inline children, before
+        // merging UUIDs that a live owner may also declare.
+        if !sources.may_own(row) {
+            return ReferenceOps::default();
+        }
         let owner = match eds {
             Some(eds) => eds.descriptor_name(&row.file_name),
             None => partial
@@ -1356,13 +1371,13 @@ impl CalculationRecalculationReference {
 }
 
 pub(super) fn build_calculation_recalculation_reference_index(
-    rows: &[MetadataTextRow],
+    sources: &SourceRows<'_>,
 ) -> BTreeMap<String, CalculationRecalculationReference> {
-    let headers_by_uuid = metadata_headers_by_uuid(rows);
+    let headers_by_uuid = metadata_headers_by_uuid(sources);
     let mut refs = BTreeMap::new();
     let mut owner_uuids = BTreeMap::<String, String>::new();
     let mut ambiguous = BTreeSet::new();
-    for row in rows {
+    for row in sources.texts.iter().filter(|row| sources.may_own(row)) {
         let (Some("CalculationRegister"), Some(owner)) = (row.kind.as_deref(), row.header.as_ref())
         else {
             continue;
@@ -1481,8 +1496,11 @@ fn insert_recalculation_dimension_refs(
     }
 }
 
-fn metadata_headers_by_uuid(rows: &[MetadataTextRow]) -> BTreeMap<String, MetadataHeader> {
-    rows.iter()
+fn metadata_headers_by_uuid(sources: &SourceRows<'_>) -> BTreeMap<String, MetadataHeader> {
+    sources
+        .texts
+        .iter()
+        .filter(|row| sources.may_own(row))
         .filter_map(|row| {
             row.header
                 .as_ref()
@@ -2019,6 +2037,21 @@ pub(super) fn standalone_child_reference(
     form_refs: &BTreeMap<String, FormSourceReference>,
     template_refs: &BTreeMap<String, TemplateSourceReference>,
 ) -> Option<String> {
+    if owner_kind == queue::KIND {
+        // Both inline kinds share the same wrapper. Only the collection
+        // identifies the role in native 2.22 ConfigDumpInfo.
+        let collection = queue::COLLECTIONS.iter().find(|collection| {
+            is_offset_inside_any_list_marker(
+                text,
+                marker_start,
+                &[&format!("{{{},", collection.class_uuid)],
+            )
+        })?;
+        return Some(format!(
+            "{owner_kind}.{owner_name}.{}.{}",
+            collection.xml_tag, child.name
+        ));
+    }
     if let Some(reference) = form_refs
         .get(&child.uuid)
         .and_then(form_source_reference_name)
@@ -3111,7 +3144,7 @@ pub(super) fn build_form_refs_for_rows(
     // row's folder alone does not name.
     let eds_dirs = sources.owner_dirs();
     let owned = |(row, is_form): (&MetadataTextRow, &bool)| {
-        if *is_form {
+        if *is_form || !sources.may_own(row) {
             return None;
         }
         let (Some(kind), Some(folder), Some(header)) =
@@ -3175,10 +3208,19 @@ pub(super) fn build_form_refs_for_rows(
     index
 }
 
+#[cfg(test)]
 pub(super) fn build_form_owner_resolution_diagnostics_from_texts(
     rows: &[MetadataTextRow],
     declared_common_forms: Option<&BTreeSet<String>>,
 ) -> BTreeMap<String, String> {
+    form_owner_diagnostics(&SourceRows::new(rows, None), declared_common_forms)
+}
+
+pub(super) fn form_owner_diagnostics(
+    sources: &SourceRows<'_>,
+    declared_common_forms: Option<&BTreeSet<String>>,
+) -> BTreeMap<String, String> {
+    let rows = sources.texts;
     let mut forms = Vec::<MetadataHeader>::new();
     let mut owner_paths_by_ref = BTreeMap::<String, BTreeSet<PathBuf>>::new();
 
@@ -3195,7 +3237,7 @@ pub(super) fn build_form_owner_resolution_diagnostics_from_texts(
         .collect::<BTreeSet<_>>();
 
     for row in rows {
-        if is_form_metadata_text(&row.text, &row.file_name) {
+        if !sources.may_own(row) || is_form_metadata_text(&row.text, &row.file_name) {
             continue;
         }
         let (Some(kind), Some(folder), Some(header)) =
@@ -3316,7 +3358,7 @@ pub(super) fn build_template_refs_for_rows<'a>(
         else {
             return None;
         };
-        if !metadata_kind_can_own_templates(kind) {
+        if !metadata_kind_can_own_templates(kind) || !sources.may_own(row) {
             return None;
         }
         let owner_path = eds_dirs.get(&header.uuid).cloned().unwrap_or_else(|| {
@@ -3360,15 +3402,16 @@ pub(super) fn build_template_refs_for_rows<'a>(
     let mut index = BTreeMap::new();
     // The root inventory decides which common templates exist at all; an
     // unlisted row is a stale store record the platform never exports.
-    let root_order = super::build_configuration_root_child_order_from_texts(metadata_texts);
+    let roots = configuration_root_metadata_file_names_from_texts(metadata_texts);
     for (template, declaration) in templates {
         let owner_matches = owner_paths_by_ref
             .get(&template.uuid)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let orphaned = declaration.common
-            && !root_order.is_empty()
-            && !root_order.contains_key(&template.uuid);
+            && roots
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&template.uuid));
         let relative_path = if let [owner_path] = owner_matches {
             owner_path
                 .join("Templates")
@@ -3413,13 +3456,19 @@ pub(super) fn build_subsystem_source_reference_index(
 pub(super) fn build_subsystem_source_reference_index_from_texts(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, SubsystemSourceReference> {
+    build_subsystem_refs_for_rows(&SourceRows::new(rows, None))
+}
+
+pub(super) fn build_subsystem_refs_for_rows(
+    sources: &SourceRows<'_>,
+) -> BTreeMap<String, SubsystemSourceReference> {
     let mut subsystems = BTreeMap::<String, (MetadataHeader, String)>::new();
 
-    for row in rows {
+    for row in sources.texts {
         let Some(kind) = row.kind.as_deref() else {
             continue;
         };
-        if kind != "Subsystem" {
+        if kind != ibcmd_format_schema::subsystem::KIND || !sources.may_own(row) {
             continue;
         }
         let Some(header) = row.header.as_ref() else {
@@ -4434,20 +4483,24 @@ pub(super) fn build_command_interface_reference_index(
 pub(super) fn build_command_interface_reference_index_from_texts(
     rows: &[MetadataTextRow],
 ) -> BTreeMap<String, String> {
-    let row_entries = parallel::install(|| {
-        rows.par_iter()
-            .enumerate()
-            .map(|(index, row)| (index, command_interface_reference_entries_from_text(row)))
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_else(|_| {
-        rows.iter()
-            .enumerate()
-            .map(|(index, row)| (index, command_interface_reference_entries_from_text(row)))
-            .collect::<Vec<_>>()
-    });
+    build_command_interface_reference_index_from_sources(&SourceRows::new(rows, None))
+}
+
+pub(super) fn build_command_interface_reference_index_from_sources(
+    sources: &SourceRows<'_>,
+) -> BTreeMap<String, String> {
+    let rows = sources.texts;
+    let per_row = |row: &MetadataTextRow| {
+        if sources.may_own(row) {
+            command_interface_reference_entries_from_text(row)
+        } else {
+            Vec::new()
+        }
+    };
+    let row_entries = parallel::install(|| rows.par_iter().map(per_row).collect::<Vec<_>>())
+        .unwrap_or_else(|_| rows.iter().map(per_row).collect());
     let mut index = BTreeMap::new();
-    for (_, entries) in row_entries {
+    for entries in row_entries {
         for (uuid, reference) in entries {
             index.insert(uuid, reference);
         }

@@ -30,6 +30,21 @@ fn index_test_header(tag: &str, id: &str) -> String {
 }
 
 #[test]
+fn supplier_body_requires_the_full_archive_before_update() {
+    let out = crate::test_scratch::TestScratch::new("supplier-update");
+    let body =
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned();
+    let result = export_cf_update_to_source(
+        "2.20",
+        vec![(body.clone(), Vec::new())],
+        &BTreeSet::from([body]),
+        &out,
+        InfobaseConfigSourceVersion::V2_20,
+    );
+    assert!(result.is_err_and(|error| error.is::<FullCfExportRequired>()));
+}
+
+#[test]
 fn innermost_walk_keeps_old_wrapper_rules_and_skips_only_direct_v4_headers() {
     let id = "10000000-1111-4111-8111-111111111111";
     let innermost = |text: &str| {
@@ -828,6 +843,21 @@ fn source_asset_discovery_fails_closed_for_recognized_family_decoder_misses() {
 }
 
 #[test]
+fn only_a_complete_empty_aggregate_row_set_can_be_omitted() {
+    for (rows, empty) in [("{0,0}", true), ("{0,1}", false), ("{0,0,{0}}", false)] {
+        let plain = r##"{0,{9,{3,{0,"Id",{0,{"#"}}},{0,"UseCode",{0,{"N"}}},{0,"Periodicity",{0,{"N"}}}},{0,0,ROWS}}}"##
+            .replace("ROWS", rows);
+        let decoded =
+            parse_accumulation_register_aggregates_blob(&deflate_for_test(plain.as_bytes()));
+        assert_eq!(
+            decoded.is_some_and(|items| items.is_empty()),
+            empty,
+            "{rows}"
+        );
+    }
+}
+
+#[test]
 fn source_asset_discovery_fails_closed_for_aggregate_decoder_miss() {
     let register_uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
     let body_id = format!("{register_uuid}.3");
@@ -857,6 +887,7 @@ fn source_asset_discovery_fails_closed_for_aggregate_decoder_miss() {
     let misses = source_asset_discovery_misses(
         &eds_export::SourceRows::new(&[metadata], None),
         &file_names,
+        &BTreeSet::new(),
         &rows_by_file_name,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -1345,6 +1376,13 @@ fn maps_additional_object_family_module_suffixes_to_source_layout() {
             "Status",
             "0",
             PathBuf::from("Enums/Status/Ext/ManagerModule.bsl"),
+        ),
+        (
+            "Queue",
+            "Queues",
+            "Events",
+            "1",
+            PathBuf::from("Queues/Events/Ext/ManagerModule.bsl"),
         ),
         (
             "Task",
@@ -2801,6 +2839,7 @@ fn maps_selected_configuration_ext_headers_without_module_group() {
     let paths = source_asset_paths_with_indexes(
         &rows,
         &eds_export::SourceRows::new(&[], None),
+        &BTreeSet::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -2854,6 +2893,7 @@ fn does_not_treat_orphan_picture_suffix_as_configuration_splash() {
     let paths = source_asset_paths_with_indexes(
         &rows,
         &eds_export::SourceRows::new(&[], None),
+        &BTreeSet::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -2902,6 +2942,7 @@ fn publishes_the_plain_row_when_superseded_generations_claim_its_path() {
     let paths = source_asset_paths_with_indexes(
         &rows,
         &eds_export::SourceRows::new(&[], None),
+        &BTreeSet::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -4480,6 +4521,7 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         Vec::new(),
     );
     omitted.message = Some("native omits this source asset".to_owned());
+    omitted.no_file_kind = Some("EmptyHelp");
     let mut assets = SourceAssetCompletenessReport {
         native_omitted: 1,
         ..Default::default()
@@ -4502,6 +4544,10 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         }),
     };
     assert_eq!(report.complete_source_paths().unwrap().len(), 1);
+    report.storage.entries[1].no_file_kind = None;
+    let error = report.complete_source_paths().unwrap_err().to_string();
+    assert!(error.contains("extension writer is incomplete"), "{error}");
+    report.storage.entries[1].no_file_kind = Some("EmptyHelp");
     // Keep the legacy JSON contract unchanged, including informative notes.
     assert!(
         serde_json::to_value(&report)
@@ -4516,6 +4562,13 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         .assets
         .finish_inventory(SourceAssetCompletenessScope::Full, false, 1);
     assert!(report.complete_source_paths().is_err());
+    // Both checks fail. The receipt explains the loss more precisely.
+    report.storage.entries[1].no_file_kind = None;
+    let error = report.complete_source_paths().unwrap_err().to_string();
+    assert!(
+        error.contains("source asset candidate set is incomplete"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -8784,6 +8837,54 @@ fn writes_chart_of_characteristic_types_predefined_data_with_types() {
     );
 }
 
+fn help_form_descriptor(form_uuid: &str) -> String {
+    format!(
+        "{{1,\r\n{{0,\r\n{{13,\r\n{{3,\r\n{{1,0,{form_uuid}}},\"ItemForm\",{{1,\"en\",\"Item form\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,{{0}}\r\n}}\r\n}},0}}"
+    )
+}
+
+#[test]
+fn only_typed_help_rows_account_for_the_exact_empty_stub() {
+    let root = std::env::temp_dir().join(format!("ibcmd-empty-help-{}", uuid::Uuid::new_v4()));
+    let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+    fs::create_dir(&root).unwrap();
+    let catalog = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let form = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+    let subsystem = "cccccccc-cccc-4ccc-cccc-cccccccccccc";
+    let stub = "\u{feff}{5,0,0}";
+    let record = |name: &str, text: &str| {
+        packed_config_row(name.to_owned(), deflate_for_test(text.as_bytes())).unwrap()
+    };
+    let rows = vec![
+        record(
+            catalog,
+            &catalog_metadata_text_for_test("57", catalog, "Products", &[form], &[]),
+        ),
+        record(form, &help_form_descriptor(form)),
+        record(
+            subsystem,
+            &subsystem_source_for_test(subsystem, "Admin", "Admin", true, false, false, &[]),
+        ),
+        record(&format!("{catalog}.1"), stub),
+        record(&format!("{form}.1"), stub),
+        record(&format!("{subsystem}.0"), stub),
+        record(&format!("{catalog}.99"), stub),
+    ];
+    let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
+    let row = |id: &str| dumped.rows.iter().find(|row| row.file_name == id).unwrap();
+    for id in [
+        format!("{catalog}.1"),
+        format!("{form}.1"),
+        format!("{subsystem}.0"),
+    ] {
+        assert_eq!(row(&id).no_file_kind, Some("EmptyHelp"), "{id}");
+        assert!(row(&id).source_outputs().is_empty());
+        let affected = &dumped.source_assets.affected_assets;
+        assert!(!affected.iter().any(|a| a.source_row_id == id));
+    }
+    assert_eq!(row(&format!("{catalog}.99")).no_file_kind, None);
+}
+
 #[test]
 fn writes_form_help_xml_and_html_to_source_layout() {
     let root = std::env::temp_dir().join(format!(
@@ -8798,12 +8899,7 @@ fn writes_form_help_xml_and_html_to_source_layout() {
         catalog_metadata_text_for_test("57", catalog_uuid, "Products", &[form_uuid], &[])
             .as_bytes(),
     );
-    let form_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{0,\r\n{{13,\r\n{{3,\r\n{{1,0,{form_uuid}}},\"ItemForm\",{{1,\"en\",\"Item form\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,{{0}}\r\n}}\r\n}},0}}"
-            )
-            .as_bytes(),
-        );
+    let form_metadata = deflate_for_test(help_form_descriptor(form_uuid).as_bytes());
     let help = deflate_for_test(b"{5,1,\"ru\",{#base64:PGgxPkZvcm08L2gxPg==},0}");
     let rows = vec![
         ConfigRow {
@@ -15925,47 +16021,128 @@ fn writes_role_rights_to_source_layout() {
     let configuration_uuid = "dddddddd-dddd-4ddd-dddd-dddddddddddd";
     let web_service_uuid = "99999999-9999-4999-9999-999999999999";
     let operation_uuid = "88888888-8888-4888-8888-888888888888";
-    let role_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{6,\r\n{{3,\r\n{{1,0,{role_uuid}}},\"Editor\",{{1,\"en\",\"Editor\"}},\"\"}},0}}\r\n}}"
-            )
-            .as_bytes(),
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_descriptor, index::ObjectEntry,
+    };
+    let mut context = DescriptorContext::standalone("2.20");
+    let role_path = Path::new("Roles/Editor.xml");
+    for (kind, name, uuid) in [
+        ("Role", "Editor", role_uuid),
+        ("Catalog", "Products", catalog_uuid),
+        ("InformationRegister", "Prices", register_uuid),
+        ("WebService", "RemoteApi", web_service_uuid),
+    ] {
+        let full_name = format!("{kind}.{name}");
+        context.index.objects.insert(
+            full_name.clone(),
+            ObjectEntry {
+                kind: kind.into(),
+                name: name.into(),
+                uuid: uuid.into(),
+                full_name,
+                path: PathBuf::from(format!("{kind}s/{name}.xml")),
+            },
         );
-    // Rights refer to the configuration by its envelope UUID. Exercise the
-    // full descriptor writer alongside the rights name lookup.
-    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+    }
+    let role_xml = format!(
+        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+        <Role uuid="{role_uuid}"><Properties><Name>Editor</Name><Synonym/><Comment/>
+        </Properties></Role></MetaDataObject>"#
+    );
+    let role_metadata = deflate_for_test(
+        &compile_descriptor("Role", role_path, role_xml.as_bytes(), &context).unwrap(),
+    );
     let configuration_xml = format!(
         r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
         <Configuration uuid="{configuration_uuid}"><Properties><Name>DemoApp</Name>
         <CompatibilityMode>Version8_3_27</CompatibilityMode></Properties>
-        <ChildObjects/></Configuration></MetaDataObject>"#
+        <ChildObjects><Role>Editor</Role><WebService>RemoteApi</WebService>
+        <Catalog>Products</Catalog><InformationRegister>Prices</InformationRegister>
+        </ChildObjects></Configuration></MetaDataObject>"#
     );
     let configuration = compile_descriptor(
         "Configuration",
         Path::new("Configuration.xml"),
         configuration_xml.as_bytes(),
-        &DescriptorContext::standalone("2.20"),
+        &context,
     )
     .unwrap();
     let configuration_metadata = deflate_for_test(&configuration);
-    let catalog_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{57,\r\n{{0,\r\n{{3,\r\n{{1,0,{catalog_uuid}}},\"Products\",{{1,\"en\",\"Products\"}},\"\"}}\r\n}}\r\n}}\r\n}}"
-            )
-            .as_bytes(),
+    use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema, ValueKind};
+    let compile = |kind: &str, name: &str, body: String| {
+        let xml = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"
+            xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core"
+            xmlns:xs="http://www.w3.org/2001/XMLSchema">{body}</MetaDataObject>"#
         );
-    let register_metadata = deflate_for_test(
+        let entry = &context.index.objects[&format!("{kind}.{name}")];
+        deflate_for_test(&compile_descriptor(kind, &entry.path, xml.as_bytes(), &context).unwrap())
+    };
+    let db_object = |kind: ObjectKind, name: &str, uuid: &str, children: &str| {
+        let schema = ResolvedSchema::resolve_cached(kind, ProfileId::V8_3_27);
+        let mut generated = String::new();
+        let prefix = uuid.rsplit_once('-').unwrap().0;
+        for (index, ty) in schema.produced_types.iter().enumerate() {
+            let id = index * 2;
+            generated.push_str(&format!(
+                r#"<xr:GeneratedType name="{}.{name}" category="{}">
+                <xr:TypeId>{prefix}-{id:012}</xr:TypeId>
+                <xr:ValueId>{prefix}-{:012}</xr:ValueId></xr:GeneratedType>"#,
+                ty.designer_type_prefix,
+                ty.category,
+                id + 1
+            ));
+        }
+        let mut defaults = String::new();
+        for field in schema.xml_fields_iter() {
+            if let Some(value) = field.xml.default_xml
+                && matches!(
+                    field.value_kind,
+                    ValueKind::Bool | ValueKind::Int | ValueKind::UInt | ValueKind::Enum(_)
+                )
+            {
+                let tag = field.xml.tag;
+                defaults.push_str(&format!("<{tag}>{value}</{tag}>"));
+            }
+        }
+        let tag = kind.xml_name();
+        compile(
+            tag,
+            name,
             format!(
-                "{{1,\r\n{{33,dddddddd-dddd-4ddd-dddd-dddddddddddd,\r\n{{3,\r\n{{1,0,{register_uuid}}},\"Prices\",{{1,\"en\",\"Prices\"}},\"\"}},\r\n{{3,\r\n{{1,0,{field_uuid}}},\"ВерсияОбъекта\",{{1,\"ru\",\"Версия объекта\"}},\"\"}}\r\n}}\r\n}}"
-            )
-            .as_bytes(),
-        );
-    let web_service_metadata = deflate_for_test(
-            format!(
-                "{{1,\r\n{{4,\"http://example.com/svc\",\r\n{{3,\r\n{{1,0,{web_service_uuid}}},\"RemoteApi\",{{1,\"en\",\"Remote api\"}},\"\"}},{{0,0}},\"RemoteApi.1cws\",{{0}},0,20}},1,\r\n{{11111111-1111-4111-8111-111111111111,1,\r\n{{\r\n{{1,\r\n{{3,\r\n{{1,0,{operation_uuid}}},\"Ping\",{{1,\"en\",\"Ping\"}},\"\"}},{{0,\"http://www.w3.org/2001/XMLSchema\",\"boolean\"}},0,0,\"Ping\",1}},1,\r\n{{22222222-2222-4222-8222-222222222222,0}}\r\n}}\r\n}}\r\n}}\r\n}}"
-            )
-            .as_bytes(),
-        );
+                r#"<{tag} uuid="{uuid}"><InternalInfo>{generated}</InternalInfo>
+                <Properties><Name>{name}</Name><Synonym/><Comment/>{defaults}</Properties>
+                <ChildObjects>{children}</ChildObjects></{tag}>"#
+            ),
+        )
+    };
+    let catalog_metadata = db_object(ObjectKind::Catalog, "Products", catalog_uuid, "");
+    let register_metadata = db_object(
+        ObjectKind::InformationRegister,
+        "Prices",
+        register_uuid,
+        &format!(
+            r#"<Attribute uuid="{field_uuid}"><Properties><Name>ВерсияОбъекта</Name>
+            <Synonym/><Comment/><Type><v8:Type>xs:boolean</v8:Type></Type>
+            <Indexing>DontIndex</Indexing><FullTextSearch>Use</FullTextSearch>
+            <DataHistory>Use</DataHistory></Properties></Attribute>"#
+        ),
+    );
+    let web_service_metadata = compile(
+        "WebService",
+        "RemoteApi",
+        format!(
+            r#"<WebService uuid="{web_service_uuid}"><Properties><Name>RemoteApi</Name>
+            <Synonym/><Comment/><Namespace>http://example.com/svc</Namespace><XDTOPackages/>
+            <DescriptorFileName>RemoteApi.1cws</DescriptorFileName><ReuseSessions>DontUse</ReuseSessions>
+            <SessionMaxAge>20</SessionMaxAge></Properties><ChildObjects>
+            <Operation uuid="{operation_uuid}"><Properties><Name>Ping</Name><Synonym/><Comment/>
+            <XDTOReturningValueType>xs:boolean</XDTOReturningValueType><Nillable>false</Nillable>
+            <Transactioned>false</Transactioned><ProcedureName>Ping</ProcedureName>
+            <DataLockControlMode>Managed</DataLockControlMode></Properties></Operation>
+            </ChildObjects></WebService>"#
+        ),
+    );
     let rights_text = r##"{10,{4,
 {{1,@catalog_uuid@,0,0},{0,1c87578f-9e09-4ec0-a991-5629c87b1588,1,33200740-82b0-4de7-8556-d3fb25ca4328,0,aa6448f2-be0f-42ea-ba26-1af7f52b5b65,0}},
 {{1,@configuration_uuid@,0,0},{0,3c00c6ee-844e-4620-85e4-671e72f114d9,0,d8682bbb-7800-4aa0-8590-d3cb11fe2a29,0}},
@@ -16022,6 +16199,12 @@ fn writes_role_rights_to_source_layout() {
     let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
 
     assert!(root.join("Configuration.xml").is_file());
+    let configuration = fs::read_to_string(root.join("Configuration.xml")).unwrap();
+    assert!(configuration.contains("<Role>Editor</Role>"));
+    assert!(root.join("Catalogs/Products.xml").is_file());
+    assert!(root.join("InformationRegisters/Prices.xml").is_file());
+    assert!(root.join("WebServices/RemoteApi.xml").is_file());
+    assert!(root.join(role_path).is_file());
     assert_eq!(dumped.source_asset_rows, 1);
     let xml = fs::read_to_string(root.join("Roles/Editor/Ext/Rights.xml")).unwrap();
     assert!(xml.starts_with('\u{feff}'));
@@ -17638,7 +17821,13 @@ fn an_empty_subsystem_command_interface_is_a_native_omission() {
             .iter()
             .find(|row| row.file_name == body)
             .unwrap();
-        assert_eq!(row.native_source_asset_omitted, omitted, "{payload}");
+        assert_eq!(
+            row.no_file_kind,
+            omitted.then_some("EmptyCommandInterface"),
+            "{payload}"
+        );
+        let affected = &dumped.source_assets.affected_assets;
+        assert_eq!(affected.iter().any(|a| a.source_row_id == body), !omitted);
     }
 }
 
@@ -20782,6 +20971,8 @@ fn template_index_matches_ir_for_owned_and_common_descriptors() {
         let code = entry.brace;
         for (payload, profile, common) in [
             (format!("{{2,{code},{legacy}}}"), ProfileId::V8_3_27, false),
+            (format!("{{2,{code},{header}}}"), ProfileId::V8_5_4, false),
+            (format!("{{3,{code},{v4},1}}"), ProfileId::V8_5_4, false),
             (format!("{{4,{header},{code}}}"), ProfileId::V8_3_27, true),
             (format!("{{5,{v4},{code},1}}"), ProfileId::V8_5_4, true),
         ] {
@@ -20818,6 +21009,9 @@ fn template_index_rejects_wrong_identity_layout_and_common_template_flag() {
     for (id, payload) in [
         (other, format!("{{2,4,{header}}}")),
         (uuid, format!("{{2,\"4\",{header}}}")),
+        (uuid, format!("{{3,4,{header}}}")),
+        (uuid, format!("{{3,4,{header},4}}")),
+        (uuid, format!("{{3,4,{header},1,0}}")),
         (uuid, format!("{{4,4,{header}}}")),
         (uuid, format!("{{4,{header},4,1}}")),
         (uuid, format!("{{5,{header},4,4}}")),
@@ -22039,13 +22233,10 @@ fn builds_object_family_generated_type_index_entries() {
             .as_bytes(),
         );
     let exchange_uuid = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee";
-    let exchange_ref_type_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-    let exchange_blob = deflate_for_test(
-            format!(
-                "{{1,\r\n{{37,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb,cccccccc-cccc-4ccc-8ccc-cccccccccccc,{exchange_ref_type_id},dddddddd-dddd-4ddd-8ddd-dddddddddddd,\r\n{{3,\r\n{{1,0,{exchange_uuid}}},\"Sync\",{{1,\"en\",\"Sync\"}},\"\"}}\r\n}},0}}"
-            )
-            .as_bytes(),
-        );
+    let exchange_ref_type_id = "33333333-3333-4333-8333-333333333331";
+    let tail = exchange_plan_default_owner_tail_for_test();
+    let exchange_raw = exact_exchange_plan_root_for_test(exchange_uuid, "37", &tail);
+    let exchange_blob = deflate_for_test(exchange_raw.as_bytes());
     let rows = vec![
         ConfigRow {
             file_name: defined_uuid.to_string(),
@@ -22233,6 +22424,37 @@ fn rejects_malformed_sequence_generated_type_guards() {
         )]);
         assert!(index.is_empty(), "{case}");
     }
+}
+
+#[test]
+fn extension_type_index_warns_by_name_only_for_rejected_owners() {
+    let uuid = "eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee";
+    let tail = exchange_plan_default_owner_tail_for_test();
+    let read = |raw| {
+        let row = metadata_text_row_from_text(uuid, raw).unwrap();
+        let mut warnings = Vec::new();
+        let indexes = build_metadata_type_indexes_with_warnings(&[row], |msg| warnings.push(msg));
+        (indexes.references, warnings)
+    };
+
+    let (types, warnings) = read(exact_exchange_plan_root_for_test(uuid, "37", &tail));
+    assert_eq!(types.len(), 5);
+    assert!(warnings.is_empty());
+
+    // Revision 37 without its final field still identifies the family.
+    let owner = exchange_plan_owner_object_for_test(uuid, "37", &tail, None);
+    let (types, warnings) = read(format!("{{1,{owner},0}}"));
+    assert!(types.is_empty());
+    assert_eq!(
+        warnings,
+        [
+            "warning: ExchangePlan.Sync: cannot index generated types for owner revision 37 (50 fields)"
+        ]
+    );
+
+    let (types, warnings) = read(format!("{{1,{{26,{}}},0}}", index_test_header("3", uuid)));
+    assert!(types.is_empty());
+    assert!(warnings.is_empty());
 }
 
 #[test]
@@ -24362,6 +24584,10 @@ fn shared_owner_revisions_index_the_generated_types_of_the_actual_owner() {
         ("20", 21, 5, "EnumRef", 1),
         ("19", 18, 3, "ReportObject", 2),
         ("20", 19, 3, "ReportObject", 2),
+        ("21", 20, 3, "ReportObject", 2),
+        ("21", 29, 15, "AccountingRegisterRecord", 7),
+        ("21", 30, 15, "AccountingRegisterRecord", 7),
+        ("21", 33, 15, "CalculationRegisterRecord", 7),
         ("20", 29, 15, "AccountingRegisterRecord", 7),
     ] {
         let mut owner = vec![tag.to_owned()];
@@ -24377,6 +24603,42 @@ fn shared_owner_revisions_index_the_generated_types_of_the_actual_owner() {
         assert_eq!(entries.len(), count, "{tag} {first_type}");
         assert_eq!(entries[0].reference, format!("cfg:{first_type}.Sample"));
         assert_eq!(entries[0].type_id, owner[1]);
+        if first_type == "ReportObject" {
+            assert_eq!(entries[1].reference, "cfg:ReportManager.Sample");
+            assert_eq!(entries[1].type_id, owner[12]);
+            assert_eq!(row.kind.as_deref(), Some("Report"));
+        }
+    }
+}
+
+#[test]
+fn unknown_owner_shapes_cannot_borrow_generated_type_names() {
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let header = format!(
+        r#"{{0,{{3,{{1,0,{uuid}}},"Sample",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}}}}"#
+    );
+    for (tag, arity, position) in [
+        ("21", 19, 3),
+        ("21", 20, 4),
+        ("21", 31, 15),
+        ("21", 33, 3),
+        ("22", 30, 16),
+        ("19", 20, 4),
+        ("30", 48, 1),
+        ("33", 59, 1),
+        ("37", 49, 9),
+        ("0", 9, 3),
+    ] {
+        let mut owner = vec![tag.to_owned()];
+        owner.extend((1..arity).map(|i| format!("22222222-2222-4222-8222-{i:012}")));
+        owner[position] = header.clone();
+        if tag == "22" {
+            owner[1] = "0".into();
+        }
+        let row =
+            metadata_text_row_from_text(uuid, format!("{{1,{{{}}},0}}", owner.join(","))).unwrap();
+        let entries = parse_indexed_generated_types_from_text(&row).unwrap();
+        assert!(entries.is_empty(), "{tag}/{arity}/{position}: {entries:?}");
     }
 }
 
@@ -24442,12 +24704,7 @@ fn revision_16_data_processor_generated_types_require_the_complete_record() {
         let entries =
             parse_generated_type_entries_from_blob(&deflate_for_test(text.as_bytes()), uuid)
                 .unwrap();
-        assert!(
-            entries
-                .iter()
-                .all(|(_, reference)| !reference.starts_with("cfg:DataProcessor")),
-            "{count}-field record incorrectly indexed as a data processor: {entries:?}",
-        );
+        assert!(entries.is_empty(), "{count}-field record: {entries:?}");
     }
 }
 

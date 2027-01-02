@@ -102,10 +102,111 @@ fn order(tag: &str) -> [&'static str; 3] {
     }
 }
 
-pub fn rank(tag: &str, name: &str) -> Option<usize> {
+fn names(tag: &str) -> impl Iterator<Item = &'static str> {
     order(tag)
         .into_iter()
         .chain([SERVICES])
         .flat_map(str::split_ascii_whitespace)
-        .position(|child| child == name)
+}
+
+pub fn rank(tag: &str, name: &str) -> Option<usize> {
+    names(tag).position(|child| child == name)
+}
+
+/// The tooltip is a service owner outside the isolated slot sweeps.
+pub const TOOLTIP: &str = "ExtendedTooltip";
+
+/// Modern controls inherit the measured header and service anchors. In both
+/// 8.5 builds hyperlink representation precedes display variant.
+pub fn modern(
+    tag: &str,
+    base: Option<std::borrow::Cow<'static, [&'static str]>>,
+    properties: impl Iterator<Item = &'static str>,
+) -> Option<std::borrow::Cow<'static, [&'static str]>> {
+    use std::borrow::Cow;
+    let field = ibcmd_format_schema::form_v85_rules::FORM_FIELD_TAGS.contains(&tag);
+    let mut order = if field || tag == "Button" {
+        let mut names: Vec<_> = names(tag).collect();
+        if field {
+            let representation = names
+                .iter()
+                .position(|&n| n == "CellHyperlinkRepresentation")?;
+            let display = names
+                .iter()
+                .position(|&n| n == "CellHyperlinkDisplayVariant")?;
+            names.swap(representation, display);
+        }
+        for &name in base.as_deref().unwrap_or_default() {
+            if !names.contains(&name) {
+                insert_before(&mut names, "ContextMenu", name);
+            }
+        }
+        names
+    } else {
+        base.unwrap_or_default().into_owned()
+    };
+    let anchor = match tag {
+        "Form" => "UseForFoldersAndItems",
+        "Table" => "RowFilter",
+        _ if field => "ContextMenu",
+        _ => "ExtendedTooltip",
+    };
+    // Both sweeps place the scales before UseForFoldersAndItems. The
+    // multi-property anchors come from the native 2.21 and 2.22 sibling
+    // census (form-slots-85.md). Keep 2.20's FIELD and rank unchanged.
+    let additions: &[(&'static str, &str)] = match tag {
+        "Form" => &[
+            ("ChildrenAlign", "AutoFillCheck"),
+            ("CreateButtonsGroupPicture", anchor),
+            ("Scale", anchor),
+            ("ScaleVariant", anchor),
+        ],
+        "Table" => &[
+            ("MinWidth", "Height"),
+            ("OnMainServerUnavalableBehavior", "MobileDeviceTableType"),
+            ("MaxCardHeight", anchor),
+            ("CardBehaviorOnVerticalCompression", anchor),
+            ("BehaviorOnHorizontalCompression", anchor),
+        ],
+        "Page" => &[
+            ("GroupVerticalAlign", "Group"),
+            ("ChildItemsTitleLocation", "ShowTitle"),
+        ],
+        "Popup" => &[("Height", "ShapeRepresentation")],
+        TOOLTIP => &[("MaxHeight", "Title"), ("Border", anchor)],
+        "GanttChartField" => &[("Table", "Events")],
+        "PDFDocumentField" => &[("ViewStatusAddition", "Events")],
+        "UsualGroup" => &[
+            ("ChildItemsTitleLocation", "ShowLeftMargin"),
+            ("BackPictureEffect", "Hyperlink"),
+            ("CardRepresentationType", "Hyperlink"),
+            ("BackPicture", "ExtendedTooltip"),
+        ],
+        _ => &[],
+    };
+    for &(name, before) in additions {
+        order.retain(|&existing| existing != name);
+        insert_before(&mut order, before, name);
+    }
+    for name in properties {
+        if !order.contains(&name) {
+            insert_before(&mut order, anchor, name);
+        }
+    }
+    if field {
+        order.retain(|&name| name != "AutoEditMode");
+        let mark = order
+            .iter()
+            .position(|&name| name == "MarkRequiredComplete")?;
+        order.insert(mark + 1, "AutoEditMode");
+    }
+    Some(Cow::Owned(order))
+}
+
+fn insert_before(order: &mut Vec<&'static str>, anchor: &str, name: &'static str) {
+    let at = order
+        .iter()
+        .position(|&n| n == anchor)
+        .unwrap_or(order.len());
+    order.insert(at, name);
 }

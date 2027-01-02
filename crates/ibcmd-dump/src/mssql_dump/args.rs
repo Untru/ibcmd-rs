@@ -211,7 +211,6 @@ pub struct MssqlDumpConfigArgs {
             "include_config_save",
             "require_complete_root_metadata",
             "require_complete_source_assets",
-            "collect_all_source_asset_diagnostics",
         ]
     )]
     pub base: Option<PathBuf>,
@@ -230,7 +229,6 @@ pub struct MssqlDumpConfigArgs {
             "include_config_save",
             "require_complete_root_metadata",
             "require_complete_source_assets",
-            "collect_all_source_asset_diagnostics",
         ]
     )]
     pub sync: bool,
