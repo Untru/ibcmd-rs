@@ -64,7 +64,7 @@ pub(in crate::dropin) fn settled_inventory(db: &mut FileDb) -> Result<Vec<Native
         }
         require_schemas(db, true)?;
     } else {
-        require_settled_with_stage(db, false, true)?;
+        require_settled_with_stage(db, false, SchemaAccess::WithExtension)?;
     }
     registry_entries(db)
 }
@@ -85,6 +85,16 @@ fn registry_entries(db: &mut FileDb) -> Result<Vec<NativeRegistryEntry>> {
         )?);
     }
     Ok(entries)
+}
+
+pub(super) fn capture_classic_export(
+    db: &mut FileDb,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<ActiveArchive> {
+    require_settled_with_stage(db, false, SchemaAccess::ClassicExport)?;
+    let root = selected_digest(&registry_entries(db)?, name)?;
+    capture_graph(db, root, requested)
 }
 
 pub(super) fn capture_object_export(
@@ -161,19 +171,19 @@ held_file_read!(WriteSession);
 pub(in crate::dropin) fn require_settled(db: &mut WriteSession) -> Result<()> {
     db.configuration_storage()?
         .require_classic_operation("Изменение расширения")?;
-    require_settled_with_stage(db, false, false)
+    require_settled_with_stage(db, false, SchemaAccess::Main)
 }
 
 pub(in crate::dropin) fn require_settled_for_extension_delete(db: &mut WriteSession) -> Result<()> {
     db.configuration_storage()?
         .require_classic_operation("Удаление расширения")?;
-    require_settled_with_stage(db, true, false)
+    require_settled_with_stage(db, true, SchemaAccess::Main)
 }
 
 fn require_settled_with_stage(
     db: &mut impl HeldFileRead,
     allow_extension_stage: bool,
-    allow_extension_schema: bool,
+    access: SchemaAccess,
 ) -> Result<()> {
     for table in ["CONFIGSAVE", "CONFIGCASSAVE"] {
         if allow_extension_stage && table == "CONFIGCASSAVE" {
@@ -189,7 +199,7 @@ fn require_settled_with_stage(
             require_no_dynamic(&row.file_name)?;
         }
     }
-    require_schemas(db, allow_extension_schema)
+    check_schemas(db, access).map(|_| ())
 }
 
 pub(in crate::dropin) fn require_schemas(
@@ -208,6 +218,7 @@ pub(in crate::dropin) fn require_schemas(
 enum SchemaAccess {
     Main,
     WithExtension,
+    ClassicExport,
     ObjectExport,
 }
 
@@ -217,7 +228,7 @@ fn require_object_schema(
     created: &[u8],
     dropped: &[u8],
     published: Option<&[u8]>,
-) -> Result<()> {
+) -> Result<ibcmd_restructure::schema::DbSchema> {
     use crate::restructure::storage::{EXTENDED_EMPTY_GENERATION, STATUS_IDLE};
     ensure!(
         status == STATUS_IDLE
@@ -231,7 +242,7 @@ fn require_object_schema(
         schema.generation().is_some() && !schema.is_empty(),
         "missing active object schema generation"
     );
-    Ok(())
+    Ok(schema)
 }
 
 fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<bool> {
@@ -257,7 +268,7 @@ fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<boo
         bail!("unclassified published File schema");
     };
     let mut main = false;
-    let mut extension = false;
+    let mut extension = None;
     for row in &state {
         let [
             Cell::Number(id),
@@ -274,15 +285,20 @@ fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<boo
                 require_object_schema(status.parse()?, current, created, dropped, Some(published))?;
                 main = true;
             }
-            "1" if !extension && access == SchemaAccess::ObjectExport => {
-                require_object_schema(status.parse()?, current, created, dropped, None)?;
-                extension = true;
+            "1" if extension.is_none() && access == SchemaAccess::ObjectExport => {
+                extension = Some(require_object_schema(
+                    status.parse()?,
+                    current,
+                    created,
+                    dropped,
+                    None,
+                )?);
             }
             "0" if !main => {
                 require_settled_schema(0, status.parse()?, current, created, dropped, published)?;
                 main = true;
             }
-            "1" if access == SchemaAccess::WithExtension && !extension => {
+            "1" if access != SchemaAccess::Main && extension.is_none() => {
                 super::require_settled_extension_schema(
                     1,
                     status.parse()?,
@@ -290,8 +306,12 @@ fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<boo
                     created,
                     dropped,
                 )?;
-                ibcmd_restructure::schema::DbSchema::parse_strict(current)?;
-                extension = true;
+                let parsed = ibcmd_restructure::schema::DbSchema::parse_strict(current)?;
+                ensure!(
+                    access != SchemaAccess::ClassicExport || parsed.generation().is_none(),
+                    "unexpected serial on classic extension schema"
+                );
+                extension = Some(parsed);
             }
             _ => bail!("unclassified File schema generation count"),
         }
@@ -303,11 +323,13 @@ fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<boo
     );
     let services = db.rows("_EXTENSIONSRESTRUCT")?;
     ensure!(
-        access != SchemaAccess::ObjectExport || !extension || !services.is_empty(),
+        access != SchemaAccess::ObjectExport || extension.is_none() || !services.is_empty(),
         "missing active extension services"
     );
     if !services.is_empty() {
-        ensure!(extension, "unclassified extension restructuring state");
+        let current = extension
+            .as_ref()
+            .context("unclassified extension restructuring state")?;
         let registry = db.rows("_EXTENSIONSINFO")?;
         let [selected] = registry.as_slice() else {
             bail!("expected a single local File schema owner")
@@ -315,9 +337,14 @@ fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<boo
         let Some(Cell::Binary(id)) = selected.first() else {
             bail!("missing File schema owner")
         };
-        require_register_services(&services, id.as_slice().try_into()?)?;
+        let lengths = matches!(
+            access,
+            SchemaAccess::ClassicExport | SchemaAccess::ObjectExport
+        )
+        .then_some(current);
+        require_services(&services, id.as_slice().try_into()?, lengths)?;
     }
-    Ok(extension)
+    Ok(extension.is_some())
 }
 
 #[test]
@@ -343,14 +370,28 @@ fn object_export_requires_matching_serial_schema_and_both_empty_markers() -> Res
 }
 
 // Unlike a pending generation, these rows remain after the platform has
-// activated an owned register. A resource creates no new adopted identities.
-fn require_register_services(rows: &[Row], id: [u8; 16]) -> Result<()> {
+// activated an owned register or a change to an adopted object's lengths.
+fn require_services(
+    rows: &[Row],
+    id: [u8; 16],
+    lengths: Option<&ibcmd_restructure::schema::DbSchema>,
+) -> Result<()> {
     use ibcmd_schema::extension_schema::FileRegisterServiceLayout as S;
     use uuid::Uuid;
     let owner = Uuid::parse_str(&crate::mssql_extension_stage::extension_namespace_prefix(
         id,
     ))?;
+    ensure!(
+        !owner.is_nil()
+            && !matches!(
+                owner.to_string().as_str(),
+                S::COUNTER | S::REGISTRY | S::EMPTY_DATA
+            ),
+        "invalid File extension service owner"
+    );
     let mut seen = BTreeSet::new();
+    let mut mapping = None;
+    let mut delta = None;
     let registry = format!("\u{feff}{},\r\n{{1,{owner}}}", S::REGISTRY_CLASS);
     for row in rows {
         let [
@@ -368,23 +409,100 @@ fn require_register_services(rows: &[Row], id: [u8; 16]) -> Result<()> {
             "ambiguous File extension service"
         );
         if key == owner && value == "0" {
-            ibcmd_restructure::extension_routing::IdentityMap::parse(body)?;
+            mapping = Some(body.as_slice());
         } else {
             ensure!(
                 match key.to_string().as_str() {
                     S::COUNTER => value == "1" && body.is_empty(),
                     S::REGISTRY => value == "0" && body == registry.as_bytes(),
                     S::EMPTY_DATA => value == "0" && body == S::EMPTY_BODY.as_bytes(),
+                    _ if lengths.is_some() && value == "0" && delta.is_none() => {
+                        delta = Some((key, body.as_slice()));
+                        true
+                    }
                     _ => false,
                 },
                 "unclassified File extension service {key}"
             );
         }
     }
+    let mapping = mapping.context("missing File extension identity map")?;
     ensure!(
-        seen.len() == 4 && seen.contains(&owner),
+        seen.len() == 4
+            && seen.contains(&Uuid::parse_str(S::COUNTER)?)
+            && seen.contains(&Uuid::parse_str(S::EMPTY_DATA)?),
         "incomplete File extension services"
     );
+    use ibcmd_restructure::extension_routing::IdentityMap;
+    if let Some((key, body)) = delta {
+        IdentityMap::verify_file_lengths(mapping, owner, key, body, lengths.context("schema")?)?;
+    } else {
+        ensure!(
+            lengths.is_none_or(|schema| schema.generation().is_none()),
+            "unclassified object-store extension services"
+        );
+        IdentityMap::parse(mapping)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn length_services_bind_the_base_mapping_owner_and_published_width() -> Result<()> {
+    use ibcmd_restructure::{extension_routing::IdentityMap, schema::DbSchema};
+    use ibcmd_schema::extension_schema::FileRegisterServiceLayout as S;
+    use uuid::Uuid;
+
+    let id = [0x41; 16];
+    let owner = Uuid::from_bytes(id);
+    let base = Uuid::parse_str("c8ee53eb-ddd9-5acd-a07e-0ef94fdf6a50")?;
+    let mut map = IdentityMap::empty();
+    map.add_adoption(
+        Uuid::parse_str("fe87cad8-b9d5-5f0e-8253-3117ee178bd8")?,
+        base,
+    )?;
+    let row = |key: Uuid, body: Vec<u8>, value: &str| {
+        vec![
+            Cell::Binary(key.to_bytes_le().to_vec()),
+            Cell::Binary(body),
+            Cell::Number(value.into()),
+            Cell::Number("0".into()),
+        ]
+    };
+    let delta = format!(
+        "\u{feff}9f90fecc-08d6-4f99-acd9-02ea4c3c112d,\r\n{{1,\r\n{{{owner},abcb87fd-95a9-43b1-900b-60e9eeb1acdd,\r\n{{2,\r\n{{45e46cbc-3e24-4165-8b7b-cc98a6f80211,0}},\r\n{{21c53e09-8950-4b5e-a6a0-1054f1bbc274,0}}\r\n}},\r\n{{0}},\r\n{{0}},\r\n{{1,\r\n{{490eb6bd-24c4-4943-82aa-d0c4b666861b,\r\n{{\"N\",12}}\r\n}}\r\n}}\r\n}},\r\n{{0}}\r\n}}"
+    );
+    let mut rows = vec![
+        row(Uuid::parse_str(S::COUNTER)?, Vec::new(), "1"),
+        row(base, delta.as_bytes().to_vec(), "0"),
+        row(owner, map.to_bytes(), "0"),
+        row(
+            Uuid::parse_str(S::EMPTY_DATA)?,
+            S::EMPTY_BODY.as_bytes().to_vec(),
+            "0",
+        ),
+    ];
+    let table = r#"{"Document59","N",59,"",{1,{"Number",0,{1,{"S",2147483660,0,"",0}},"",0}},{0},{0},1,"R",{0},{0},"",0,0"#;
+    let schema = DbSchema::parse_strict(format!("{{0,{{1,{table}}}}}}}").as_bytes())?;
+    require_services(&rows, id, Some(&schema))?;
+    assert!(require_services(&rows, id, None).is_err());
+    let serial = DbSchema::parse_strict(format!("{{0,{{1,{table},{{0}}}}}},1}}").as_bytes())?;
+    assert!(require_services(&rows, id, Some(&serial)).is_err());
+    let mut register = rows.clone();
+    register[1] = row(
+        Uuid::parse_str(S::REGISTRY)?,
+        format!("\u{feff}{},\r\n{{1,{owner}}}", S::REGISTRY_CLASS).into_bytes(),
+        "0",
+    );
+    assert!(require_services(&register, id, Some(&serial)).is_err());
+    let mut bytes = map.to_bytes();
+    bytes.truncate(bytes.len() - 3);
+    bytes.extend_from_slice(b",0}");
+    rows[2] = row(owner, bytes, "0");
+    require_services(&rows, id, Some(&serial))?;
+    rows[1] = row(base, delta.replace(",12}", ",13}").into_bytes(), "0");
+    assert!(require_services(&rows, id, Some(&serial)).is_err());
+    rows[1] = row(Uuid::from_bytes([0x42; 16]), delta.into_bytes(), "0");
+    assert!(require_services(&rows, id, Some(&serial)).is_err());
     Ok(())
 }
 
@@ -417,11 +535,11 @@ fn settled_register_services_require_the_installed_owner_and_complete_shape() ->
         ),
         row(Uuid::parse_str(S::COUNTER)?, Vec::new(), "1"),
     ];
-    require_register_services(&rows, id)?;
-    assert!(require_register_services(&rows, [0x42; 16]).is_err());
-    assert!(require_register_services(&rows[..3], id).is_err());
+    require_services(&rows, id, None)?;
+    assert!(require_services(&rows, [0x42; 16], None).is_err());
+    assert!(require_services(&rows[..3], id, None).is_err());
     rows[3] = rows[2].clone();
-    assert!(require_register_services(&rows, id).is_err());
+    assert!(require_services(&rows, id, None).is_err());
     Ok(())
 }
 

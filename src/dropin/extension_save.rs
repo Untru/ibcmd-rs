@@ -40,10 +40,12 @@ pub(crate) fn capture_file_export(
     ActiveArchive,
     crate::mssql_dump::extension::BaseIndexProvider,
 )> {
-    if db.configuration_storage()? == ibcmd_filedb::ConfigStorage::Objects {
+    let storage = db.configuration_storage()?;
+    if storage == ibcmd_filedb::ConfigStorage::Objects {
         return file::capture_object_export(db, name, requested);
     }
-    let archive = file::capture_on(db, name, requested)?;
+    storage.require_classic_operation("Экспорт расширения")?;
+    let archive = file::capture_classic_export(db, name, requested)?;
     let base = crate::mssql_dump::extension::file_active_extension_base_provider(db)?;
     Ok((archive, base))
 }

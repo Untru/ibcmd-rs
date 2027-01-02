@@ -3216,6 +3216,54 @@ pub(super) fn build_form_owner_resolution_diagnostics_from_texts(
     form_owner_diagnostics(&SourceRows::new(rows, None), declared_common_forms)
 }
 
+/// A bodyless, adopted CommonForm is its own root child. Its Form state
+/// alone cannot distinguish it from a form whose subordinate owner is lost.
+pub(super) fn extension_common_forms(
+    rows: &[MetadataTextRow],
+    files: &BTreeSet<String>,
+    extension: &super::extension::ExtensionContext,
+) -> BTreeSet<String> {
+    use ibcmd_format_schema::extension_properties::guid_for;
+    use ibcmd_schema::configuration_root::COMMON_FORM_KIND;
+
+    let mut roots = rows.iter().filter(|row| {
+        parse_configuration_header_uuid(&row.text).is_some_and(|id| extension.is_root_header(&id))
+    });
+    let Some(root) = roots.next() else {
+        return BTreeSet::new();
+    };
+    let Some(layout) = parse_configuration_root_layout(&root.text, &root.file_name) else {
+        return BTreeSet::new();
+    };
+    let Some(guid) = guid_for(COMMON_FORM_KIND, "Form") else {
+        return BTreeSet::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut forms = BTreeSet::new();
+    for family in layout.child_families {
+        for id in family.children {
+            if !seen.insert(id.clone()) {
+                return BTreeSet::new();
+            }
+            if family.kind == Some(COMMON_FORM_KIND)
+                && files.contains(&id)
+                && !files.contains(&format!("{id}.0"))
+                && let Some(header) = extension.adopted(&id)
+                && header.extended_object.is_some()
+                && header.properties.iter().any(|(key, state)| {
+                    key.eq_ignore_ascii_case(guid) && *state == super::extension::STATE_EXTENDED
+                })
+            {
+                forms.insert(id);
+            }
+        }
+    }
+    if roots.next().is_some() {
+        return BTreeSet::new();
+    }
+    forms
+}
+
 pub(super) fn form_owner_diagnostics(
     sources: &SourceRows<'_>,
     declared_common_forms: Option<&BTreeSet<String>>,

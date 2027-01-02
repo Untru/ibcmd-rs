@@ -150,6 +150,116 @@ impl IdentityMap {
         self.adopted_to_base.contains(&(adopted, base))
     }
 
+    /// Read-only File export. A length change leaves an object delta keyed
+    /// by the base UUID instead of the register service's registry row.
+    pub fn verify_file_lengths(
+        mapping: &[u8],
+        owner: Uuid,
+        base: Uuid,
+        delta: &[u8],
+        schema: &crate::schema::DbSchema,
+    ) -> Result<()> {
+        use crate::schema::{TableView, TypeEntry};
+        use ibcmd_format_schema::extension_properties::guid_for;
+
+        // 8.5.4 appends one zero after the seven identity-map lists.
+        let classic;
+        let bytes = if schema.generation().is_some() {
+            let body = mapping
+                .strip_suffix(b",0}")
+                .context("missing File identity map serial")?;
+            classic = [body, b"\r\n}"].concat();
+            &classic[..]
+        } else {
+            mapping
+        };
+        let map = Self::parse(bytes)?;
+        if map.to_bytes() != bytes
+            || !map.expanded_types.is_empty()
+            || !map.retained_metadata.is_empty()
+            || !map.adopted_to_base.iter().any(|&(_, id)| id == base)
+        {
+            bail!("unclassified File length identity map");
+        }
+        let prefix = format!("\u{feff}{},\r\n", Layout::OBJECT_DELTA);
+        let payload = delta
+            .strip_prefix(prefix.as_bytes())
+            .context("unknown File object service")?;
+        let body = crate::brace::parse_row_strict(payload)?;
+        let Some([count, item, tail]) = body.as_list() else {
+            bail!("invalid length delta")
+        };
+        let Some([registry, correlation, groups, first, second, changes]) = item.as_list() else {
+            bail!("invalid length contributor")
+        };
+        if count.as_atom() != Some("1")
+            || parse_id(registry)? != owner
+            || [tail, first, second].iter().any(|node| **node != empty())
+        {
+            bail!("inconsistent File length contributor");
+        }
+        parse_id(correlation)?;
+        let (table, class, family, collections, names) = match schema.tables() {
+            [document] => (
+                TableView::new(document)?,
+                "Document",
+                "Document",
+                DocumentLayout::COLLECTIONS,
+                &["Number"][..],
+            ),
+            [catalog, info] => {
+                let info = TableView::new(info)?;
+                if info.name() != format!("RefSInf{}", info.number()?) {
+                    bail!("unexpected File catalog service table");
+                }
+                (
+                    TableView::new(catalog)?,
+                    "Catalog",
+                    "Reference",
+                    CatalogueLayout::COLLECTIONS,
+                    &["Code", "Description"][..],
+                )
+            }
+            _ => bail!("unknown File length schema"),
+        };
+        let groups_expected = collections
+            .iter()
+            .map(|id| brace_list![Brace::uuid(id), Brace::num(0)])
+            .collect();
+        if table.name() != format!("{family}{}", table.number()?)
+            || *groups != counted(groups_expected, collections.len())
+        {
+            bail!("inconsistent File length collections");
+        }
+        let changes = parse_counted(changes, 1)?;
+        let fields = table.fields()?;
+        // Catalogs also occur with only DescriptionLength extended.
+        if changes.is_empty() || changes.len() > names.len() {
+            bail!("invalid length property count");
+        }
+        for (change, name) in changes.iter().zip(&names[names.len() - changes.len()..]) {
+            let Some([key, value]) = change.as_list() else {
+                bail!("invalid length property")
+            };
+            let Some([tag, width]) = value.as_list() else {
+                bail!("invalid length value")
+            };
+            let length = width.as_atom().context("missing length")?.parse::<u64>()?;
+            let guid = guid_for(class, &format!("{name}Length")).context("unknown length")?;
+            let mut matching = fields.iter().filter(|field| field.name == *name);
+            let field = matching.next().context("missing length field")?;
+            if key.as_atom() != Some(guid)
+                || tag.as_str() != Some("N")
+                || !(1..0x8000_0000).contains(&length)
+                || matching.next().is_some()
+                || field.types != [TypeEntry::new("S", 0x8000_0000 | length, 0, "", 0)]
+            {
+                bail!("length delta disagrees with published schema");
+            }
+        }
+        Ok(())
+    }
+
     pub fn matches_childless_adoptions(&self, expected: &[(Uuid, Uuid)]) -> bool {
         self.expanded_types.is_empty()
             && self.retained_metadata.is_empty()
@@ -815,6 +925,46 @@ impl CatalogRegistrationService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_length_delta_matches_both_published_variable_strings() -> Result<()> {
+        let owner = Uuid::from_bytes([0x41; 16]);
+        let base = Uuid::parse_str("68f0d800-b117-545d-8cda-078d9ad274f6")?;
+        let mut map = IdentityMap::empty();
+        map.add_adoption(
+            Uuid::parse_str("ec474baa-f0cd-5632-89fa-f3f111593568")?,
+            base,
+        )?;
+        let schema = crate::schema::DbSchema::parse_strict(
+            br#"{0,{2,
+            {"Reference56","N",56,"",{2,
+            {"Code",0,{1,{"S",2147483663,0,"",0}},"",0},
+            {"Description",0,{1,{"S",2147483698,0,"",0}},"",0}},
+            {0},{0},1,"R",{0},{0},"",0,0},
+            {"RefSInf77","N",77,"",{1,{"PDInitialized",0,{1,{"L",0,0,"",0}},"",0}},
+            {0},{0},1,"S",{0},{0},"",0,0}}}"#,
+        )?;
+        let delta = concat!(
+            "\u{feff}9f90fecc-08d6-4f99-acd9-02ea4c3c112d,\r\n{1,\r\n",
+            "{41414141-4141-4141-4141-414141414141,abcb87fd-95a9-43b1-900b-60e9eeb1acdd,\r\n",
+            "{2,\r\n{cf4abea7-37b2-11d4-940f-008048da11f9,0},\r\n",
+            "{932159f9-95b2-4e76-a8dd-8849fe5c5ded,0}\r\n},\r\n{0},\r\n{0},\r\n",
+            "{2,\r\n{37f2fa9d-b276-11d4-9435-004095e12fc7,\r\n{\"N\",15}\r\n},\r\n",
+            "{37f2fa9f-b276-11d4-9435-004095e12fc7,\r\n{\"N\",50}\r\n}\r\n}\r\n},\r\n{0}\r\n}"
+        );
+        let check = |body: &str| {
+            IdentityMap::verify_file_lengths(&map.to_bytes(), owner, base, body.as_bytes(), &schema)
+        };
+        check(delta)?;
+        for (old, new) in [
+            ("37f2fa9d", "37f2fa9f"),
+            ("41414141", "42424242"),
+            (",50}", ",51}"),
+        ] {
+            assert!(check(&delta.replace(old, new)).is_err());
+        }
+        Ok(())
+    }
 
     fn mapping(forward: &[(Uuid, Uuid)], reverse: &[(Uuid, Uuid)]) -> Vec<u8> {
         encode(

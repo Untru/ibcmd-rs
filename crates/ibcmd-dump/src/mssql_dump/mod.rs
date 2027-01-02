@@ -4862,8 +4862,16 @@ fn dump_table_rows_with_options_mode(
         &template_refs,
         &subsystem_refs,
     );
-    let source_asset_diagnostics =
-        form_owner_diagnostics(&sources, verified_cf.map(|verified| &verified.common_forms));
+    let extension_forms = active_extension
+        .as_deref()
+        .filter(|_| matches!(source, SourceOrigin::Infobase))
+        .map(|context| extension_common_forms(metadata_texts, &file_names_owned, context));
+    let source_asset_diagnostics = form_owner_diagnostics(
+        &sources,
+        verified_cf
+            .map(|verified| &verified.common_forms)
+            .or(extension_forms.as_ref()),
+    );
     let rows_by_file_name = rows
         .iter()
         .map(|row| (row.file_name.as_str(), row))

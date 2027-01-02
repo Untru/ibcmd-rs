@@ -72,7 +72,7 @@ const WHITESPACE: [char; 4] = ['\r', '\n', '\t', ' '];
 /// Stored property states. An uncontrolled value is inherited from the base.
 const STATE_NOT_CONTROLLED: u8 = 0;
 const STATE_RECORDED: u8 = 2;
-const STATE_EXTENDED: u8 = 3;
+pub(super) const STATE_EXTENDED: u8 = 3;
 const STATE_NOTIFY: u8 = 4;
 
 pub(crate) use ibcmd_format_schema::extension_properties::EXTENDED_OBJECT_PROPERTY;
