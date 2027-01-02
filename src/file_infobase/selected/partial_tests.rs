@@ -5,6 +5,7 @@ use std::fs;
 const FORM: &str = "Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml";
 const MODULE: &str = "Catalogs/CorpusList/Forms/ListForm/Ext/Form/Module.bsl";
 const DESCRIPTOR: &str = "Catalogs/CorpusList/Forms/ListForm.xml";
+const DOCTYPE: &str = "\u{feff}<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">";
 
 fn fixture() -> Result<TestScratch> {
     let root = TestScratch::new("selected-file");
@@ -18,6 +19,9 @@ fn fixture() -> Result<TestScratch> {
             fs::copy(file.path(), path)?;
         }
     }
+    // Partial requests use the platform's exported form of the seed.
+    edit(&root, FORM, "<ChildItems/>", "")?;
+    edit(&root, FORM, "</MainTable>", "</MainTable><ListSettings/>")?;
     Ok(root)
 }
 
@@ -120,7 +124,7 @@ fn partial_descriptor_imports_its_tree_but_a_help_page_only_updates_help() -> Re
     )?;
     fs::write(
         root.join(page),
-        "\u{feff}<html><body>Original</body></html>",
+        format!("{DOCTYPE}<html><body>Original</body></html>"),
     )?;
     let before = compile(&root)?;
     let owner = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
@@ -514,7 +518,7 @@ fn partial_help_warns_for_a_missing_attachment_directory_only_on_the_rebuilt_row
     )?;
     fs::write(
         root.join(&page),
-        r#"<html><body><img src="_files/Probe.png"></body></html>"#,
+        format!(r#"{DOCTYPE}<html><body><img src="_files/Probe.png"></img></body></html>"#),
     )?;
     fs::write(root.join(&image), b"probe")?;
     let before = compile(&root)?;
@@ -558,7 +562,7 @@ fn selecting_a_catalog_includes_its_own_help_row() -> Result<()> {
     )?;
     fs::write(
         root.join(page),
-        "\u{feff}<html><body>Original</body></html>",
+        format!("{DOCTYPE}<html><body>Original</body></html>"),
     )?;
     let before = compile(&root)?;
     edit(&root, page, "Original", "Changed")?;
