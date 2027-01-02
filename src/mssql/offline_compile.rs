@@ -989,17 +989,16 @@ mod tests {
                 expected.as_bytes()
             );
 
-            // A range edit needs only ReadOnly. Staging must also exclude
-            // hidden handlers and strictly export the resulting 8.5 layout.
-            let error = stage("2.21", base, source).unwrap_err();
+            // A range edit needs only ReadOnly. Without verified staging a
+            // short root 59 that cannot be exported for comparison is a
+            // warning; hidden handlers still refuse the edit itself.
+            let staged = stage("2.21", base, source);
             if marker == "59" {
-                assert!(
-                    format!("{error:#}").contains("8.5 form root trailer"),
-                    "{error:#}"
-                );
+                assert_eq!(staged?.as_slice(), expected.as_bytes());
             } else {
                 assert!(
-                    error
+                    staged
+                        .unwrap_err()
                         .to_string()
                         .contains("cannot compile implicit handler slots")
                 );
