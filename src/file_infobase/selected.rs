@@ -28,8 +28,12 @@ use crate::stored_objects::{ConfigSource, StoredConfiguration, object_of_path};
 
 use super::Stage;
 
+mod partial;
+#[cfg(test)]
+mod partial_tests;
+
 struct SelectedSource {
-    held: HeldSourceRoot,
+    held: Arc<HeldSourceRoot>,
     selection: FilesSelection,
     version: InfobaseConfigSourceVersion,
     partial: bool,
@@ -91,7 +95,7 @@ impl SelectedSource {
         let version = version.context("no selected metadata owner")?;
         held.require_unchanged()?;
         Ok(Self {
-            held,
+            held: Arc::new(held),
             selection,
             version,
             partial,
@@ -269,7 +273,28 @@ fn plan_stage(
     source: &SelectedSource,
     active: &[StoredRow],
 ) -> Result<Stage> {
-    let published = assemble_complete_parts(active)?;
+    let platform = match args.platform {
+        Some(platform) => platform,
+        None => match config.legacy_adapter.version_axes().platform_build() {
+            Some(build) => crate::platform::parse(&build.to_string())?,
+            None => crate::platform::for_xml_version(source.version)?,
+        },
+    };
+    plan_published(
+        platform,
+        config.file_infobase.is_some(),
+        source,
+        assemble_complete_parts(active)?,
+    )
+}
+
+fn plan_published(
+    platform: crate::platform::PlatformSpec,
+    file: bool,
+    source: &SelectedSource,
+    published: BTreeMap<String, Arc<Vec<u8>>>,
+) -> Result<Stage> {
+    let partial = file && source.partial;
     let names = published.keys().cloned().collect::<BTreeSet<_>>();
     for service in ["root", "version", "versions"] {
         ensure!(
@@ -301,13 +326,6 @@ fn plan_stage(
             )?,
         )?;
     crate::mssql_dump::validate_ordinary_inventory(&published["versions"], &names)?;
-    let platform = match args.platform {
-        Some(platform) => platform,
-        None => match config.legacy_adapter.version_axes().platform_build() {
-            Some(build) => crate::platform::parse(&build.to_string())?,
-            None => crate::platform::for_xml_version(source.version)?,
-        },
-    };
     let mut stored = StoredConfiguration::from_rows_snapshot(
         ConfigSource::RowsDir(PathBuf::new()),
         platform,
@@ -318,7 +336,12 @@ fn plan_stage(
         .owners()
         .iter()
         .map(|path| {
-            object_of_path(path).with_context(|| format!("cannot resolve metadata owner {path}"))
+            if partial {
+                partial::owner_name(path)
+            } else {
+                object_of_path(path)
+            }
+            .with_context(|| format!("cannot resolve metadata owner {path}"))
         })
         .collect::<Result<Vec<_>>>()?;
     let owners = stored.resolve(&owner_names)?;
@@ -330,6 +353,9 @@ fn plan_stage(
         .cloned()
         .collect::<BTreeSet<_>>();
     let mut originals = BTreeMap::new();
+    let context = partial.then(|| {
+        crate::module_blob::MetadataSourceContext::with_original_source(source.held.clone())
+    });
     for (path, owner) in source.selection.owners().iter().zip(owners) {
         crate::cancel::check()?;
         ensure!(
@@ -372,13 +398,26 @@ fn plan_stage(
             // any unselected changes to that descriptor in the source tree.
             owner_delta.insert(id.clone(), original.as_ref().clone());
         }
+        if let Some(context) = &context {
+            let mut assets = partial::Assets {
+                source,
+                context,
+                published: &published,
+                selected: &selected,
+                originals: &mut originals,
+                delta: &mut owner_delta,
+            };
+            if matches!(kind.as_str(), "Form" | "CommonForm") {
+                assets.form(&owner, &xml)?;
+            }
+        }
         if owner.kind == COMMON_TEMPLATE_KIND {
             // A selected scalar body is not a selected descriptor edit.
             // Bind the type from the exact retained descriptor, rather than
             // accepting any file with a template-looking suffix.
             use crate::compiler::bodies::template::{TemplateKind, compile_scalar_source_template};
             use crate::mssql_platform_profile::MssqlNativePlatformProfile;
-            let file_1150 = config.file_infobase.is_some()
+            let file_1150 = file
                 && matches!(
                     platform.native_profile(),
                     Some(MssqlNativePlatformProfile::Platform8_5_1_1150)
@@ -441,9 +480,8 @@ fn plan_stage(
                 let bytes = source.held.source_bytes(&relative)?;
                 let blob = compile_scalar_source_template(kind, &bytes)?;
                 validate_retained_scalar_template_body(typed, suffix, &blob)?;
-                let active_file_text = (config.file_infobase.is_some()
-                    && typed == ScalarTemplateKind::Text)
-                    .then_some(previous.as_slice());
+                let active_file_text =
+                    (file && typed == ScalarTemplateKind::Text).then_some(previous.as_slice());
                 stage_template_body(&mut owner_delta, &id, key, blob, active_file_text)?;
                 originals.insert(relative, bytes);
             }
@@ -485,7 +523,7 @@ fn plan_stage(
             );
         }
     }
-    if originals.keys().cloned().collect::<BTreeSet<_>>() != selected {
+    if selected.iter().any(|path| !originals.contains_key(path)) {
         let unplaced = selected
             .iter()
             .filter(|path| !originals.contains_key(*path))
@@ -501,7 +539,7 @@ fn plan_stage(
         &published,
         &names,
         &active_versions.generation,
-        source.partial && config.file_infobase.is_some(),
+        partial,
     )?;
     let rows = delta
         .iter()
@@ -510,6 +548,9 @@ fn plan_stage(
             bytes,
         })
         .collect::<Vec<_>>();
+    // A body can consume peers the user did not have to list. Verify
+    // the entire input of each rebuilt row against its exported state.
+    let checked = originals.keys().cloned().collect::<Vec<_>>();
     let verification = crate::mssql::verify_staged_state(
         &crate::mssql::GuardRequest {
             original: None,
@@ -518,7 +559,7 @@ fn plan_stage(
             tree: crate::mssql::TreeFiles::Held(&originals),
             added_forms: &[],
             removed: &[],
-            path_prefix: source.selection.files(),
+            path_prefix: &checked,
             source_version: Some(source.version),
         },
         crate::mssql_dump::StateBase::Memory(&published),

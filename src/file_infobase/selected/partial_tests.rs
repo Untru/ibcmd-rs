@@ -1,0 +1,105 @@
+use super::*;
+use crate::test_scratch::TestScratch;
+use std::fs;
+
+const FORM: &str = "Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml";
+const MODULE: &str = "Catalogs/CorpusList/Forms/ListForm/Ext/Form/Module.bsl";
+const DESCRIPTOR: &str = "Catalogs/CorpusList/Forms/ListForm.xml";
+
+fn fixture() -> Result<TestScratch> {
+    let root = TestScratch::new("selected-file");
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/native-evidence/8.3.27.2214/form-usual-group-options/seed-plain");
+    for entry in walkdir::WalkDir::new(&seed) {
+        let file = entry?;
+        if file.file_type().is_file() {
+            let path = root.join(file.path().strip_prefix(&seed)?);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::copy(file.path(), path)?;
+        }
+    }
+    Ok(root)
+}
+
+type Rows = BTreeMap<String, Arc<Vec<u8>>>;
+
+fn compile(root: &Path) -> Result<Rows> {
+    let stage = crate::mssql::empty_stage::prepare_empty_stage(root, Some("2.20"))?;
+    let failures = stage.failures().collect::<Vec<_>>();
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(stage
+        .rows()
+        .map(|r| (r.file_name.clone(), Arc::new(r.blob.clone())))
+        .collect())
+}
+
+fn partial(root: &Path, files: &[&str], published: &Rows) -> Result<BTreeMap<String, Vec<u8>>> {
+    let files = files.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let held = Arc::new(HeldSourceRoot::open_compiler_operation(root)?);
+    let source = SelectedSource {
+        selection: select_native_file(held.canonical_root(), &files, true)?,
+        held,
+        version: InfobaseConfigSourceVersion::V2_20,
+        partial: true,
+    };
+    let stage = plan_published(
+        crate::platform::parse("8.3.27.2214")?,
+        true,
+        &source,
+        published.clone(),
+    )?;
+    let mut rows = BTreeMap::new();
+    for row in stage.rows {
+        assert_eq!(row.part_no, 0);
+        assert!(rows.insert(row.file_name, row.binary).is_none());
+    }
+    Ok(rows)
+}
+
+fn edit(root: &Path, path: &str, old: &str, new: &str) -> Result<()> {
+    let file = root.join(path);
+    let data = fs::read_to_string(&file)?;
+    assert!(data.contains(old));
+    fs::write(file, data.replacen(old, new, 1))?;
+    Ok(())
+}
+
+#[test]
+fn partial_owned_form_rebuilds_both_inputs_but_keeps_the_descriptor() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let owner = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join(DESCRIPTOR),
+    )?)?
+    .uuid;
+    let body = format!("{owner}.0");
+    edit(&root, FORM, "Corpus list probe FE3", "Changed title")?;
+    edit(
+        &root,
+        DESCRIPTOR,
+        "<Comment/>",
+        "<Comment>Not selected</Comment>",
+    )?;
+    let mut module = fs::read(root.join(MODULE))?;
+    module.extend_from_slice(b"\r\n// Changed module\r\n");
+    fs::write(root.join(MODULE), module)?;
+    let rebuilt = compile(&root)?;
+    assert_ne!(before[&body], rebuilt[&body]);
+    for paths in [&[FORM][..], &[MODULE], &[FORM, MODULE]] {
+        let rows = partial(&root, paths, &before)?;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[&owner], *before[&owner]);
+        assert_eq!(
+            crate::module_blob::inflate_raw(&rows[&body])?,
+            crate::module_blob::inflate_raw(&rebuilt[&body])?
+        );
+    }
+    edit(
+        &root,
+        DESCRIPTOR,
+        &owner,
+        "94556925-2925-4fa1-8290-060187970001",
+    )?;
+    assert!(partial(&root, &[FORM], &before).is_err());
+    Ok(())
+}
