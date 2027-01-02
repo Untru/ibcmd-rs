@@ -124,7 +124,19 @@ pub(crate) fn compile_source_rows_offline_with_base(
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
     let mut retained_layouts = std::collections::HashMap::new();
+    let mut changed: Option<std::collections::HashSet<&str>> = None;
+    let mut target = None;
     let (main, mut register_descriptors, external_owner) = match context {
+        Some(crate::load::CompileContext::Main {
+            changed: paths,
+            platform,
+        }) => {
+            changed = Some(paths.iter().map(String::as_str).collect());
+            target = platform.and_then(|p| {
+                ibcmd_format_schema::ProfileId::from_xml_version(p.xml_version().as_str())
+            });
+            (None, Default::default(), None)
+        }
         Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
         Some(crate::load::CompileContext::External(owner)) => {
             (None, Default::default(), Some(owner))
@@ -133,7 +145,8 @@ pub(crate) fn compile_source_rows_offline_with_base(
     };
     let mut register_ids = std::collections::BTreeSet::new();
     let mut in_base = |xml: &PathBuf| -> Result<bool> {
-        let fresh = fresh.contains(&relative(xml));
+        let path = relative(xml);
+        let fresh = fresh.contains(&path);
         let bytes =
             fs::read(xml).with_context(|| format!("failed to read XML {}", xml.display()))?;
         let properties = parse_simple_metadata_xml_properties(&bytes)?;
@@ -146,13 +159,17 @@ pub(crate) fn compile_source_rows_offline_with_base(
                 ibcmd_schema::metadata_kind::ENUM_KIND | ibcmd_schema::metadata_kind::REPORT_KIND
             )
             && let Some(stored) = base_rows_for_structure.get(&properties.uuid)
-            && (fresh || !same_children(&bytes, stored))
+            && (fresh
+                || changed
+                    .as_ref()
+                    .is_none_or(|paths| paths.contains(path.as_str()))
+                    && !same_children(&bytes, stored))
         {
             let row = brace::parse_row_strict(stored.as_bytes())?;
             if let Some(layout) =
                 ibcmd_metadata_model::metadata_model::RecordLayout::stored(&properties.kind, &row)?
             {
-                retained_layouts.insert(xml.clone(), layout);
+                retained_layouts.insert(xml.clone(), (layout, target));
             }
             return Ok(false);
         }

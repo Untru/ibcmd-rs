@@ -655,6 +655,7 @@ fn plan_target(
             source_root,
             published,
             source_version,
+            platform,
             args,
             &mut warnings,
             &mut added_forms,
@@ -1043,6 +1044,7 @@ fn load_onto_target(
     source_root: &Path,
     published: BTreeMap<String, Vec<u8>>,
     source_version: InfobaseConfigSourceVersion,
+    platform: Option<PlatformSpec>,
     args: &InfobaseConfigImportArgs,
     warnings: &mut Vec<String>,
     added_forms: &mut Vec<String>,
@@ -1053,7 +1055,14 @@ fn load_onto_target(
         let output = scratch.join("staged.cf");
         crate::mssql_dump::config_save::write_rows_cf(published, &base, false)
             .context("не удалось собрать .cf из CONFIG файловой базы")?;
-        match crate::load::load_file_edit(source_root, &base, &output, source_version, None) {
+        match crate::load::load_file_edit(
+            source_root,
+            &base,
+            &output,
+            source_version,
+            platform,
+            None,
+        ) {
             Ok(report) => {
                 warnings.extend(report.warnings);
                 *added_forms = report.added_forms;

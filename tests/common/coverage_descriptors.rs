@@ -270,13 +270,24 @@ fn retained_enum_uses_its_value_records_and_rejects_mixed_or_lossy_edits() -> an
     assert!(compile_target_descriptor("Enum", path, rgb.as_bytes(), &cx, V8_3_27).is_err());
     let rules = layout("Enum").unwrap();
     let saved = RecordLayout::stored("Enum", &old)?.unwrap();
+    assert!(saved.compile(path, rgb.as_bytes(), &cx).is_err());
+    let upgraded = compile_target_descriptor("Enum", path, rgb.as_bytes(), &cx, V8_5_1)?;
+    assert_eq!(
+        saved.compile_for_target(path, rgb.as_bytes(), &cx, Some(V8_5_1))?,
+        upgraded
+    );
     cx.index.compatibility_mode = Some("Version8_5_1".into());
     assert_eq!(
         parse_row_strict(&saved.compile(path, auto.as_bytes(), &cx)?)?,
         old
     );
     rules.initial_enumeration_values(&old, V8_5_1)?;
-    assert!(saved.compile(path, rgb.as_bytes(), &cx).is_err());
+    assert_eq!(saved.compile(path, rgb.as_bytes(), &cx)?, upgraded);
+    assert!(
+        saved
+            .compile_for_target(path, rgb.as_bytes(), &cx, Some(V8_3_27))
+            .is_err()
+    );
 
     for target in [V8_5_1, V8_5_4] {
         cx.index.compatibility_mode = Some("DontUse".into());

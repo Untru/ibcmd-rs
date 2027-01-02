@@ -4532,6 +4532,7 @@ fn stage_source_objects_patch(
                 override_stage::build(
                     &override_stage::Tree {
                         root: &args.source_root,
+                        platform: args.platform,
                         version: args.source_version.map(|version| version.as_str()),
                         database: &args.database,
                     },

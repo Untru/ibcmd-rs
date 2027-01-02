@@ -2300,6 +2300,7 @@ mod tests {
         let built = override_stage::build(
             &override_stage::Tree {
                 root: &root,
+                platform: None,
                 version: Some("2.20"),
                 database: "",
             },
@@ -3786,7 +3787,7 @@ mod tests {
                 crate::load::write_tree_index(&tree, &base, &export, version, &BTreeMap::new())?;
                 crate::load::load_onto_base(&tree, &base, &output, version)
             } else {
-                crate::load::load_file_edit(&tree, &base, &output, version, None)
+                crate::load::load_file_edit(&tree, &base, &output, version, None, None)
             }
             .map_err(|error| anyhow!("{error}"))?;
             assert_eq!(report.base_export, if indexed { "index" } else { "full" });

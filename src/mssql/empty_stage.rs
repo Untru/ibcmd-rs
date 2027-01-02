@@ -105,7 +105,7 @@ pub(crate) struct EmptyStageContext {
     patch: bool,
     fresh_import: bool,
     descriptor_target: Option<ProfileId>,
-    pub(super) retained_layouts: HashMap<PathBuf, RecordLayout>,
+    pub(super) retained_layouts: HashMap<PathBuf, (RecordLayout, Option<ProfileId>)>,
     /// Existing descriptors the override may compile separately or as
     /// part of a whole object. Incremental additions also use patch mode.
     pub(super) existing_descriptors: HashSet<PathBuf>,
@@ -310,8 +310,8 @@ impl EmptyStageContext {
                 dimension_ids,
             );
         }
-        if let Some(layout) = self.retained_layouts.get(path) {
-            layout.compile(path, xml, &self.descriptors)
+        if let Some((layout, target)) = self.retained_layouts.get(path) {
+            layout.compile_for_target(path, xml, &self.descriptors, *target)
         } else if !self.extension && self.existing_descriptors.contains(path) {
             ibcmd_metadata_model::metadata_model::compile_changed_descriptor(
                 kind,
@@ -964,7 +964,7 @@ pub(crate) fn prepare_empty_objects_with_base(
     selected: &[PathBuf],
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     register_descriptors: &crate::extension::adopted_type_witness::DescriptorOverrides,
-    retained_layouts: HashMap<PathBuf, RecordLayout>,
+    retained_layouts: HashMap<PathBuf, (RecordLayout, Option<ProfileId>)>,
 ) -> Result<Vec<EmptyStageObject>> {
     let walked = source_listing::walk(root)?;
     let paths = descriptor_xmls_of(root, &walked.files);

@@ -179,15 +179,51 @@ impl RecordLayout {
     }
 
     pub fn compile(self, path: &Path, xml: &[u8], context: &DescriptorContext) -> Result<Vec<u8>> {
+        self.compile_for_target(path, xml, context, None)
+    }
+
+    /// Keep the stored revision until a non-default field requires a newer
+    /// one. A named platform takes precedence over the configuration mode.
+    pub fn compile_for_target(
+        self,
+        path: &Path,
+        xml: &[u8],
+        context: &DescriptorContext,
+        target: Option<ProfileId>,
+    ) -> Result<Vec<u8>> {
+        let limit = target.unwrap_or_else(|| match context.index.compatibility_version() {
+            Some((8, 5, 4)) => ProfileId::V8_5_4,
+            Some((8, 5, 1)) => ProfileId::V8_5_1,
+            _ => self.profile,
+        });
         compile_descriptor_with_layout(
             self.kind.xml_name(),
             path,
             xml,
             context,
-            Layout::Record(self),
+            Layout::Record(self, limit),
         )
     }
 }
+
+/// A retained descriptor cannot represent a requested non-default field.
+#[derive(Debug)]
+pub struct RecordFieldError {
+    target: ProfileId,
+    field: ibcmd_format_schema::FieldId,
+}
+
+impl std::fmt::Display for RecordFieldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "record for {:?} cannot store {}",
+            self.target, self.field.0
+        )
+    }
+}
+
+impl std::error::Error for RecordFieldError {}
 
 /// What a kind compiler may read besides its own XML.
 pub struct DescriptorContext {
@@ -1124,7 +1160,7 @@ pub fn matches_report_writer_layout(
 enum Layout {
     Normal,
     Fresh(RecordLayout),
-    Record(RecordLayout),
+    Record(RecordLayout, ProfileId),
     Writer,
     ImportChart,
     InitialExternalSource { dimension_ids: Option<[String; 2]> },
@@ -1165,7 +1201,9 @@ fn compile_descriptor_with_layout(
     if let Some(codec) = ir_codec::for_kind(kind) {
         let tree = ir_codec::compile_row_from_xml(codec, xml, context, &layout)?;
         let version = match layout {
-            Layout::Fresh(record) | Layout::Record(record) => record.header_profile().xml_version(),
+            Layout::Fresh(record) | Layout::Record(record, _) => {
+                record.header_profile().xml_version()
+            }
             _ => &context.version,
         };
         return Ok(serialize_row(&descriptor_for_dialect(tree, version)));

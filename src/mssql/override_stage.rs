@@ -174,6 +174,7 @@ pub(super) struct DescriptorRow {
 /// The tree a build compiles from, and the database it is for.
 pub(super) struct Tree<'a> {
     pub root: &'a Path,
+    pub platform: Option<crate::platform::PlatformSpec>,
     /// The XML version asked for; the tree's own when absent.
     pub version: Option<&'a str>,
     pub database: &'a str,
@@ -243,6 +244,9 @@ pub(super) fn build(
         .existing_descriptors
         .extend(paths.iter().chain(rebuild).cloned());
     if !context.extension {
+        let target = tree.platform.and_then(|p| {
+            ibcmd_format_schema::ProfileId::from_xml_version(p.xml_version().as_str())
+        });
         for entry in context.descriptors.index.objects.values() {
             if context.existing_descriptors.contains(&entry.path)
                 && matches!(
@@ -260,7 +264,9 @@ pub(super) fn build(
                     &entry.kind,
                     &current,
                 )? {
-                    context.retained_layouts.insert(entry.path.clone(), layout);
+                    context
+                        .retained_layouts
+                        .insert(entry.path.clone(), (layout, target));
                 }
             }
         }
@@ -276,6 +282,9 @@ pub(super) fn build(
                 return Err(error).with_context(|| {
                     format!("cannot compile the Configuration child roster at {relative}")
                 });
+            }
+            Err(error) if error.is::<ibcmd_metadata_model::metadata_model::RecordFieldError>() => {
+                return Err(error).with_context(|| format!("cannot compile {relative}"));
             }
             Err(_) => continue,
         };
@@ -831,6 +840,7 @@ mod tests {
         build(
             &Tree {
                 root: &root,
+                platform: None,
                 version: Some("2.20"),
                 database: "no_database",
             },
@@ -949,6 +959,7 @@ mod tests {
         let existing = deflate_raw(b"{0}")?;
         let tree = Tree {
             root: &root,
+            platform: None,
             version: Some("2.20"),
             database: "unused",
         };

@@ -225,17 +225,27 @@ fn descriptor_profiles(
 
 /// Older records omit these fields. Refuse a lossy edit even when the
 /// caller does not run an XML export comparison.
-fn check_record_fields(object: &IrObject, target: ProfileId) -> Result<()> {
+fn record_profile(
+    object: &IrObject,
+    mut profile: ProfileId,
+    limit: ProfileId,
+) -> Result<ProfileId> {
     use ibcmd_format_schema::{
         enum_object::ENUM_VALUE_COLOR_FIELD,
         report::{AUXILIARY_VARIANT_FORM_FIELD, MAIN_ANALYTICS_SYSTEM_SCHEMA_FIELD},
     };
-    let check = |item: &IrObject, field: &ibcmd_format_schema::FieldSpec| -> Result<()> {
-        if target < field.min_profile
+    let mut check = |item: &IrObject, field: &ibcmd_format_schema::FieldSpec| -> Result<()> {
+        if profile < field.min_profile
             && let Some(value) = item.get(field.id)
             && !value.matches_default(field.xml.default_xml)
         {
-            bail!("record for {target:?} cannot store {}", field.id.0);
+            if limit < field.min_profile {
+                bail!(super::RecordFieldError {
+                    target: limit,
+                    field: field.id,
+                });
+            }
+            profile = field.min_profile;
         }
         Ok(())
     };
@@ -251,7 +261,7 @@ fn check_record_fields(object: &IrObject, target: ProfileId) -> Result<()> {
         }
         _ => unreachable!("only Enum and Report have a bound record layout"),
     }
-    Ok(())
+    Ok(profile)
 }
 
 pub(super) fn compile_row_from_xml(
@@ -273,7 +283,7 @@ pub(super) fn compile_row_from_xml(
         super::interface::validate_source(xml, &context.version)?;
     }
     let (read_profile, profile) = match layout {
-        Layout::Fresh(record) | Layout::Record(record) => (
+        Layout::Fresh(record) | Layout::Record(record, _) => (
             profile_for_codec(codec, context)?
                 .max(record.profile)
                 .max(ProfileId::V8_5_1),
@@ -290,9 +300,11 @@ pub(super) fn compile_row_from_xml(
         true,
         &resolver,
     )?;
-    if matches!(layout, Layout::Fresh(_) | Layout::Record(_)) {
-        check_record_fields(&object, profile)?;
-    }
+    let profile = match layout {
+        Layout::Fresh(_) => record_profile(&object, profile, profile)?,
+        Layout::Record(_, limit) => record_profile(&object, profile, *limit)?,
+        _ => profile,
+    };
     // Ordinary conversion preserves these entries (v010_std_ts_synonym).
     // On import the typed values must agree with the complete XML items.
     if matches!(layout, Layout::ImportChart)
@@ -318,7 +330,7 @@ pub(super) fn compile_row_from_xml(
     let mut row = match codec {
         IrCodec::Db(_) => {
             let compat = db_write_compat(kind.xml_name(), context, writer_layout);
-            if kind == ObjectKind::Report && matches!(layout, Layout::Record(_)) {
+            if kind == ObjectKind::Report && matches!(layout, Layout::Record(..)) {
                 // A retained Report can have a newer owner than its nested
                 // attributes. Bind only the owner to the selected schema.
                 let mut spec = *db_wire_spec(kind).expect("registered Report descriptor");

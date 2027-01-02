@@ -1,4 +1,42 @@
 #[test]
+fn report_reference_edits_upgrade_only_when_the_field_needs_it() -> anyhow::Result<()> {
+    use super::{DescriptorContext, RecordLayout, brace::parse_row, compile_target_descriptor};
+    use ibcmd_format_schema::ProfileId::{V8_3_27, V8_5_1, V8_5_4};
+    use std::path::Path;
+
+    let path = Path::new("Reports/FilterProbeReport.xml");
+    let xml = include_str!(
+        "../../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/seed/Reports/FilterProbeReport.xml"
+    )
+    .replace("Report.FilterProbeReport.Template.MainSchema", "")
+    .replace("<Template>MainSchema</Template>", "");
+    let mut cx = DescriptorContext::standalone("2.20");
+    cx.index.compatibility_mode = Some("Version8_3_27".into());
+    let old = compile_target_descriptor("Report", path, xml.as_bytes(), &cx, V8_3_27)?;
+    let retained = RecordLayout::stored("Report", &parse_row(&old)?)?.unwrap();
+    for (field, mode, profile) in [
+        ("AuxiliaryVariantForm", "Version8_5_1", V8_5_1),
+        ("MainAnalyticsSystemSchema", "Version8_5_4", V8_5_4),
+    ] {
+        let xml = xml.replace("2.20", profile.xml_version());
+        let edited = xml.replace(
+            "</Properties>",
+            &format!("<{field}>11111111-1111-4111-8111-111111111111</{field}></Properties>"),
+        );
+        cx.version = profile.xml_version().into();
+        cx.index.compatibility_mode = Some("Version8_3_27".into());
+        assert!(retained.compile(path, edited.as_bytes(), &cx).is_err());
+        cx.index.compatibility_mode = Some(mode.into());
+        assert_eq!(retained.compile(path, xml.as_bytes(), &cx)?, old);
+        assert_eq!(
+            retained.compile(path, edited.as_bytes(), &cx)?,
+            compile_target_descriptor("Report", path, edited.as_bytes(), &cx, profile)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn strict_report_check_uses_the_record_even_after_mode_projection() -> anyhow::Result<()> {
     use super::{
         DescriptorContext, brace::parse_row, compile_fresh_descriptor,

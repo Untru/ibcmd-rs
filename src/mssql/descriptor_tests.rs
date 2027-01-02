@@ -60,6 +60,7 @@ fn check_rebuilds(root: &Path, id: &str, xml: &str, old: &Brace, expected: &[u8]
     let built = override_stage::build(
         &override_stage::Tree {
             root,
+            platform: None,
             version: Some("2.20"),
             database: "",
         },
@@ -130,6 +131,74 @@ fn a_full_rebuild_does_not_read_the_previous_descriptor() -> Result<()> {
         base_free_cf::file_import_entries(&root, version, None, &stored, &mut Vec::new())?;
     let expected = base_free_cf::base_free_entries(&root, version)?;
     assert_eq!(rebuilt[ENUM], expected[ENUM]);
+    Ok(())
+}
+
+#[test]
+fn retained_color_uses_the_mode_or_named_platform_and_reports_loss() -> Result<()> {
+    use crate::legacy_version::InfobaseConfigSourceVersion::{V2_20, V2_21};
+
+    let root = tree()?;
+    let old = base_free_cf::base_free_entries(&root, V2_20)?;
+    let configuration = root.join("Configuration.xml");
+    let xml = fs::read_to_string(&configuration)?.replace("2.20", "2.21");
+    for path in ["Languages/Русский.xml", REPORT_XML] {
+        let path = root.join(path);
+        fs::write(&path, fs::read_to_string(&path)?.replace("2.20", "2.21"))?;
+    }
+    fs::write(
+        root.join(ENUM_XML),
+        status("2.21", "<Color>#123456</Color>"),
+    )?;
+    let mut plan = override_stage::Plan::default();
+    plan.changed.push((ENUM.into(), ENUM_XML.into()));
+    let build = |platform| {
+        override_stage::build(
+            &override_stage::Tree {
+                root: &root,
+                platform,
+                version: Some("2.21"),
+                database: "",
+            },
+            &SqlExec::detached("no database"),
+            &plan,
+            &[],
+            &|id| old.get(id).cloned(),
+        )
+    };
+    fs::write(&configuration, &xml)?;
+    let Err(error) = build(Some(crate::platform::parse("8.3.27.2214")?)) else {
+        panic!("a retained 8.3.27 value cannot store a color");
+    };
+    assert!(format!("{error:#}").contains("EnumValue.Color"));
+    let platform = Some(crate::platform::parse("8.5.1.1529")?);
+    let named = build(platform)?;
+    // A prefix may also select an unchanged owner whose stored layout
+    // cannot be decoded. Only the edited descriptor needs a revision.
+    let selected = [ENUM_XML.to_owned()];
+    let offline = offline_compile::compile_source_rows_offline_with_base(
+        &root,
+        HashMap::from([
+            ("root".into(), old["root"].clone()),
+            (ENUM.into(), old[ENUM].clone()),
+            (REPORT.into(), deflate_raw(b"{1,0}")?),
+        ]),
+        &[ENUM_XML.into(), REPORT_XML.into()],
+        &selected,
+        Some(crate::load::CompileContext::Main {
+            changed: &selected,
+            platform,
+        }),
+        None,
+    )?;
+
+    fs::write(&configuration, xml.replace("Version8_3_27", "Version8_5_1"))?;
+    let expected = base_free_cf::base_free_entries(&root, V2_21)?;
+    let (_, actual) = offline.rows.iter().find(|(key, _)| key == ENUM).unwrap();
+    assert_eq!(actual, &expected[ENUM]);
+    for result in [named, build(None)?] {
+        assert_eq!(result.descriptors[ENUM].blob, expected[ENUM]);
+    }
     Ok(())
 }
 
