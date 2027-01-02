@@ -419,6 +419,8 @@ fn plan_published(
             if matches!(kind.as_str(), "Form" | "CommonForm") {
                 assets.form(&owner, &xml)?;
                 assets.help(&owner, &xml)?;
+            } else if kind == "Template" {
+                assets.template(&owner, &xml, &mut stored)?;
             }
             if kind == "Configuration" {
                 assets.configuration_modules(&owner, &xml, &mut stored)?;

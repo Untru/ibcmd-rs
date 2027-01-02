@@ -176,3 +176,54 @@ fn command_and_configuration_modules_use_their_own_storage_identities() -> Resul
     assert!(partial(&root, &[command], &before).is_err());
     Ok(())
 }
+
+#[test]
+fn selected_template_is_typed_by_the_retained_child() -> Result<()> {
+    let root = fixture()?;
+    let id = "9a146aba-fd0a-4da6-a053-381d5fc16e33";
+    let template = "Catalogs/CorpusList/Templates/Plain.xml";
+    let body = "Catalogs/CorpusList/Templates/Plain/Ext/Template.txt";
+    edit(
+        &root,
+        "Catalogs/CorpusList.xml",
+        "</ChildObjects>",
+        "<Template>Plain</Template></ChildObjects>",
+    )?;
+    fs::create_dir_all(root.join(body).parent().unwrap())?;
+    let sample =
+        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
+    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
+    fs::write(
+        root.join(template),
+        sample
+            .replace(&old, id)
+            .replace("MainSchema", "Plain")
+            .replace("DataCompositionSchema", "TextDocument"),
+    )?;
+    fs::write(root.join(body), "\u{feff}before\r\n")?;
+    let before = compile(&root)?;
+    edit(&root, body, "before", "after")?;
+    edit(&root, template, "<Comment/>", "<Comment>Edited</Comment>")?;
+    let key = format!("{id}.0");
+    let rows = partial(&root, &[body], &before)?;
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[id], *before[id]);
+    assert_eq!(
+        crate::module_blob::inflate_raw(&rows[&key])?,
+        fs::read(root.join(body))?
+    );
+    let descriptor = partial(&root, &[template], &before)?;
+    assert_ne!(descriptor[id], *before[id]);
+    assert_eq!(descriptor[&key], rows[&key]);
+    edit(&root, template, "TextDocument", "BinaryData")?;
+    fs::write(root.join(body).with_extension("bin"), b"payload")?;
+    assert!(
+        partial(
+            &root,
+            &["Catalogs/CorpusList/Templates/Plain/Ext/Template.bin"],
+            &before
+        )
+        .is_err()
+    );
+    Ok(())
+}

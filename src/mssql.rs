@@ -6550,7 +6550,7 @@ fn palette_namespace_dropped(bytes: Vec<u8>) -> Vec<u8> {
 /// A spreadsheet written in dialect 2.21 (its root declares the palette
 /// namespace, as every 8.5 spreadsheet template does) is a platform 8.5 one:
 /// 8.5 stores its colours and fonts in its own spelling.
-fn spreadsheet_template_for_platform(
+pub(crate) fn spreadsheet_template_for_platform(
     xml: &[u8],
     packed: Vec<u8>,
     source: Option<&MetadataSourceContext>,

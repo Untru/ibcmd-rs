@@ -99,12 +99,7 @@ impl Assets<'_> {
             None
         };
         let items = format!("{}/Ext/Form/Items/", owner.folder);
-        for file in inventory
-            .files()
-            .filter(|file| file.path().starts_with(&items))
-        {
-            self.input(file.path())?;
-        }
+        self.include_folder(&items)?;
         // The form layout and module share a single native row. A selected
         // import recomputes hidden defaults even when only the module is listed.
         let xml =
@@ -129,13 +124,7 @@ impl Assets<'_> {
         }
         let held = self.source.held.clone();
         self.input(&index)?;
-        for file in held
-            .baseline()
-            .files()
-            .filter(|file| file.path().starts_with(&folder))
-        {
-            self.input(file.path())?;
-        }
+        self.include_folder(&folder)?;
         let props = crate::module_blob::parse_simple_metadata_xml_properties(descriptor)?;
         let row = crate::mssql::object_help_source_row(
             &held.canonical_root().join(&owner.path),
@@ -157,6 +146,127 @@ impl Assets<'_> {
             .get(&path)
             .cloned()
             .with_context(|| format!("cannot verify retained descriptor {path}"))
+    }
+
+    fn include_folder(&mut self, folder: &str) -> Result<()> {
+        let held = self.source.held.clone();
+        for file in held
+            .baseline()
+            .files()
+            .filter(|file| file.path().starts_with(folder))
+        {
+            self.input(file.path())?;
+        }
+        Ok(())
+    }
+
+    fn descriptors(&self) -> Result<Arc<crate::metadata_model::DescriptorContext>> {
+        use crate::metadata_model::{
+            DescriptorContext, audit::is_descriptor_xml, index::ConfigIndex,
+        };
+        self.context.cached_descriptor_context(|| {
+            let held = &self.source.held;
+            let root = held.canonical_root();
+            let files = held
+                .baseline()
+                .files()
+                .filter(|file| is_descriptor_xml(file.path()))
+                .map(|file| Ok((root.join(file.path()), held.source_bytes(file.path())?)))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(DescriptorContext {
+                root: root.to_owned(),
+                index: ConfigIndex::build_from_files(root, &files)?,
+                source: self.context.clone_without_descriptor_cache(),
+                version: self.source.version.as_str().to_owned(),
+            })
+        })
+    }
+
+    fn model_body(&mut self, owner: &StoredObject, xml: &[u8], path: &str) -> Result<()> {
+        let context = self.descriptors()?;
+        let root = self.source.held.canonical_root();
+        let mut rows = crate::metadata_model::bodies_rows::compile_body_rows(
+            &owner.kind,
+            &root.join(&owner.path),
+            xml,
+            &context,
+        )?;
+        ensure!(
+            rows.len() == 1 && rows[0].source == root.join(path),
+            "selected {path} has no unique storage role"
+        );
+        let row = rows.remove(0);
+        self.stage(row.file_name, crate::module_blob::deflate_raw(&row.text)?)
+    }
+
+    pub(super) fn template(
+        &mut self,
+        owner: &StoredObject,
+        xml: &[u8],
+        stored: &mut StoredConfiguration,
+    ) -> Result<()> {
+        use crate::compiler::bodies::template::{
+            TemplateKind, TemplateSource, compile_evidenced_template,
+            compile_scalar_source_template,
+        };
+        let declared = |xml: &[u8]| -> Result<TemplateKind> {
+            let doc = crate::metadata_model::xml::MetadataXml::parse(xml)?;
+            let name = doc
+                .object()?
+                .child("Properties")
+                .context("missing template properties")?
+                .explicit_scalar("TemplateType")?
+                .context("missing template type")?;
+            Ok(TemplateKind::parse(name)?)
+        };
+        let kind = declared(xml)?;
+        ensure!(
+            kind == declared(&self.retained_descriptor(owner, stored)?)?,
+            "selected template type differs from the retained descriptor"
+        );
+        let path = format!("{}/Ext/{}", owner.folder, kind.source_file());
+        if !self.selected.contains(&path) {
+            return Ok(());
+        }
+        let bytes = self.input(&path)?;
+        let suffix = crate::metadata_model::bodies_rows::body_row_suffix(&owner.kind)
+            .context("missing template body suffix")?;
+        let key = format!("{}.{suffix}", owner.uuid);
+        let source = Some(self.context);
+        let blob = match kind {
+            TemplateKind::TextDocument | TemplateKind::BinaryData => {
+                compile_scalar_source_template(kind, &bytes)?
+            }
+            TemplateKind::SpreadsheetDocument => {
+                let packed = compile_evidenced_template(
+                    kind,
+                    TemplateSource::Spreadsheet {
+                        xml: &bytes,
+                        source,
+                        number_format_hint: None,
+                    },
+                )?;
+                crate::mssql::spreadsheet_template_for_platform(&bytes, packed, source)?
+            }
+            TemplateKind::DataCompositionSchema => {
+                self.include_folder(&format!("{}/Ext/Template/", owner.folder))?;
+                crate::mssql::compile_dcs_template_file(
+                    &self.source.held.canonical_root().join(&path),
+                    &bytes,
+                    source,
+                )?
+            }
+            TemplateKind::GraphicalSchema => {
+                self.include_folder(&format!("{}/Ext/Template/Items/", owner.folder))?;
+                return self.model_body(owner, xml, &path);
+            }
+            _ => {
+                return Err(refuse(format!(
+                    "no verified partial writer for {kind} at {path}"
+                )));
+            }
+        };
+        self.stage(key, blob)
     }
 
     fn module(&mut self, path: &str, key: String, xml: &[u8]) -> Result<()> {
