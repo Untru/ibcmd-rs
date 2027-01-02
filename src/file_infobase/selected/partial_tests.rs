@@ -227,3 +227,36 @@ fn selected_template_is_typed_by_the_retained_child() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn sparse_layout_retains_the_active_module() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join(DESCRIPTOR),
+    )?)?
+    .uuid;
+    let body = format!("{id}.0");
+    edit(&root, FORM, "Corpus list probe FE3", "New layout")?;
+    let expected = compile(&root)?;
+    let sparse = TestScratch::new("layout-only");
+    for file in walkdir::WalkDir::new(&*root) {
+        let file = file?;
+        let path = file.path().strip_prefix(&*root)?;
+        if file.file_type().is_file() && path != Path::new(MODULE) {
+            let target = sparse.join(path);
+            fs::create_dir_all(target.parent().unwrap())?;
+            fs::copy(file.path(), target)?;
+        }
+    }
+    let rows = partial(&sparse, &[FORM], &before)?;
+    let old = crate::module_blob::parse_form_body_blob(&before[&body])?;
+    let new = crate::module_blob::parse_form_body_blob(&rows[&body])?;
+    assert!(!old.module_text.is_empty());
+    assert_eq!(old.module_text, new.module_text);
+    assert_eq!(
+        new,
+        crate::module_blob::parse_form_body_blob(&expected[&body])?
+    );
+    Ok(())
+}

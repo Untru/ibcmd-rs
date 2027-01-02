@@ -91,12 +91,13 @@ impl Assets<'_> {
         );
         let text = if inventory.file(&module)?.is_some() {
             Some(self.input(&module)?)
-        } else {
-            ensure!(
-                stored.module_text.is_empty(),
-                "missing {module} would erase the stored form module"
-            );
+        } else if stored.module_text.is_empty() {
             None
+        } else {
+            // A sparse layout keeps the active module, including line endings.
+            let bytes = Arc::new(format!("\u{feff}{}", stored.module_text).into_bytes());
+            self.originals.insert(module, bytes.clone());
+            Some(bytes)
         };
         let items = format!("{}/Ext/Form/Items/", owner.folder);
         self.include_folder(&items)?;
