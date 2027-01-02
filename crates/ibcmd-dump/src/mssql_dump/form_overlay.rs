@@ -74,6 +74,7 @@ pub(super) struct Evidence {
     pub(super) default_importance: bool,
     items: Vec<(bool, FormItemAsset)>,
     pub(super) handlers: FormHandlerBindings,
+    pub(super) has_base: bool,
     diagnostics: Vec<FormSourceAssetDiagnostic>,
     pub(super) base_diagnostics: Vec<FormSourceAssetDiagnostic>,
 }
@@ -704,7 +705,17 @@ impl Batch<'_> {
                     rebuilt.check_items(&requested, &stored)?;
                     self.files.check_files(&path, &requested, &rebuilt)?;
                     let actual = self.files.xml(&path)?;
+                    if stored.has_base && !rebuilt.has_base {
+                        warnings.push(format!("{name}: BaseForm snapshot removed"));
+                    }
                     if !adopted {
+                        let plain = std::str::from_utf8(entry.unpacked_payload())?;
+                        if ibcmd_form_body::visit_form_handler_slots(plain, |_, _, _| {}).is_none()
+                        {
+                            warnings.push(format!(
+                                "{name}: could not read previous handler call types"
+                            ));
+                        }
                         warnings.extend(handler_warnings(
                             name,
                             &stored.handlers,
@@ -860,7 +871,10 @@ fn handler_warnings(
     for (key, modes) in old {
         let (owner, event) = key;
         let owner = if owner.is_empty() { "Form" } else { owner };
-        let mut remaining = new.get(key).cloned().unwrap_or_default();
+        // Deleting the control or event removes the binding intentionally.
+        let Some(mut remaining) = new.get(key).cloned() else {
+            continue;
+        };
         if modes.len() > 1 && remaining.len() < modes.len() {
             warnings.push(format!("{name}: {owner}.{event} duplicate handler reset"));
         }
@@ -1207,6 +1221,7 @@ mod tests {
                 warning.contains("Form") && warning.contains("OnOpen") && warning.contains(reason)
             }));
             assert!(handler_warnings("key", &old, &old).is_empty());
+            assert!(handler_warnings("key", &old, &BTreeMap::new()).is_empty());
         }
         let input = br#"<Form><ChildItems><InputField name="DateField"><Events>
           <Event name="OnChange">First</Event><Event name="OnChange">Last</Event>

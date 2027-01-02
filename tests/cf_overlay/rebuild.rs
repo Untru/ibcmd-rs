@@ -991,6 +991,13 @@ fn adopted_snapshot_comes_from_the_replacement_xml() {
         );
     }
     let (outer, snapshot) = xml.split_once("<BaseForm ").unwrap();
+    let (_, tail) = snapshot.split_once("</BaseForm>").unwrap();
+    fs::write(src.join(&path), format!("{outer}{tail}")).unwrap();
+    let removed = dir.join("without-snapshot.cfe");
+    let result = overlay(&base, &removed, &src.join(&path), &key, "8.3.27");
+    let report = String::from_utf8_lossy(&result.stdout).into_owned();
+    success(result);
+    assert!(report.contains("BaseForm snapshot removed"), "{report}");
     let changed = format!(
         "{outer}<BaseForm {}",
         snapshot.replace(">ПриОткрытии<", ">ChangedBase<")

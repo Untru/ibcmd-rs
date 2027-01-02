@@ -139,6 +139,7 @@ pub(super) fn form_adoption(
     )? {
         Some(DetailedFormBodyExtraction::Emitted { xml, diagnostics }) => {
             if let Some(overlay) = overlay {
+                overlay.has_base = true;
                 overlay.base_diagnostics = diagnostics;
                 if !overlay.xml_only {
                     overlay.collect_items(true, &base, extra);

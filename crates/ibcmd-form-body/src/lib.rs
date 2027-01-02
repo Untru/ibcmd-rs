@@ -90,7 +90,7 @@ pub use declarations::{
 pub use form_extension::{
     CALL_TYPES, FormAdoption, FormBaseForm, FormEventBinding, FormHandlerBindings,
     adopted_base_record_slot, adoption_event_name, adoption_without_base_form,
-    form_handler_bindings, parse_form_event_block,
+    form_handler_bindings, parse_form_event_block, visit_form_handler_slots,
 };
 pub use form_layout::FormLayout;
 pub use form_ref_index::FormObjectRefIndex;
