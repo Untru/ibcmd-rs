@@ -114,6 +114,7 @@ pub(super) fn form_adoption(
     // The base form's own handlers are interceptors too (fixture
     // `adopted/form_events`: every event of the base form says `Before`).
     let base_adoption = FormAdoption::for_base_form();
+    let mut extra = Vec::new();
     let base_xml = match extract_form_body_xml_for_dialect(
         &base,
         context,
@@ -128,13 +129,17 @@ pub(super) fn form_adoption(
                 Some(&base_adoption),
                 source_version,
             )
-            .map(|(xml, _)| xml),
+            .map(|(xml, assets)| {
+                extra = assets;
+                xml
+            }),
             (true, None) => super::form::upgrade_legacy_form(&xml, source_version),
         },
     )? {
         Some(DetailedFormBodyExtraction::Emitted { xml, diagnostics }) => {
             if let Some(overlay) = overlay {
                 overlay.base_diagnostics = diagnostics;
+                overlay.collect_items(true, &base, extra);
             }
             xml
         }

@@ -422,6 +422,12 @@ fn only_the_requested_body_is_rendered_and_supplies_its_own_picture() {
     bootstrap(&src, &expected, platform);
     // Supply a detached XML file with no Items beside it.
     let detached = dir.join("Form.xml");
+    fs::write(&detached, edit.replace("Picture.png", "Missing.png")).unwrap();
+    rejected(
+        overlay(&stored, &result, &detached, KEY, platform),
+        &result,
+        "Items/Press/Missing.png",
+    );
     fs::write(&detached, edit).unwrap();
     success(overlay(&stored, &result, &detached, KEY, platform));
     assert_eq!(body(&result, KEY), body(&expected, KEY));

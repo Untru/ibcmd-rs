@@ -7,7 +7,8 @@ use ibcmd_metadata_blob::MetadataSourceContext;
 use ibcmd_metadata_model::metadata_model::root::ConfigurationShape;
 use std::sync::Mutex;
 
-use ibcmd_xml::{XmlElement, XmlNode, XmlReader};
+use ibcmd_form_body::FormItemAsset;
+use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
 
 fn children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
     element.children().iter().filter_map(|node| match node {
@@ -16,13 +17,132 @@ fn children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
     })
 }
 
+fn attribute<'a>(element: &'a XmlElement, key: &str) -> Option<&'a str> {
+    element.attributes().iter().find_map(|a| match a.kind() {
+        AttributeKind::Ordinary(name) if name.raw() == key => Some(a.value()),
+        _ => None,
+    })
+}
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Item {
+    base: bool,
+    element: String,
+    file: String,
+}
+
+impl Item {
+    fn path(&self) -> String {
+        let owner = if self.base { "BaseForm" } else { "Form" };
+        format!("{owner}/Items/{}/{}", self.element, self.file)
+    }
+}
+
+fn requested_items(xml: &[u8]) -> Result<BTreeSet<Item>> {
+    let document = XmlReader::from_slice(xml)?;
+    let mut pending = vec![(document.root(), false, "")];
+    let mut items = BTreeSet::new();
+    while let Some((node, base, owner)) = pending.pop() {
+        let base = base || node.name().local() == "BaseForm";
+        let owner = attribute(node, "name").unwrap_or(owner);
+        if node.name().local() == "Abs" {
+            let mut file = String::new();
+            for child in node.children() {
+                match child {
+                    XmlNode::Text(text) => file.push_str(text.value()),
+                    XmlNode::CData(text) => file.push_str(text.value()),
+                    _ => bail!("invalid Items/{owner}/Abs"),
+                }
+            }
+            items.insert(Item {
+                base,
+                element: owner.to_owned(),
+                file: file.trim().to_owned(),
+            });
+        }
+        pending.extend(children(node).map(|child| (child, base, owner)));
+    }
+    Ok(items)
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
+    items: Vec<(bool, FormItemAsset)>,
     diagnostics: Vec<FormSourceAssetDiagnostic>,
     pub(super) base_diagnostics: Vec<FormSourceAssetDiagnostic>,
 }
 
 impl Evidence {
+    pub(super) fn collect_items(
+        &mut self,
+        base: bool,
+        body: &ParsedFormBodyBlob,
+        extra: Vec<FormItemAsset>,
+    ) {
+        use ibcmd_form_body::{adopted_base_record_slot, form_body::form_item_assets_before_dedup};
+
+        let mut text = body.layout.clone();
+        let snapshot = adopted_base_record_slot(body);
+        for (index, block) in body.trailing.iter().enumerate() {
+            if Some(index) != snapshot {
+                text.push_str(block);
+            }
+        }
+        self.items.extend(
+            form_item_assets_before_dedup(&text)
+                .into_iter()
+                .chain(extra)
+                .map(|asset| (base, asset)),
+        );
+    }
+
+    pub(super) fn export_items(&self) -> Vec<FormItemAsset> {
+        dedup_form_item_assets(
+            self.items
+                .iter()
+                .map(|(_, asset)| FormItemAsset {
+                    item_name: asset.item_name.clone(),
+                    file_name: asset.file_name.clone(),
+                    content: asset.content.clone(),
+                })
+                .collect(),
+        )
+    }
+
+    fn item(&self, requested: &Item) -> Result<&[u8]> {
+        let mut bytes = None;
+        let mut owned = false;
+        for (base, asset) in &self.items {
+            if asset.item_name != requested.element || asset.file_name != requested.file {
+                continue;
+            }
+            // Both halves of the import writer read the same physical path.
+            // Different payloads there cannot be supplied unambiguously.
+            if bytes
+                .replace(asset.content.as_slice())
+                .is_some_and(|old| old != asset.content.as_slice())
+            {
+                bail!("conflicting bytes for {}", requested.path());
+            }
+            owned |= *base == requested.base;
+        }
+        bytes
+            .filter(|_| owned)
+            .with_context(|| format!("missing {}", requested.path()))
+    }
+
+    fn check_items(&self, requested: &BTreeSet<Item>, stored: Option<&Self>) -> Result<()> {
+        for item in requested {
+            let actual = self.item(item)?;
+            if let Some(stored) = stored
+                && actual != stored.item(item)?
+            {
+                bail!("changed bytes for {}", item.path());
+            }
+        }
+        Ok(())
+    }
+
     fn check_diagnostics(&self, stored: &Self, xml: &[u8]) -> Result<()> {
         if self.diagnostics.is_empty() && self.base_diagnostics.is_empty() {
             return Ok(());
@@ -273,13 +393,16 @@ impl Batch<'_> {
                 .get(&path)
                 .cloned()
                 .context("missing exported Form.xml")?;
+            let mut requested = BTreeSet::new();
             if original.as_slice() != xml
                 && !ibcmd_xml::equal_ignoring_source_formatting(&original, xml)
             {
                 evidence.check_diagnostics(&evidence, xml)?;
+                requested = requested_items(xml)?;
+                evidence.check_items(&requested, None)?;
                 edited = true;
             }
-            originals.insert(name, (path, original, evidence));
+            originals.insert(name, (path, original, evidence, requested));
         }
         // Only changed forms need the inverse name lookup. Share one
         // preloaded tree across all changed rows and their Items directories.
@@ -302,7 +425,7 @@ impl Batch<'_> {
             self.files.take()?,
         );
         for (&name, &xml) in &self.requests {
-            let (path, original, stored) =
+            let (path, original, stored, requested) =
                 originals.remove(name).context("missing stored Form.xml")?;
             let items = path.with_extension("").join("Items");
             let adopted = adopted_form(name);
@@ -320,6 +443,7 @@ impl Batch<'_> {
                     }
                     let (path, rebuilt) = render(context, name, blob, &self.files)?;
                     rebuilt.check_diagnostics(&stored, xml)?;
+                    rebuilt.check_items(&requested, Some(&stored))?;
                     self.files
                         .take()?
                         .remove(&path)
@@ -399,6 +523,39 @@ fn failure_context(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_checks_precede_path_deduplication_and_compare_each_owner() -> Result<()> {
+        let xml = br#"<Form xmlns:xr="urn:readable"><BaseForm><Button name="Press">
+            <Picture><xr:Abs>Picture.png</xr:Abs></Picture></Button></BaseForm></Form>"#;
+        let requested = requested_items(xml)?;
+        let picture = |value| ibcmd_form_body::FormItemAsset {
+            item_name: "Press".into(),
+            file_name: "Picture.png".into(),
+            content: vec![value],
+        };
+        let mut stored = Evidence::default();
+        stored.items.push((false, picture(1)));
+        let missing = stored.check_items(&requested, None).unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("BaseForm/Items/Press/Picture.png")
+        );
+        stored.items.push((true, picture(2)));
+        assert!(stored.check_items(&requested, None).is_err());
+        stored.items.remove(0);
+        stored.check_items(&requested, None)?;
+        let mut candidate = Evidence::default();
+        candidate.items.push((true, picture(1)));
+        assert!(candidate.check_items(&requested, Some(&stored)).is_err());
+        candidate.items.clear();
+        candidate.items.push((false, picture(2)));
+        assert!(candidate.check_items(&requested, Some(&stored)).is_err());
+        candidate.items.push((true, picture(2)));
+        candidate.check_items(&requested, Some(&stored))?;
+        Ok(())
+    }
 
     #[test]
     fn omitted_properties_are_checked_against_the_request_and_the_same_owner() -> Result<()> {

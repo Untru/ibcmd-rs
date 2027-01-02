@@ -2712,7 +2712,7 @@ pub(super) fn write_source_asset_inner(
     bytes: &[u8],
     parsed_form_body: Option<&ParsedFormBodyBlob>,
     timings: &mut MssqlDumpTimingReport,
-    overlay: Option<&mut super::form_overlay::Evidence>,
+    mut overlay: Option<&mut super::form_overlay::Evidence>,
 ) -> Result<WrittenSourceAsset> {
     let output_dir = context.output_dir;
     let mut diagnostics = Vec::new();
@@ -2930,7 +2930,7 @@ pub(super) fn write_source_asset_inner(
                 context.source_version,
                 context.object_refs,
                 adopted_header.is_some(),
-                overlay,
+                overlay.as_deref_mut(),
             )
             .with_context(|| {
                 format!(
@@ -3030,7 +3030,10 @@ pub(super) fn write_source_asset_inner(
                     // An 8.5 body's item records carry 8.5 revisions the
                     // picture-owner scan does not know; its down-converted
                     // layout names the same owners in the 8.3.27 shape.
-                    let item_assets = if facts_8_5_1.is_some() {
+                    let item_assets = if let Some(overlay) = overlay {
+                        overlay.collect_items(false, body, item_assets_8_5_1);
+                        overlay.export_items()
+                    } else if facts_8_5_1.is_some() {
                         let mut text = body.layout.clone();
                         for block in &body.trailing {
                             text.push_str(block);
