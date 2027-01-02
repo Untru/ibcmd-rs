@@ -7606,6 +7606,11 @@ impl FormRootPropertyBagSchema {
         Self::CATALOG_STORAGE_UNDEFINED_KEY,
         Self::CATALOG_STORAGE_FLAG_KEY,
     ];
+    pub const DOCUMENT_PROPERTY_KEYS: [&'static str; 3] = [
+        Self::DOCUMENT_AUTO_TIME_KEY,
+        Self::DOCUMENT_POSTING_MODE_KEY,
+        Self::DOCUMENT_REPOST_ON_WRITE_KEY,
+    ];
     pub const DOCUMENT_KEYS: [&'static str; 6] = [
         Self::DOCUMENT_AUTO_TIME_KEY,
         Self::DOCUMENT_POSTING_MODE_KEY,
@@ -7741,7 +7746,9 @@ impl FormRootPropertyBagSchema {
                         .all(|key| keys.contains(key))
             }
             "cfg:DynamicList" => exact(&[FormRootItemReferenceSchema::GROUP_LIST_KEY]),
-            "cfg:DocumentObject" => exact(&Self::DOCUMENT_KEYS),
+            "cfg:DocumentObject" => {
+                exact(&Self::DOCUMENT_PROPERTY_KEYS) || exact(&Self::DOCUMENT_KEYS)
+            }
             class if Self::uses_fixed_object_storage(class) => {
                 exact(&[Self::AUTO_FILL_CHECK_KEY]) || exact(&Self::CATALOG_STORAGE_KEYS)
             }

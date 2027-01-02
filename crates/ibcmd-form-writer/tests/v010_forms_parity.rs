@@ -211,6 +211,43 @@ fn export_form(
 }
 
 #[test]
+fn title_patch_keeps_quiet_object_storage_absent() -> Result<()> {
+    use ibcmd_form_writer::{pack_native_form_body_blob_for_patch, parse_form_body_blob};
+
+    for (class, properties) in [
+        (
+            "DocumentObject",
+            "<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode><RepostOnWrite>true</RepostOnWrite>",
+        ),
+        ("ExchangePlanObject", ""),
+    ] {
+        let ty = format!("cfg:{class}.Probe");
+        let mut source = StubMetadataSource::default();
+        source
+            .type_ids
+            .insert(ty.clone(), "20000000-0000-4000-8000-000000000002".into());
+        let xml = format!(
+            r#"{FORM_HEADER}<Title><v8:item><v8:lang>en</v8:lang><v8:content>Before</v8:content></v8:item></Title>
+            {properties}<AutoCommandBar name="Bar" id="-1"/>
+            <Attributes><Attribute name="Object" id="1"><Type><v8:Type>{ty}</v8:Type></Type>
+            <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+        );
+        let pack = |form: &str, base| {
+            pack_native_form_body_blob_for_patch(form.as_bytes(), None, Some(&source), None, base)
+        };
+        let fresh = pack(&xml, None)?;
+        let changed = pack(&xml.replace("Before", "After"), Some(&fresh.blob))?;
+        let layout = parse_form_body_blob(&fresh.blob)?.layout;
+        assert!(layout.contains("Before"));
+        assert_eq!(
+            parse_form_body_blob(&changed.blob)?.layout,
+            layout.replace("Before", "After")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -> Result<()> {
     use ibcmd_form_writer::{pack_native_form_body_blob_for_patch, parse_form_body_blob};
 

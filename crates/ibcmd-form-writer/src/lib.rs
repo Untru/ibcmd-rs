@@ -4389,6 +4389,7 @@ pub(crate) struct RootPatchDefaults {
     empty_report_references: BTreeSet<&'static str>,
     catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
     report_values: Vec<(&'static str, String)>,
+    stored_empty_bag: bool,
     stored_keys: Vec<String>,
 }
 
@@ -4604,6 +4605,7 @@ impl RootPatchDefaults {
             catalog_storage_values: CATALOG_STORAGE_DEFAULTS
                 .map(|(key, _)| values.get(key).map(|value| (*value).to_owned())),
             report_values,
+            stored_empty_bag: keys.is_empty(),
             stored_keys: keys.into_iter().map(str::to_owned).collect(),
             ..Self::default()
         })
@@ -4830,10 +4832,14 @@ fn native_root_property_bag(
                     u8::from(properties.repost_on_write.unwrap_or(true))
                 ),
             ));
-            if properties.auto_time.is_none()
-                || properties.use_posting_mode.is_none()
-                || properties.repost_on_write.is_none()
-                || !quiet_object()
+            // Destination admission has already excluded partial storage sets.
+            let stored_short = defaults.stored_keys.len()
+                == FormRootPropertyBagSchema::DOCUMENT_PROPERTY_KEYS.len();
+            if !stored_short
+                && (properties.auto_time.is_none()
+                    || properties.use_posting_mode.is_none()
+                    || properties.repost_on_write.is_none()
+                    || !quiet_object())
             {
                 bag.extend(CATALOG_STORAGE_DEFAULTS.map(|(key, value)| (key, value.to_owned())));
             }
@@ -4873,7 +4879,8 @@ fn native_root_property_bag(
                 }
             }
         }
-        FormRootPropertyBagSchema::EXCHANGE_PLAN_OBJECT_TYPE if quiet_object() => {}
+        FormRootPropertyBagSchema::EXCHANGE_PLAN_OBJECT_TYPE
+            if defaults.stored_empty_bag || quiet_object() => {}
         class if FormRootPropertyBagSchema::uses_fixed_object_storage(class) => {
             // Both the short and complete stored sets have fixed values.
             // validate_destination checked the entire set before this point.
@@ -30774,6 +30781,10 @@ mod tests {
         assert!(Schema::admits_stored_patch_keys(&["0", "24"]));
         assert!(Schema::admits_stored_patch_keys(&["1"]));
         assert!(Schema::admits_stored_patch_keys(&Schema::DOCUMENT_KEYS));
+        assert!(Schema::admits_stored_patch_keys(
+            &Schema::DOCUMENT_PROPERTY_KEYS
+        ));
+        assert!(!Schema::admits_stored_patch_keys(&["2", "3", "4", "24"]));
         assert!(!Schema::admits_stored_patch_keys(&["0", "1"]));
         assert!(!Schema::admits_stored_patch_keys(&["2", "24"]));
         assert!(!Schema::admits_stored_patch_keys(&["24", "24"]));
