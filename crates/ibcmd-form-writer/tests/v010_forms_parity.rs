@@ -351,11 +351,44 @@ fn first_apply_checks_composer_restriction_type_and_contents() -> Result<()> {
             ibcmd_form_writer::compact_1c_value(&layout)
                 .contains(&ibcmd_form_writer::compact_1c_value(&payload))
         );
+        let single = format!(r##",1,{key},{{"#",{kind},{payload}}},"##);
+        let picture = r#"19,{"S",""}"#;
+        let mixed = format!(r##",2,{key},{{"#",{kind},{payload}}},{picture},"##);
+        assert!(body.contains(&single));
+        let patch = |prior: &str| -> Result<String> {
+            let base = ibcmd_module_blob::deflate_raw(prior.as_bytes())?;
+            let result = ibcmd_form_writer::pack_native_form_body_blob_for_patch(
+                edit.as_bytes(),
+                None,
+                None,
+                None,
+                Some(&base),
+            )?;
+            Ok(ibcmd_form_writer::parse_form_body_blob(&result.blob)?.layout)
+        };
+        let combined = body.replace(&single, &mixed);
+        let compact = ibcmd_form_writer::compact_1c_value;
+        assert!(compact(&patch(&combined)?).contains(&compact(&mixed)));
+        let plain = body.replace(&single, &format!(",1,{picture},"));
+        let stored_pair = format!(",{key},\r\n{{\"#\",{kind},\r\n{payload}\r\n}},");
+        assert!(layout.contains(&stored_pair));
+        let expected = layout.replace(&stored_pair, ",19,\r\n{\"S\",\"\"},");
+        assert_eq!(patch(&plain)?, expected);
         let root = match restriction {
             Fields => "AvailableFieldUseRestrictions",
             Parameters => "AvailableParameterUseRestrictions",
         };
         let nonempty = document.replace("/>", &format!("><item/></{root}>"));
+        for invalid in [
+            combined.replace(&payload, &token(&nonempty)),
+            combined.replace(&mixed, &mixed.replacen(",2,", ",3,", 1)),
+            combined.replace(&mixed, &mixed.replacen(",2,", ",0,", 1)),
+            combined.replace(&mixed, &mixed.replace(picture, "19")),
+            combined.replace(&mixed, &format!(",2,{key},{{0}},{picture},")),
+        ] {
+            let error = patch(&invalid).unwrap_err();
+            assert!(error.is::<ibcmd_form_writer::StoredFormRootAdmissionError>());
+        }
         for invalid in [
             body.replace(kind, other.empty_document().1),
             body.replace(&payload, &token(&nonempty)),

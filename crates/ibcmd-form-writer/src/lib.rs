@@ -4389,7 +4389,7 @@ pub(crate) struct RootPatchDefaults {
     catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
     report_values: Vec<(&'static str, String)>,
     stored_empty_bag: bool,
-    table_restrictions: BTreeMap<String, (String, &'static str)>,
+    table_restrictions: BTreeMap<String, (String, stored_table::EmptyRestriction)>,
     escaped_titles: BTreeMap<String, String>,
     stored_keys: Vec<String>,
 }
@@ -5629,13 +5629,18 @@ fn native_table_property_bag(
                 }
                 None => false,
             };
-            let stored = target.and_then(|target| target.stored_restriction);
-            if (table_defaults == Some(true) || stored.is_some())
+            if let Some(stored) = target.and_then(|target| target.stored_restriction) {
+                if stored.picture {
+                    bag.push((
+                        TableBagKey::PicturePathString.key(),
+                        TableBagKey::EMPTY_STRING.to_owned(),
+                    ));
+                }
+            } else if table_defaults == Some(true)
                 && bag.is_empty()
                 && item.row_picture_data_path.is_none()
                 && let Some(path) = item.data_path.as_deref()
                 && let Some(restrictions) = empty_table_restrictions(path, items, attributes)
-                && stored.is_none_or(|key| key == restrictions.0)
             {
                 bag.push(restrictions);
             } else if !omit_picture {
@@ -5645,6 +5650,17 @@ fn native_table_property_bag(
                 ));
             }
         }
+    }
+    if let Some(stored) = target.and_then(|target| target.stored_restriction) {
+        let restrictions = item
+            .data_path
+            .as_deref()
+            .and_then(|path| empty_table_restrictions(path, items, attributes))
+            .filter(|(key, _)| *key == stored.key && !dynamic_list)
+            .ok_or(StoredFormRootAdmissionError(
+                "unsupported stored table restriction binding",
+            ))?;
+        bag.insert(0, restrictions);
     }
     Ok(bag)
 }
@@ -5961,7 +5977,7 @@ struct NativeItemTarget {
     /// Only a fresh ordinary table derives storage defaults from its handlers,
     /// excluded commands and buttons that run a standard command on it.
     fresh_table_defaults: Option<bool>,
-    stored_restriction: Option<&'static str>,
+    stored_restriction: Option<stored_table::EmptyRestriction>,
     /// Whether the item is bound to an attribute of type `cfg:DynamicList`,
     /// which is what tells two uuids of the same command name apart.
     dynamic_list: bool,
@@ -9183,6 +9199,14 @@ fn format_native_form_body_with_bindings(
             },
         );
         stack.extend(item.child_items.iter());
+    }
+    for name in defaults.table_restrictions.keys() {
+        anyhow::ensure!(
+            items.get(name).is_some_and(|target| {
+                target.tag == FormTableSchema::XML_TAG && target.stored_restriction.is_some()
+            }),
+            StoredFormRootAdmissionError("missing restricted table or changed identity")
+        );
     }
     if defaults.fresh_ordinary {
         defaults.empty_group_list = resolve_new_table_defaults(
