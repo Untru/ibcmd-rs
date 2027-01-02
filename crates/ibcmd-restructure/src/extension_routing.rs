@@ -87,6 +87,15 @@ pub struct IdentityMap {
     retained_metadata: Vec<Uuid>,
 }
 
+/// The named File reader must bind these identities to its selected CAS graph.
+#[must_use]
+pub struct FileLengthOwner {
+    pub adopted: Uuid,
+    pub base: Uuid,
+    pub class: &'static str,
+    pub predefined: BTreeSet<Uuid>,
+}
+
 impl IdentityMap {
     pub fn empty() -> Self {
         Self {
@@ -98,6 +107,10 @@ impl IdentityMap {
     }
 
     pub fn parse(data: &[u8]) -> Result<Self> {
+        Self::parse_map(data, false)
+    }
+
+    fn parse_map(data: &[u8], file_lengths: bool) -> Result<Self> {
         let text = std::str::from_utf8(data)?;
         let (prefix, payload) = text
             .strip_prefix('\u{feff}')
@@ -116,9 +129,14 @@ impl IdentityMap {
         let adopted_to_base = pairs(forward)?;
         let base_to_adopted = pairs(reverse)?;
         let pairs_set: BTreeSet<_> = adopted_to_base.iter().copied().collect();
+        let reciprocal: BTreeSet<_> = pairs_set
+            .iter()
+            .copied()
+            .filter(|(left, right)| !file_lengths || left != right)
+            .collect();
         if pairs_set.len() != adopted_to_base.len()
-            || base_to_adopted.len() != adopted_to_base.len()
-            || pairs_set
+            || base_to_adopted.len() != reciprocal.len()
+            || reciprocal
                 != base_to_adopted
                     .iter()
                     .map(|&(base, adopted)| (adopted, base))
@@ -158,7 +176,7 @@ impl IdentityMap {
         base: Uuid,
         delta: &[u8],
         schema: &crate::schema::DbSchema,
-    ) -> Result<()> {
+    ) -> Result<FileLengthOwner> {
         use crate::schema::{TableView, TypeEntry};
         use ibcmd_format_schema::extension_properties::guid_for;
 
@@ -173,14 +191,23 @@ impl IdentityMap {
         } else {
             mapping
         };
-        let map = Self::parse(bytes)?;
+        let map = Self::parse_map(bytes, true)?;
         if map.to_bytes() != bytes
             || !map.expanded_types.is_empty()
             || !map.retained_metadata.is_empty()
-            || !map.adopted_to_base.iter().any(|&(_, id)| id == base)
         {
             bail!("unclassified File length identity map");
         }
+        let adopted = map
+            .base_to_adopted
+            .iter()
+            .find_map(|&(id, adopted)| (id == base).then_some(adopted))
+            .context("File length owner has no reciprocal adoption")?;
+        let predefined = map
+            .adopted_to_base
+            .iter()
+            .filter_map(|&(left, right)| (left == right).then_some(left))
+            .collect::<BTreeSet<_>>();
         let prefix = format!("\u{feff}{},\r\n", Layout::OBJECT_DELTA);
         let payload = delta
             .strip_prefix(prefix.as_bytes())
@@ -257,7 +284,15 @@ impl IdentityMap {
                 bail!("length delta disagrees with published schema");
             }
         }
-        Ok(())
+        if class != "Catalog" && !predefined.is_empty() {
+            bail!("unclassified File predefined identities");
+        }
+        Ok(FileLengthOwner {
+            adopted,
+            base,
+            class,
+            predefined,
+        })
     }
 
     pub fn matches_childless_adoptions(&self, expected: &[(Uuid, Uuid)]) -> bool {
@@ -952,16 +987,35 @@ mod tests {
             "{2,\r\n{37f2fa9d-b276-11d4-9435-004095e12fc7,\r\n{\"N\",15}\r\n},\r\n",
             "{37f2fa9f-b276-11d4-9435-004095e12fc7,\r\n{\"N\",50}\r\n}\r\n}\r\n},\r\n{0}\r\n}"
         );
-        let check = |body: &str| {
-            IdentityMap::verify_file_lengths(&map.to_bytes(), owner, base, body.as_bytes(), &schema)
+        let check = |mapping: &[u8], body: &str| {
+            IdentityMap::verify_file_lengths(mapping, owner, base, body.as_bytes(), &schema)
         };
-        check(delta)?;
+        assert!(check(&map.to_bytes(), delta)?.predefined.is_empty());
+        // File adds one forward-only identity for an adopted predefined item.
+        let item = Uuid::from_u128(7);
+        let (adopted, _) = map.adopted_to_base[0];
+        let reverse = [(base, adopted)];
+        let bytes = mapping(&[(adopted, base), (item, item)], &reverse);
+        assert!(IdentityMap::parse(&bytes).is_err());
+        let binding = check(&bytes, delta)?;
+        assert_eq!(binding.adopted, adopted);
+        assert_eq!(binding.predefined, BTreeSet::from([item]));
+        for pair in [(adopted, adopted), (base, base), (item, Uuid::from_u128(8))] {
+            assert!(check(&mapping(&[(adopted, base), pair], &reverse), delta).is_err());
+        }
+        assert!(
+            check(
+                &mapping(&[(item, item), (item, item), (adopted, base)], &reverse),
+                delta
+            )
+            .is_err()
+        );
         for (old, new) in [
             ("37f2fa9d", "37f2fa9f"),
             ("41414141", "42424242"),
             (",50}", ",51}"),
         ] {
-            assert!(check(&delta.replace(old, new)).is_err());
+            assert!(check(&map.to_bytes(), &delta.replace(old, new)).is_err());
         }
         Ok(())
     }

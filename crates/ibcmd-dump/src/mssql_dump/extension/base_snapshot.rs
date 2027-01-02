@@ -311,3 +311,96 @@ pub fn mssql_active_extension_base_provider(
     }
     census.finish()
 }
+
+/// A forward-only identity in the length service belongs to the adopted
+/// catalog's predefined data. Never infer this from equal UUIDs alone.
+#[doc(hidden)]
+pub fn verify_file_length_owner(
+    rows: &BTreeMap<String, Vec<u8>>,
+    owner: &ibcmd_restructure::extension_routing::FileLengthOwner,
+) -> Result<()> {
+    use ibcmd_metadata_model::metadata_model::export::names::predefined_suffix;
+    let adopted = owner.adopted.to_string();
+    let descriptor = rows
+        .get(&adopted)
+        .context("missing File length contributor")?;
+    let plain = inflate_complete_row(descriptor)?;
+    let normalized = super::normalize_descriptor(std::str::from_utf8(&plain)?)?;
+    let header = normalized
+        .adopted
+        .first()
+        .context("length contributor is not adopted")?;
+    ensure!(
+        header.uuid == adopted
+            && header.extended_object.as_deref() == Some(owner.base.to_string().as_str()),
+        "length service disagrees with adopted descriptor"
+    );
+    let Some(suffix) = predefined_suffix(owner.class) else {
+        ensure!(
+            owner.predefined.is_empty(),
+            "unexpected File predefined mapping"
+        );
+        return Ok(());
+    };
+    let Some(packed) = rows.get(&format!("{adopted}.{suffix}")) else {
+        ensure!(owner.predefined.is_empty(), "missing File predefined body");
+        return Ok(());
+    };
+    let property = super::properties::guid_for(owner.class, "Predefined")
+        .context("unknown predefined property")?;
+    ensure!(
+        header
+            .properties
+            .iter()
+            .any(|(id, state)| id == property && *state == super::STATE_EXTENDED),
+        "missing adopted Predefined control"
+    );
+    let plain = inflate_complete_row(packed)?;
+    verify_predefined_identities(std::str::from_utf8(&plain)?, &owner.predefined)
+}
+
+fn verify_predefined_identities(text: &str, expected: &BTreeSet<uuid::Uuid>) -> Result<()> {
+    use ibcmd_metadata_model::metadata_model::export::names::predefined_names_from_row;
+    let names = predefined_names_from_row("Catalog", text.as_bytes())?;
+    let states = ibcmd_dump_readers::extension::predefined::states(text)?;
+    let mut found = BTreeSet::new();
+    ensure!(
+        names.complete && names.items.len() == states.len(),
+        "incomplete predefined identities"
+    );
+    for (id, _) in names.items {
+        ensure!(
+            states.get(&id) == Some(&"AdoptedCheck") && found.insert(uuid::Uuid::parse_str(&id)?),
+            "unclassified File predefined item"
+        );
+    }
+    ensure!(&found == expected, "File predefined identity map mismatch");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_only_identity_requires_the_catalogs_adopted_predefined_item() -> Result<()> {
+        let item = uuid::Uuid::from_u128(7);
+        let text = concat!(
+            r#"{0,{1,{7,{0,"",{0},"",0},{1,"",{0},"",0},{2,"",{0},"",0},{3,"",{0},"",0},{4,"",{0},"",0},{5,"",{0},"",0},{6,"",{0},"",0}},"#,
+            r#"{2,7,0,0,1,1,2,2,3,3,4,4,5,5,6,6,{1,1,{2,0,4,"#,
+            r##"{"#",ae135932-4f94-44df-92c1-c91f15a92848,{1,00000000-0000-0000-0000-000000000000}},0,0,{"S","Root"},1,"##,
+            r##"{1,1,{2,1,7,{"#",ae135932-4f94-44df-92c1-c91f15a92848,{1,00000000-0000-0000-0000-000000000007}},0,0,{"S","Item"},0,0,{"N",2},0}}}},-1,1}}}"##
+        );
+        let expected = BTreeSet::from([item]);
+        verify_predefined_identities(text, &expected)?;
+        assert!(verify_predefined_identities(text, &BTreeSet::new()).is_err());
+        assert!(
+            verify_predefined_identities(&text.replace("000007", "000008"), &expected).is_err()
+        );
+        assert!(
+            verify_predefined_identities(&text.replace(r#"{"N",2}"#, r#"{"N",0}"#), &expected)
+                .is_err()
+        );
+        Ok(())
+    }
+}

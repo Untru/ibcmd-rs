@@ -6,6 +6,7 @@ use super::{
 use crate::{mssql_dump::cas::CasHash, mssql_extensions::inventory::NativeRegistryEntry};
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_filedb::{Cell, ConfigRow, FileDb, Row, Table, WriteSession};
+use ibcmd_restructure::extension_routing::FileLengthOwner;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -92,9 +93,11 @@ pub(super) fn capture_classic_export(
     name: &str,
     requested: Option<Version>,
 ) -> Result<ActiveArchive> {
-    require_settled_with_stage(db, false, SchemaAccess::ClassicExport)?;
+    let schemas = require_settled_with_stage(db, false, SchemaAccess::ClassicExport)?;
     let root = selected_digest(&registry_entries(db)?, name)?;
-    capture_graph(db, root, requested)
+    let archive = capture_graph(db, root, requested)?;
+    schemas.verify_archive(&archive)?;
+    Ok(archive)
 }
 
 pub(super) fn capture_object_export(
@@ -112,8 +115,8 @@ pub(super) fn capture_object_export(
     for row in db.config_headers("PARAMS")? {
         require_no_dynamic(&row.file_name)?;
     }
-    let zone = check_schemas(db, SchemaAccess::ObjectExport)?;
-    let config = if zone {
+    let schemas = check_schemas(db, SchemaAccess::ObjectExport)?;
+    let config = if schemas.extension {
         db.object_zone_descriptors()?
     } else {
         db.object_base_descriptors()?
@@ -126,6 +129,7 @@ pub(super) fn capture_object_export(
     let root = selected_digest(&registry_entries(db)?, name)?;
     let headers = db.config_headers("CONFIGCAS")?;
     let archive = read_file_archive_for(db, &headers, root, requested, true)?;
+    schemas.verify_archive(&archive)?;
     let base = crate::mssql_dump::extension::object_extension_base_provider(config)?;
     Ok((archive, base))
 }
@@ -171,20 +175,20 @@ held_file_read!(WriteSession);
 pub(in crate::dropin) fn require_settled(db: &mut WriteSession) -> Result<()> {
     db.configuration_storage()?
         .require_classic_operation("Изменение расширения")?;
-    require_settled_with_stage(db, false, SchemaAccess::Main)
+    require_settled_with_stage(db, false, SchemaAccess::Main).map(|_| ())
 }
 
 pub(in crate::dropin) fn require_settled_for_extension_delete(db: &mut WriteSession) -> Result<()> {
     db.configuration_storage()?
         .require_classic_operation("Удаление расширения")?;
-    require_settled_with_stage(db, true, SchemaAccess::Main)
+    require_settled_with_stage(db, true, SchemaAccess::Main).map(|_| ())
 }
 
 fn require_settled_with_stage(
     db: &mut impl HeldFileRead,
     allow_extension_stage: bool,
     access: SchemaAccess,
-) -> Result<()> {
+) -> Result<FileSchemas> {
     for table in ["CONFIGSAVE", "CONFIGCASSAVE"] {
         if allow_extension_stage && table == "CONFIGCASSAVE" {
             continue;
@@ -199,7 +203,7 @@ fn require_settled_with_stage(
             require_no_dynamic(&row.file_name)?;
         }
     }
-    check_schemas(db, access).map(|_| ())
+    check_schemas(db, access)
 }
 
 pub(in crate::dropin) fn require_schemas(
@@ -245,7 +249,21 @@ fn require_object_schema(
     Ok(schema)
 }
 
-fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<bool> {
+struct FileSchemas {
+    extension: bool,
+    lengths: Option<FileLengthOwner>,
+}
+
+impl FileSchemas {
+    fn verify_archive(&self, archive: &ActiveArchive) -> Result<()> {
+        if let Some(owner) = &self.lengths {
+            crate::mssql_dump::extension::verify_file_length_owner(&archive.rows, owner)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<FileSchemas> {
     let schema = db
         .table("SCHEMASTORAGE")
         .context("missing active SchemaStorage")?;
@@ -326,7 +344,9 @@ fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<boo
         access != SchemaAccess::ObjectExport || extension.is_none() || !services.is_empty(),
         "missing active extension services"
     );
-    if !services.is_empty() {
+    let lengths = if services.is_empty() {
+        None
+    } else {
         let current = extension
             .as_ref()
             .context("unclassified extension restructuring state")?;
@@ -342,9 +362,12 @@ fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<boo
             SchemaAccess::ClassicExport | SchemaAccess::ObjectExport
         )
         .then_some(current);
-        require_services(&services, id.as_slice().try_into()?, lengths)?;
-    }
-    Ok(extension.is_some())
+        require_services(&services, id.as_slice().try_into()?, lengths)?
+    };
+    Ok(FileSchemas {
+        extension: extension.is_some(),
+        lengths,
+    })
 }
 
 #[test]
@@ -375,7 +398,7 @@ fn require_services(
     rows: &[Row],
     id: [u8; 16],
     lengths: Option<&ibcmd_restructure::schema::DbSchema>,
-) -> Result<()> {
+) -> Result<Option<FileLengthOwner>> {
     use ibcmd_schema::extension_schema::FileRegisterServiceLayout as S;
     use uuid::Uuid;
     let owner = Uuid::parse_str(&crate::mssql_extension_stage::extension_namespace_prefix(
@@ -435,15 +458,16 @@ fn require_services(
     );
     use ibcmd_restructure::extension_routing::IdentityMap;
     if let Some((key, body)) = delta {
-        IdentityMap::verify_file_lengths(mapping, owner, key, body, lengths.context("schema")?)?;
+        IdentityMap::verify_file_lengths(mapping, owner, key, body, lengths.context("schema")?)
+            .map(Some)
     } else {
         ensure!(
             lengths.is_none_or(|schema| schema.generation().is_none()),
             "unclassified object-store extension services"
         );
         IdentityMap::parse(mapping)?;
+        Ok(None)
     }
-    Ok(())
 }
 
 #[test]
@@ -483,7 +507,7 @@ fn length_services_bind_the_base_mapping_owner_and_published_width() -> Result<(
     ];
     let table = r#"{"Document59","N",59,"",{1,{"Number",0,{1,{"S",2147483660,0,"",0}},"",0}},{0},{0},1,"R",{0},{0},"",0,0"#;
     let schema = DbSchema::parse_strict(format!("{{0,{{1,{table}}}}}}}").as_bytes())?;
-    require_services(&rows, id, Some(&schema))?;
+    assert!(require_services(&rows, id, Some(&schema))?.is_some());
     assert!(require_services(&rows, id, None).is_err());
     let serial = DbSchema::parse_strict(format!("{{0,{{1,{table},{{0}}}}}},1}}").as_bytes())?;
     assert!(require_services(&rows, id, Some(&serial)).is_err());
@@ -498,7 +522,7 @@ fn length_services_bind_the_base_mapping_owner_and_published_width() -> Result<(
     bytes.truncate(bytes.len() - 3);
     bytes.extend_from_slice(b",0}");
     rows[2] = row(owner, bytes, "0");
-    require_services(&rows, id, Some(&serial))?;
+    assert!(require_services(&rows, id, Some(&serial))?.is_some());
     rows[1] = row(base, delta.replace(",12}", ",13}").into_bytes(), "0");
     assert!(require_services(&rows, id, Some(&serial)).is_err());
     rows[1] = row(Uuid::from_bytes([0x42; 16]), delta.into_bytes(), "0");
@@ -535,7 +559,7 @@ fn settled_register_services_require_the_installed_owner_and_complete_shape() ->
         ),
         row(Uuid::parse_str(S::COUNTER)?, Vec::new(), "1"),
     ];
-    require_services(&rows, id, None)?;
+    assert!(require_services(&rows, id, None)?.is_none());
     assert!(require_services(&rows, [0x42; 16], None).is_err());
     assert!(require_services(&rows[..3], id, None).is_err());
     rows[3] = rows[2].clone();

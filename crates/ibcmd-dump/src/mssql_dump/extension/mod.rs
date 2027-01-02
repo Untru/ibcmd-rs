@@ -39,7 +39,7 @@ use ibcmd_core::storage::StorageImage;
 pub(super) mod base_snapshot;
 pub use base_snapshot::{
     file_active_extension_base_provider, file_active_extension_base_provider_for_write,
-    mssql_active_extension_base_provider, object_extension_base_provider,
+    mssql_active_extension_base_provider, object_extension_base_provider, verify_file_length_owner,
 };
 use sha1::{Digest, Sha1};
 
