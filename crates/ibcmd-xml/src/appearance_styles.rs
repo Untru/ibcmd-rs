@@ -251,10 +251,15 @@ impl Comparison {
 }
 
 pub fn equivalent(left: &[u8], right: &[u8]) -> bool {
+    equivalent_with(left, right, crate::stored_form_equal)
+}
+
+/// Resolving typed values must preserve the caller's sibling order rules.
+pub fn equivalent_with(left: &[u8], right: &[u8], equal: fn(&[u8], &[u8]) -> bool) -> bool {
     let (Some(left), Some(right)) = (Comparison::parse(left), Comparison::parse(right)) else {
         return false;
     };
-    crate::stored_form_equal(left.xml.as_bytes(), right.xml.as_bytes())
+    equal(left.xml.as_bytes(), right.xml.as_bytes())
 }
 
 /// The raw section can carry a namespace declaration on its opening tag.

@@ -239,11 +239,27 @@ pub fn stored_form_differences(
     source: &[u8],
     exported: &[u8],
 ) -> Result<Vec<String>, crate::XmlError> {
+    form_differences(source, exported, Order::StoredForm)
+}
+
+/// Explain a partial form refusal with the same sibling order as its guard.
+pub fn partial_form_differences(
+    source: &[u8],
+    exported: &[u8],
+) -> Result<Vec<String>, crate::XmlError> {
+    form_differences(source, exported, Order::PartialForm)
+}
+
+fn form_differences(
+    source: &[u8],
+    exported: &[u8],
+    order: Order,
+) -> Result<Vec<String>, crate::XmlError> {
     compare_form(
         &form_comparison_xml(source),
         &form_comparison_xml(exported),
         false,
-        Order::StoredForm,
+        order,
     )
     .map(|(changes, _)| changes)
 }

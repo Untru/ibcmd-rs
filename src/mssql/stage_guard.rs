@@ -949,7 +949,7 @@ impl FileSink for TreeComparer {
             if self.partial_inputs.is_some() {
                 let form = relative.ends_with("/Ext/Form.xml");
                 let matches = if form {
-                    stored_form_import_equal(&relative, bytes, source, &mut warning)
+                    self.stored_form_import_equal(&relative, bytes, source, &mut warning)
                 } else {
                     strict_import_content_equal(&relative, bytes, source, &mut warning)
                 };
@@ -965,7 +965,7 @@ impl FileSink for TreeComparer {
                     return None;
                 }
                 if form {
-                    return Some(stored_form_difference(&relative, bytes, source));
+                    return Some(self.stored_form_difference(&relative, bytes, source));
                 }
                 return Some(Difference::Changed {
                     leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
@@ -1036,8 +1036,8 @@ impl FileSink for TreeComparer {
             if let Comparison::Patch { stored, .. } = &self.comparison
                 && stored.contains_key(&relative)
             {
-                return (!stored_form_import_equal(&relative, bytes, source, &mut warning))
-                    .then(|| stored_form_difference(&relative, bytes, source));
+                return (!self.stored_form_import_equal(&relative, bytes, source, &mut warning))
+                    .then(|| self.stored_form_difference(&relative, bytes, source));
             }
             // The patch comparison may omit an empty-language section synonym.
             // A fresh chart must retain it when the translation has content.
@@ -1246,7 +1246,7 @@ fn projected_form_matches_with(
     state: &[u8],
     source: &[u8],
     warning: &mut Option<String>,
-    matches: fn(&[u8], &[u8]) -> bool,
+    matches: impl Fn(&[u8], &[u8]) -> bool,
 ) -> bool {
     let mut parts = relative.rsplit(['/', '\\']);
     if !parts
@@ -1274,30 +1274,35 @@ fn projected_form_matches_with(
     true
 }
 
-// Stored SQL edits and partial file rebuilds use the same property and
-// collection order before and after projecting native handler slots.
-fn stored_form_import_equal(
-    relative: &str,
-    state: &[u8],
-    source: &[u8],
-    warning: &mut Option<String>,
-) -> bool {
-    fn matches(state: &[u8], source: &[u8]) -> bool {
-        ibcmd_xml::stored_form_equal(state, source)
-            || ibcmd_xml::appearance_styles::equivalent(state, source)
+impl TreeComparer {
+    // Keep each route's ordering rules through style and handler projection.
+    fn stored_form_import_equal(
+        &self,
+        relative: &str,
+        state: &[u8],
+        source: &[u8],
+        warning: &mut Option<String>,
+    ) -> bool {
+        let equal = if self.partial_inputs.is_some() {
+            ibcmd_xml::partial_form_equal
+        } else {
+            ibcmd_xml::stored_form_equal
+        };
+        let matches = |a: &[u8], b: &[u8]| {
+            equal(a, b) || ibcmd_xml::appearance_styles::equivalent_with(a, b, equal)
+        };
+        matches(state, source) || import_xml_matches(relative, state, source, warning, matches)
     }
-    matches(state, source) || import_xml_matches(relative, state, source, warning, matches)
-}
 
-fn stored_form_difference(relative: &str, state: &[u8], source: &[u8]) -> Difference {
-    Difference::Changed {
-        leaves: stored_form_details(
-            relative,
-            state,
-            source,
-            None,
-            ibcmd_xml::stored_form_differences,
-        ),
+    fn stored_form_difference(&self, relative: &str, state: &[u8], source: &[u8]) -> Difference {
+        let differences = if self.partial_inputs.is_some() {
+            ibcmd_xml::partial_form_differences
+        } else {
+            ibcmd_xml::stored_form_differences
+        };
+        Difference::Changed {
+            leaves: stored_form_details(relative, state, source, None, differences),
+        }
     }
 }
 
@@ -1416,7 +1421,7 @@ fn import_xml_matches(
     state: &[u8],
     tree: &[u8],
     out: &mut Option<String>,
-    matches: fn(&[u8], &[u8]) -> bool,
+    matches: impl Fn(&[u8], &[u8]) -> bool + Copy,
 ) -> bool {
     if projected_form_matches_with(relative, state, tree, out, matches) {
         return true;
@@ -2416,6 +2421,41 @@ mod tests {
         };
         assert_eq!(leaves.len(), 1, "{leaves:?}");
         assert!(leaves[0].ends_with("/Title"));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_forms_keep_unclassified_children_in_document_order() -> Result<()> {
+        for tail in ["", "<X>2</X>"] {
+            let source = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"
+                xmlns:c="http://v8.1c.ru/8.1/data-composition-system/core"
+                xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                xmlns:ui="http://v8.1c.ru/8.1/data/ui"
+                xmlns:p="http://v8.1c.ru/8.1/data/ui/style">
+                <Unknown><X>1</X><Y/>{tail}</Unknown>
+                <Attributes><ConditionalAppearance>
+                <c:value xsi:type="ui:Color">p:Accent</c:value>
+                </ConditionalAppearance></Attributes></Form>"#
+            );
+            let moved = source.replace("<X>1</X><Y/>", "<Y/><X>1</X>");
+            for back in [
+                moved.clone(),
+                moved
+                    .replace("xmlns:p=", "xmlns:style=")
+                    .replace("p:Accent", "style:Accent"),
+            ] {
+                let compared = compare_partial_form(&source, &back)?;
+                let Difference::Changed { leaves } = &compared.differences[0].difference else {
+                    anyhow::bail!("unexpected difference");
+                };
+                assert!(
+                    leaves
+                        .iter()
+                        .any(|leaf| leaf.starts_with("order Form/Unknown/"))
+                );
+            }
+        }
         Ok(())
     }
 

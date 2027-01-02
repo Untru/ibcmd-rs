@@ -119,21 +119,26 @@ pub fn form_comparison_xml(xml: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 enum Order {
     Document,
     StoredForm,
+    PartialForm,
 }
 
 impl Order {
     fn by_name(self, parent: &XmlElement, structural: bool) -> bool {
         let tag = parent.name().local();
-        if !matches!(self, Self::StoredForm)
+        if matches!(self, Self::Document)
             || !structural
             || ibcmd_form_schema::is_form_collection(tag)
         {
             return false;
         }
-        // Repeated properties on a form or control are ambiguous. Sorting
-        // would hide a duplicate moving across a different property. Keep
-        // stable per-name indices for unclassified XML as before.
         let properties = tag == "Form" || ibcmd_form_schema::is_property_container(tag);
+        // Only known property containers justify reordering a partial edit.
+        // Stored SQL patches retain their per-name indices for other XML.
+        if !properties && matches!(self, Self::PartialForm) {
+            return false;
+        }
+        // Repeated properties on a form or control are ambiguous. Sorting
+        // would hide a duplicate moving across a different property.
         let mut seen = BTreeSet::new();
         parent.children().iter().all(|node| match node {
             XmlNode::Element(child) => !properties || seen.insert(child.name().local()),
@@ -206,11 +211,20 @@ fn compare_documents(left: &XmlDocument, right: &XmlDocument, order: Order) -> b
 /// Strict readback for a stored form patch. Compare single properties by
 /// name and retain the order of lists, repeated names and mixed content.
 pub fn stored_form_equal(left: &[u8], right: &[u8]) -> bool {
+    compare_form_xml(left, right, Order::StoredForm)
+}
+
+/// Partial imports also preserve sibling order outside known property containers.
+pub fn partial_form_equal(left: &[u8], right: &[u8]) -> bool {
+    compare_form_xml(left, right, Order::PartialForm)
+}
+
+fn compare_form_xml(left: &[u8], right: &[u8], order: Order) -> bool {
     match (
         XmlReader::from_slice(&form_comparison_xml(left)),
         XmlReader::from_slice(&form_comparison_xml(right)),
     ) {
-        (Ok(left), Ok(right)) => compare_documents(&left, &right, Order::StoredForm),
+        (Ok(left), Ok(right)) => compare_documents(&left, &right, order),
         _ => false,
     }
 }
