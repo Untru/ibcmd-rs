@@ -145,4 +145,107 @@ impl Assets<'_> {
         .context("missing selected help index")?;
         self.stage(row.body_id, row.blob)
     }
+
+    fn retained_descriptor(
+        &self,
+        owner: &StoredObject,
+        stored: &mut StoredConfiguration,
+    ) -> Result<Vec<u8>> {
+        let (export, path) = stored.read_file(&owner.path)?;
+        export
+            .files
+            .get(&path)
+            .cloned()
+            .with_context(|| format!("cannot verify retained descriptor {path}"))
+    }
+
+    fn module(&mut self, path: &str, key: String, xml: &[u8]) -> Result<()> {
+        let bytes = self.input(path)?;
+        let packed = crate::mssql::pack_selected_module_body(Path::new(path), &key, xml, &bytes)?;
+        self.stage(key, packed)
+    }
+
+    pub(super) fn configuration_modules(
+        &mut self,
+        owner: &StoredObject,
+        xml: &[u8],
+        stored: &mut StoredConfiguration,
+    ) -> Result<()> {
+        let group = |bytes: &[u8]| -> Result<String> {
+            crate::mssql::configuration_asset_owner_uuid_in_xml(std::str::from_utf8(bytes)?)
+                .context("missing or ambiguous configuration module group")
+        };
+        let id = group(xml)?;
+        ensure!(
+            id == group(&self.retained_descriptor(owner, stored)?)?,
+            "configuration module group changed"
+        );
+        for route in SourceAssetRegistry.module_routes(&owner.kind) {
+            let path = route.relative_path();
+            if self.selected.contains(path) {
+                self.module(path, format!("{id}{}", route.suffix()), xml)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn commands(
+        &mut self,
+        owner: &StoredObject,
+        xml: &[u8],
+        stored: &mut StoredConfiguration,
+    ) -> Result<()> {
+        let folder = format!("{}/Commands/", owner.folder);
+        let route = SourceAssetRegistry
+            .route("Command", SourceAssetRole::CommandModule)
+            .context("command module route missing")?;
+        let mut retained = None;
+        let selected = self.selected;
+        for path in selected
+            .range(folder.clone()..)
+            .take_while(|path| path.starts_with(&folder))
+        {
+            let Some((name, relative)) = path[folder.len()..].split_once('/') else {
+                continue;
+            };
+            if relative != route.relative_path() {
+                continue;
+            }
+            if retained.is_none() {
+                retained = Some(self.retained_descriptor(owner, stored)?);
+            }
+            let id = command_id(xml, name)?;
+            ensure!(
+                id == command_id(retained.as_deref().context("missing command owner")?, name)?,
+                "selected command {path} does not match the stored command"
+            );
+            self.module(path, format!("{id}{}", route.suffix()), xml)?;
+        }
+        Ok(())
+    }
+}
+
+/// A command has no descriptor of its own. Only a direct child of this
+/// owner can authorize the module UUID, even if another row also exists.
+fn command_id(xml: &[u8], name: &str) -> Result<uuid::Uuid> {
+    let metadata = crate::metadata_model::xml::MetadataXml::parse(xml)?;
+    let mut matches = metadata
+        .object()?
+        .children_named("ChildObjects")
+        .flat_map(|children| children.children_named("Command"))
+        .filter(|command| {
+            command
+                .path(&["Properties", "Name"])
+                .is_some_and(|node| node.text == name)
+        });
+    let command = matches
+        .next()
+        .context("no matching command on selected owner")?;
+    ensure!(
+        matches.next().is_none(),
+        "ambiguous command on selected owner"
+    );
+    let id = uuid::Uuid::parse_str(command.attr("uuid").context("command UUID missing")?)?;
+    ensure!(!id.is_nil(), "nil command UUID");
+    Ok(id)
 }

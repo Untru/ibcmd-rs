@@ -137,3 +137,42 @@ fn partial_descriptor_imports_its_tree_but_a_help_page_only_updates_help() -> Re
     assert!(whole.contains_key(&format!("{owner}.0")));
     Ok(())
 }
+
+#[test]
+fn command_and_configuration_modules_use_their_own_storage_identities() -> Result<()> {
+    let root = fixture()?;
+    let parent = "Catalogs/CorpusList.xml";
+    let command = "Catalogs/CorpusList/Commands/Action/Ext/CommandModule.bsl";
+    let session = "Ext/SessionModule.bsl";
+    let id = "d57a6d91-fe22-430a-a466-90ad22d79121";
+    edit(
+        &root,
+        parent,
+        "</ChildObjects>",
+        &format!(
+            r#"<Command uuid="{id}"><Properties><Name>Action</Name><Synonym/><Comment/>
+        <Group>ActionsPanelTools</Group><CommandParameterType/><ParameterUseMode>Single</ParameterUseMode>
+        <ModifiesData>false</ModifiesData><Representation>Auto</Representation><ToolTip/>
+        <Picture/><Shortcut/><OnMainServerUnavalableBehavior>Auto</OnMainServerUnavalableBehavior>
+        </Properties></Command></ChildObjects>"#
+        ),
+    )?;
+    for file in [command, session] {
+        fs::create_dir_all(root.join(file).parent().unwrap())?;
+        fs::write(root.join(file), "\u{feff}// Original\r\n")?;
+    }
+    let before = compile(&root)?;
+    let config = fs::read_to_string(root.join("Configuration.xml"))?;
+    let group = crate::mssql::configuration_asset_owner_uuid_in_xml(&config).unwrap();
+    for file in [command, session] {
+        edit(&root, file, "Original", "Updated")?;
+    }
+    let rows = partial(&root, &[command, session], &before)?;
+    assert_eq!(rows.len(), 7);
+    for key in [format!("{id}.2"), format!("{group}.7")] {
+        assert_ne!(rows[&key], *before[&key]);
+    }
+    edit(&root, parent, id, &group)?;
+    assert!(partial(&root, &[command], &before).is_err());
+    Ok(())
+}

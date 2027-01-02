@@ -420,6 +420,11 @@ fn plan_published(
                 assets.form(&owner, &xml)?;
                 assets.help(&owner, &xml)?;
             }
+            if kind == "Configuration" {
+                assets.configuration_modules(&owner, &xml, &mut stored)?;
+            } else {
+                assets.commands(&owner, &xml, &mut stored)?;
+            }
         }
         if owner.kind == COMMON_TEMPLATE_KIND {
             // A selected scalar body is not a selected descriptor edit.
@@ -497,6 +502,11 @@ fn plan_published(
             }
         }
         for route in SourceAssetRegistry.module_routes(&owner.kind) {
+            // Configuration modules are keyed by the contained group and
+            // already include the root Ext directory in their route.
+            if owner.kind == "Configuration" {
+                continue;
+            }
             let relative = format!("{}/{}", owner.folder, route.relative_path());
             if !selected.contains(&relative) {
                 continue;
