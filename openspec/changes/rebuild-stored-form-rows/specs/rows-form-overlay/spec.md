@@ -78,7 +78,7 @@ report any compatibility patch for missing inputs or layout defaults.
 
 #### Scenario: A native rewrite in a stored edit
 - **GIVEN** a stored edit with duplicate handlers or an automatic button background
-- **WHEN** the XML nodes match in order after handler projection and import normalization
+- **WHEN** stored lists match in order and properties match by name after handler projection and import normalization
 - **THEN** verification accepts it with the ordinary handler warnings
 
 #### Scenario: A verified stored edit skips requested changes

@@ -111,10 +111,11 @@ itself authorize a stored edit.
 
 Verified SQL and file loads record each compatibility form and the reason
 for the edit. They defer comparison to the complete export with names.
-An export failure stops the load. SQL compares XML nodes in order after
+An export failure stops the load. SQL compares XML after
 handler projection and normalization of native defaults such as an
-automatic button background. Swapping controls with different tags still
-changes the layout.
+automatic button background. Line endings are made equal. Stored lists are
+compared in order, single properties of an element by name, and duplicates
+are counted. Swapping controls with different tags still changes the layout.
 Only a mismatch triggers a detailed comparison of the normalized request.
 The refusal includes the missing input and every remaining difference for
 that form. If the export itself fails, it includes the recorded reasons.
