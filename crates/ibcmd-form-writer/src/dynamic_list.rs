@@ -1161,7 +1161,12 @@ pub(crate) mod automatic {
         parse_form_dynamic_list_query_selection_diagnostic,
     };
     use ibcmd_form_schema::automatic_list as schema;
+    use ibcmd_format_schema::{
+        business_process, chart_of_characteristic_types as characteristics, document_journal,
+        enum_object,
+    };
     use ibcmd_metadata_source::{FormConfiguration, MetadataSource};
+    use ibcmd_schema::accumulation_register as accumulation;
     use std::sync::Arc;
 
     use super::{
@@ -1336,25 +1341,31 @@ pub(crate) mod automatic {
                     "Ref",
                 ],
             },
-            "DocumentJournal" if plain_settings => {
+            document_journal::KIND if plain_settings => {
                 &["Date", DELETION_MARK, "Number", "Posted", "Ref", "Type"]
             }
-            "Enum" if plain_settings => &["Order", "Ref"],
-            "AccumulationRegister" if plain_settings => {
+            enum_object::KIND if plain_settings => &["Order", "Ref"],
+            accumulation::KIND if plain_settings => {
                 match scalar(&props, "RegisterType")?.as_str() {
-                    "Balance" => &[
+                    accumulation::BALANCE => &[
                         "Active",
                         "LineNumber",
                         "Period",
-                        "PointInTime",
+                        schema::POINT_IN_TIME,
                         "Recorder",
                         "RecordType",
                     ],
-                    "Turnovers" => &["Active", "LineNumber", "Period", "PointInTime", "Recorder"],
+                    accumulation::TURNOVERS => &[
+                        "Active",
+                        "LineNumber",
+                        "Period",
+                        schema::POINT_IN_TIME,
+                        "Recorder",
+                    ],
                     _ => return None,
                 }
             }
-            "BusinessProcess" if plain_settings => {
+            business_process::KIND if plain_settings => {
                 if scalar(&props, "NumberLength")?.parse::<u32>().ok()? == 0 {
                     return None;
                 }
@@ -1368,7 +1379,7 @@ pub(crate) mod automatic {
                     "Started",
                 ]
             }
-            "ChartOfCharacteristicTypes" if plain_settings => {
+            characteristics::KIND if plain_settings => {
                 declared.code_length = Some(scalar(&props, "CodeLength")?.parse().ok()?);
                 declared.description_length =
                     Some(scalar(&props, "DescriptionLength")?.parse().ok()?);
@@ -1405,7 +1416,9 @@ pub(crate) mod automatic {
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         for (tag, raw) in children(&table, "ChildObjects")? {
-            if !(schema::table_member(&tag) || kind == "DocumentJournal" && tag == "Column") {
+            if !(schema::table_member(&tag)
+                || kind == document_journal::KIND && tag == schema::JOURNAL_COLUMN)
+            {
                 continue;
             }
             let member = direct_children(inner_of(&raw)?).ok()?;
@@ -1577,7 +1590,12 @@ pub(crate) mod available {
         parse_form_dynamic_list_query_selection_diagnostic,
     };
     use ibcmd_form_schema::automatic_list as schema;
+    use ibcmd_format_schema::{
+        business_process, chart_of_characteristic_types as characteristics, document_journal,
+        enum_object, task,
+    };
     use ibcmd_metadata_source::MetadataSource;
+    use ibcmd_schema::accumulation_register as accumulation;
 
     use super::automatic::{
         children, configuration, extend_common_fields, identifier, object, table_fields,
@@ -1730,16 +1748,17 @@ pub(crate) mod available {
                     }
                 }
             }
-            DOCUMENT | "DocumentJournal" if projected.contains(REFERENCE) => {
+            DOCUMENT | document_journal::KIND if projected.contains(REFERENCE) => {
                 keys.extend([DELETION_MARK, "Date", "Posted"].map(String::from));
             }
-            "BusinessProcess" | "Task" if projected.contains(REFERENCE) => {
+            business_process::KIND | task::KIND if projected.contains(REFERENCE) => {
                 keys.extend([DELETION_MARK, "Date"].map(String::from));
             }
-            "AccumulationRegister" => {
+            accumulation::KIND => {
+                let register_type = scalar(&props, "RegisterType")?;
                 if !matches!(
-                    scalar(&props, "RegisterType")?.as_str(),
-                    "Balance" | "Turnovers"
+                    register_type.as_str(),
+                    accumulation::BALANCE | accumulation::TURNOVERS
                 ) {
                     return None;
                 }
@@ -1983,11 +2002,11 @@ pub(crate) mod available {
                 CATALOG
                 | DOCUMENT
                 | schema::REGISTER
-                | "DocumentJournal"
-                | "BusinessProcess"
-                | "AccumulationRegister" => true,
-                "Task" => manual,
-                "ChartOfCharacteristicTypes" | "Enum" => !manual,
+                | document_journal::KIND
+                | business_process::KIND
+                | accumulation::KIND => true,
+                task::KIND => manual,
+                characteristics::KIND | enum_object::KIND => !manual,
                 _ => false,
             };
             if !supported || !identifier(name) {
@@ -2008,10 +2027,10 @@ pub(crate) mod available {
         let (kind, name) = table.split_once('.')?;
         // PointInTime consumes a rank. The movement reader does not
         // expose the corresponding secondary spelling for direct paths.
-        if kind == "AccumulationRegister"
+        if kind == accumulation::KIND
             && references.iter().any(|(_, path)| {
-                path.rest.eq_ignore_ascii_case("PointInTime")
-                    || path.rest.to_lowercase() == "моментвремени"
+                path.rest.eq_ignore_ascii_case(schema::POINT_IN_TIME)
+                    || path.rest.to_lowercase() == schema::POINT_IN_TIME_RU.to_lowercase()
             })
         {
             return None;

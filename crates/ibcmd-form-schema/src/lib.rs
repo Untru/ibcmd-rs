@@ -12929,6 +12929,9 @@ mod vertical_scroll_use_tests {
 pub mod automatic_list {
     pub const COMMON_ATTRIBUTE: &str = "CommonAttribute";
     pub const CONTENT_ITEM: &str = "xr:Item";
+    pub const JOURNAL_COLUMN: &str = "Column";
+    pub const POINT_IN_TIME: &str = "PointInTime";
+    pub const POINT_IN_TIME_RU: &str = "МоментВремени";
     pub const REGISTER: &str = "InformationRegister";
     pub const RUSSIAN_SCRIPT: &str = "Russian";
     pub const INDEPENDENT: &str = "Independent";
