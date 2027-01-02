@@ -571,3 +571,34 @@ fn a_detached_descriptor_cannot_claim_the_live_form_path() {
     assert!(layout(&out, KEY).contains("LiveTitle"));
     assert_eq!(body(&out, stale), body(&stored, stale));
 }
+
+#[test]
+fn duplicate_handler_is_reported_on_the_affected_control() {
+    let dir = common::Scratch::new("overlay-handlers");
+    let src = dir.join("src");
+    let stored = dir.join("base.cf");
+    let export_dir = dir.join("before");
+    let out = dir.join("out.cf");
+    tree(&src, "2.20", "Version8_3_27");
+    let field = fs::read_to_string(src.join(FORM)).unwrap().replace(
+        "</InputField>",
+        r#"<Events><Event name="OnChange">FirstHandler</Event></Events></InputField>"#,
+    );
+    fs::write(src.join(FORM), field).unwrap();
+    bootstrap(&src, &stored, "8.3.27");
+    export(&stored, &export_dir, "8.3.27");
+    let file = export_dir.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    let edit = xml.replace(
+        "FirstHandler</Event>",
+        r#"FirstHandler</Event><Event name="OnChange">LastHandler</Event>"#,
+    );
+    assert_ne!(xml, edit);
+    fs::write(&file, edit).unwrap();
+    let changed = overlay(&stored, &out, &file, KEY, "8.3.27");
+    let report = String::from_utf8_lossy(&changed.stdout).into_owned();
+    success(changed);
+    assert!(report.contains("Field.OnChange") && report.contains("duplicate"));
+    let result = layout(&out, KEY);
+    assert!(result.contains("LastHandler") && !result.contains("FirstHandler"));
+}

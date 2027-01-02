@@ -193,7 +193,20 @@ pub fn replace_form_body_for_target(
             normalized(xml)?.as_bytes(),
             normalized(&actual)?.as_bytes(),
         );
-        if !line_breaks && ibcmd_xml::source_defaults::overlay_form_readback_equal(xml, &actual) {
+        use ibcmd_xml::source_defaults::{
+            FormHandlerListRules, overlay_form_readback_equal,
+            project_form_handler_slots_with_losses,
+        };
+        let rules = FormHandlerListRules {
+            spell_call_types: target.adopted,
+            one_slot_commands: !target.adopted && form::load_8_5_1::is_xml_2_22_form(xml),
+        };
+        let matches = overlay_form_readback_equal(xml, &actual)
+            || project_form_handler_slots_with_losses(xml, rules).is_some_and(|projection| {
+                !projection.dropped.is_empty()
+                    && overlay_form_readback_equal(&projection.xml, &actual)
+            });
+        if !line_breaks && matches {
             // Explicit defaults may disappear only if the omitted spelling
             // produces precisely the same fresh body, before module splicing.
             let implicit = compile(&actual).context("cannot verify implicit Form.xml defaults")?;

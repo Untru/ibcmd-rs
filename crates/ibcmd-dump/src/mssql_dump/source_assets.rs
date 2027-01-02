@@ -3031,6 +3031,10 @@ pub(super) fn write_source_asset_inner(
                     // picture-owner scan does not know; its down-converted
                     // layout names the same owners in the 8.3.27 shape.
                     let item_assets = if let Some(overlay) = overlay {
+                        overlay.handlers = ibcmd_form_body::form_handler_bindings(
+                            &original_body.layout,
+                            &body.trailing,
+                        );
                         overlay.collect_items(false, body, item_assets_8_5_1);
                         overlay.export_items()
                     } else if facts_8_5_1.is_some() {

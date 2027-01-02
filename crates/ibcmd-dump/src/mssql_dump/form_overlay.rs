@@ -8,7 +8,7 @@ use ibcmd_metadata_model::metadata_model::root::ConfigurationShape;
 use std::sync::Mutex;
 
 use crate::legacy_version::InfobaseConfigSourceVersion as Version;
-use ibcmd_form_body::FormItemAsset;
+use ibcmd_form_body::{FormHandlerBindings, FormItemAsset};
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
 
 fn children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
@@ -69,6 +69,7 @@ fn requested_items(xml: &[u8]) -> Result<BTreeSet<Item>> {
 #[derive(Default)]
 pub(super) struct Evidence {
     items: Vec<(bool, FormItemAsset)>,
+    pub(super) handlers: FormHandlerBindings,
     diagnostics: Vec<FormSourceAssetDiagnostic>,
     pub(super) base_diagnostics: Vec<FormSourceAssetDiagnostic>,
 }
@@ -509,6 +510,14 @@ impl Batch<'_> {
                     rebuilt.check_diagnostics(&stored, xml)?;
                     rebuilt.check_items(&requested, Some(&stored))?;
                     let actual = self.files.xml(&path)?;
+                    if !adopted {
+                        warnings.extend(handler_warnings(
+                            name,
+                            &stored.handlers,
+                            &rebuilt.handlers,
+                        ));
+                    }
+                    warnings.extend(duplicate_warnings(name, xml, &actual)?);
                     if self.promote_to.is_some() {
                         let modern = |bytes| {
                             let (path, evidence) = render(context, name, bytes, &self.files)?;
@@ -526,11 +535,72 @@ impl Batch<'_> {
                 .check_descriptor_reads()
                 .with_context(|| failure_context(name))?;
             let packed = result.with_context(|| failure_context(name))?;
+            warnings.sort();
+            warnings.dedup();
             self.result.warnings.extend(warnings);
             self.result.rows.insert(name.to_owned(), packed.blob);
         }
         Ok(())
     }
+}
+
+fn handler_warnings(
+    name: &str,
+    old: &FormHandlerBindings,
+    new: &FormHandlerBindings,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (key, modes) in old {
+        let (owner, event) = key;
+        let owner = if owner.is_empty() { "Form" } else { owner };
+        let mut remaining = new.get(key).cloned().unwrap_or_default();
+        if modes.len() > 1 && remaining.len() < modes.len() {
+            warnings.push(format!("{name}: {owner}.{event} duplicate handler reset"));
+        }
+        for &mode in modes {
+            if let Some(index) = remaining.iter().position(|&current| current == mode) {
+                remaining.swap_remove(index);
+            } else if mode != ibcmd_form_schema::FormCommandActionCallType::Before.xml_name() {
+                warnings.push(format!("{name}: {owner}.{event} reset {mode} handler"));
+            }
+        }
+    }
+    warnings
+}
+
+fn duplicate_warnings(name: &str, xml: &[u8], actual: &[u8]) -> Result<Vec<String>> {
+    use ibcmd_form_schema::{FORM_BASE_ELEMENT, FORM_EVENT_ELEMENT, FormCommandSchema};
+
+    fn counts(xml: &[u8]) -> Result<BTreeMap<(String, String), usize>> {
+        let document = XmlReader::from_slice(xml)?;
+        let mut counts = BTreeMap::new();
+        let mut pending = vec![(document.root(), "Form", false)];
+        while let Some((node, owner, base)) = pending.pop() {
+            let tag = node.name().local();
+            let base = base || tag == FORM_BASE_ELEMENT;
+            if tag == FORM_EVENT_ELEMENT || tag == FormCommandSchema::ACTION_XML_NAME {
+                let event = attribute(node, "name").unwrap_or(tag);
+                let prefix = if base { "BaseForm/" } else { "" };
+                *counts
+                    .entry((format!("{prefix}{owner}"), event.to_owned()))
+                    .or_default() += 1;
+            } else {
+                let owner = attribute(node, "name").unwrap_or(owner);
+                pending.extend(children(node).map(|child| (child, owner, base)));
+            }
+        }
+        Ok(counts)
+    }
+    let input = counts(xml)?;
+    if input.values().all(|&count| count < 2) {
+        return Ok(Vec::new());
+    }
+    let output = counts(actual)?;
+    Ok(input
+        .into_iter()
+        .filter(|(key, count)| *count > 1 && output.get(key) < Some(count))
+        .map(|((owner, event), _)| format!("{name}: {owner}.{event} duplicate handler reset"))
+        .collect())
 }
 
 fn preload(context: &DumpRowContext<'_>, row: &ConfigRow) -> Result<Option<(PathBuf, String)>> {
@@ -684,6 +754,39 @@ fn failure_context(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handler_warnings_identify_reset_modes_duplicates_and_owners() -> Result<()> {
+        let bindings = |slots: &str| {
+            let layout = format!(r#"{{50,{{1,"OnOpen","Run",1,0,"OnOpen",{slots}}}}}"#);
+            ibcmd_form_body::form_handler_bindings(&layout, &[])
+        };
+        let new = bindings("0,1");
+        for (slots, reason) in [
+            ("2,1", "Override"),
+            ("1,1", "After"),
+            (r#"0,2,"Run",0"#, "duplicate"),
+        ] {
+            let old = bindings(slots);
+            let warnings = handler_warnings("key", &old, &new);
+            assert!(warnings.iter().any(|warning| {
+                warning.contains("Form") && warning.contains("OnOpen") && warning.contains(reason)
+            }));
+            assert!(handler_warnings("key", &old, &old).is_empty());
+        }
+        let input = br#"<Form><ChildItems><InputField name="DateField"><Events>
+          <Event name="OnChange">First</Event><Event name="OnChange">Last</Event>
+          </Events></InputField></ChildItems></Form>"#;
+        let actual = br#"<Form><ChildItems><InputField name="DateField"><Events>
+          <Event name="OnChange">Last</Event></Events></InputField></ChildItems></Form>"#;
+        let warnings = duplicate_warnings("key", input, actual)?;
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("DateField") && warning.contains("OnChange"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn item_checks_precede_path_deduplication_and_compare_each_owner() -> Result<()> {
