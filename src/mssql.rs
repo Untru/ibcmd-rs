@@ -2868,18 +2868,6 @@ fn command_interface_bootstrap_row(
     )]
 }
 
-fn form_body_base_free_blocker_reason(
-    form_path: &Path,
-    module_path: &Path,
-    descriptor: &[u8],
-) -> Result<String> {
-    let blockers = form_body_base_free_blockers_for_paths(form_path, module_path, descriptor)?;
-    Ok(format!(
-        "Form body requires active base blob: {}",
-        blockers.join("; ")
-    ))
-}
-
 fn form_body_base_free_blockers_for_paths(
     form_path: &Path,
     module_path: &Path,
@@ -7447,8 +7435,13 @@ fn prepare_form_body_row(
                 "{BASE_FREE_MISSING_ROW} {body_id}: the native form writer refuses it: the form has a module but no Form.xml"
             );
         }
-        let reason = form_body_base_free_blocker_reason(&form_path, &module_path, descriptor)?;
-        let required = classify_required_base(axes, &body_id, &module_path, &reason, "Form body")?;
+        let required = classify_required_base(
+            axes,
+            &body_id,
+            &module_path,
+            "Module-only import requires the active form layout",
+            "Form body",
+        )?;
         let stored = fetch_config_blob(sql, database, required.as_str())?;
         let packed = ibcmd_form_writer::replace_form_module(&stored, module)?;
         return stage(module_path, packed.blob);

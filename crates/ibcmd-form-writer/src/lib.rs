@@ -1871,8 +1871,8 @@ pub fn pack_form_body_blob_from_form_xml_through(
     source: Option<&dyn MetadataSource>,
     form_item_assets_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
-    // An overlay edits the stored ranges. A full import would reset omitted
-    // properties, opaque members and the module when no BSL was supplied.
+    // Only the incomplete-input import path can request a stored edit.
+    // The caller already handles module-only changes separately.
     if form::load_8_5_1::is_xml_2_22_form(form_xml) {
         anyhow::bail!(
             "2.22 Form overlay cannot safely patch the stored layout and its 8.5 properties"
@@ -1880,13 +1880,11 @@ pub fn pack_form_body_blob_from_form_xml_through(
     }
     let inflated = inflate_raw(base_blob).context("failed to inflate base Form body blob")?;
     let plain = String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
-    let properties = (!form_xml.is_empty())
-        .then(|| adopted_form::parse_template_form_for(form_xml, FormReadMode::Stored))
-        .transpose()?;
+    let properties = adopted_form::parse_template_form_for(form_xml, FormReadMode::Stored)?;
     pack_form_template(
         LayoutTarget::Stored,
         plain,
-        properties.as_ref(),
+        &properties,
         module_text,
         source,
         form_item_assets_root,
@@ -2065,13 +2063,13 @@ fn replace_changed_form_member(text: &mut String, range: Range<usize>, value: &s
 fn pack_form_template(
     target: LayoutTarget,
     mut plain: String,
-    properties: Option<&FormXmlBodyProperties>,
+    properties: &FormXmlBodyProperties,
     module_text: Option<&[u8]>,
     source: Option<&dyn MetadataSource>,
     form_item_assets_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
-    let mut warning = None;
-    if let Some(properties) = properties {
+    let warning = {
+        let mut warning = None;
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
         // returned a refusal. Raw older layouts keep their measured path.
@@ -2252,7 +2250,8 @@ fn pack_form_template(
                 );
             }
         }
-    }
+        warning
+    };
     if let Some(module_text) = module_text {
         let container = FormBodyContainer::parse(&plain)?;
         let module_text = std::str::from_utf8(module_text)
@@ -10367,7 +10366,7 @@ fn pack_compact_form(
     let packed = pack_form_template(
         LayoutTarget::Template,
         template,
-        Some(&properties),
+        &properties,
         module_text,
         source,
         None,
@@ -10379,43 +10378,11 @@ fn pack_compact_form(
 #[doc(hidden)]
 pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
     use ibcmd_form_schema::FormPeriodFieldSchema as Period;
-    validate_form_document_with(
-        xml,
-        writes_8_5_layout(xml),
-        true,
-        Period::supports_xml_property,
-        Period::xml_scalar_is_measured,
-    )
-}
-
-/// Validate an XML edit before applying it to a packed row.
-#[doc(hidden)]
-pub fn validate_stored_form_xml_document(xml: &[u8]) -> Result<()> {
-    use ibcmd_form_schema::FormPeriodFieldSchema as Period;
-    validate_form_document_with(
-        xml,
-        false,
-        false,
-        Period::supports_stored_xml_property,
-        Period::stored_xml_scalar_is_measured,
-    )
-}
-
-fn validate_form_document_with(
-    xml: &[u8],
-    modern: bool,
-    full_writer: bool,
-    supports_period_property: fn(&str) -> bool,
-    period_scalar_is_measured: fn(&str, &str) -> bool,
-) -> Result<()> {
+    let modern = writes_8_5_layout(xml);
     use form::load_8_5_1::extra_period_scalar;
     use ibcmd_format_schema::form_v85_slots as sweep;
 
     let validate_representable = || -> Result<()> {
-        anyhow::ensure!(
-            full_writer,
-            "Form overlay does not support RepresentableDocumentField"
-        );
         anyhow::ensure!(
             form::load_8_5_1::is_xml_2_22_form(xml),
             "RepresentableDocumentField requires XML 2.22"
@@ -10451,7 +10418,7 @@ fn validate_form_document_with(
                 }
 
                 if period_depth == Some(depth)
-                    && !(supports_period_property(&local)
+                    && !(Period::supports_xml_property(&local)
                         || modern && extra_period_scalar(&local, None))
                 {
                     return Err(anyhow!("PeriodField property <{local}> is not measured"));
@@ -10475,7 +10442,10 @@ fn validate_form_document_with(
                     let mut attribute_count = 0;
                     for attribute in event.attributes() {
                         let attribute = attribute?;
-                        if full_writer && attribute.key.as_ref() == ibcmd_form_schema::FormChildItemDisplayImportanceSchema::ATTRIBUTE.as_bytes() {
+                        if attribute.key.as_ref()
+                            == ibcmd_form_schema::FormChildItemDisplayImportanceSchema::ATTRIBUTE
+                                .as_bytes()
+                        {
                             let value = attribute.unescape_value()?;
                             if ibcmd_form_native::native_display_importance(Some(&value)).is_none()
                             {
@@ -10529,7 +10499,7 @@ fn validate_form_document_with(
                             "PeriodField scalar <{local}> shape is not measured"
                         ));
                     }
-                    if !(period_scalar_is_measured(&local, &value)
+                    if !(Period::xml_scalar_is_measured(&local, &value)
                         || modern && extra_period_scalar(&local, Some(&value)))
                     {
                         return Err(anyhow!(
@@ -10571,7 +10541,7 @@ fn validate_form_document_with(
                 if local == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG {
                     return Err(anyhow!("empty PeriodField is not measured"));
                 }
-                if period_depth == Some(depth) && !supports_period_property(&local) {
+                if period_depth == Some(depth) && !Period::supports_xml_property(&local) {
                     return Err(anyhow!("PeriodField property <{local}> is not measured"));
                 }
                 if period_depth == Some(depth)

@@ -33,8 +33,7 @@ pub use ibcmd_metadata_blob::{
     pack_base64_payload_blob_from_bytes, pack_business_process_flowchart_blob_from_xml,
     pack_exchange_plan_content_blob_from_xml, pack_ext_picture_blob_from_bytes,
     pack_ext_picture_blob_from_bytes_with_base, pack_ext_picture_blob_from_xml_and_bytes,
-    pack_form_body_blob_from_form_xml, pack_form_body_blob_from_form_xml_base_free,
-    pack_form_body_blob_from_form_xml_with_source,
+    pack_form_body_blob_from_form_xml_base_free,
     pack_form_body_blob_from_form_xml_with_source_and_assets, pack_form_body_blob_from_module_text,
     pack_help_blob_from_parts, pack_predefined_data_blob_from_xml, pack_role_rights_blob_from_xml,
     pack_role_rights_blob_from_xml_with_source, pack_schedule_blob_from_xml,
@@ -1802,8 +1801,11 @@ mod tests {
         form_item_asset_test_record(fields)
     }
 
+    const PICTURE_FORM: &[u8] =
+        br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"></Form>"#;
+
     #[test]
-    fn form_overlay_refuses_a_picture_without_a_stored_owner() -> anyhow::Result<()> {
+    fn stored_import_refuses_a_picture_without_a_stored_owner() -> anyhow::Result<()> {
         let root = crate::test_scratch::TestScratch::new("ibcmd-form-picture");
         let assets = root.join("Items");
         let png = b"\x89PNG\r\n\x1a\nnew";
@@ -1818,7 +1820,7 @@ mod tests {
         let base = super::deflate_raw(body.as_bytes())?;
         let error = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
             &base,
-            b"",
+            PICTURE_FORM,
             None,
             None,
             Some(&assets),
@@ -1833,7 +1835,7 @@ mod tests {
     }
 
     #[test]
-    fn form_overlay_collapses_only_identical_picture_owners() -> anyhow::Result<()> {
+    fn stored_import_collapses_only_identical_picture_owners() -> anyhow::Result<()> {
         let root = crate::test_scratch::TestScratch::new("ibcmd-form-picture");
         let assets = root.join("Items");
         let dir = assets.join("Rows");
@@ -1843,7 +1845,7 @@ mod tests {
         let overlay = |body: &str| {
             super::pack_form_body_blob_from_form_xml_with_source_and_assets(
                 &super::deflate_raw(body.as_bytes())?,
-                b"",
+                PICTURE_FORM,
                 None,
                 None,
                 Some(&assets),
@@ -1894,7 +1896,7 @@ mod tests {
 
         let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
             &base,
-            b"",
+            PICTURE_FORM,
             None,
             None,
             Some(&assets_root),
@@ -1930,7 +1932,7 @@ mod tests {
 
         let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
             &base,
-            b"",
+            PICTURE_FORM,
             None,
             None,
             Some(&assets_root),
@@ -2010,8 +2012,13 @@ mod tests {
             [ibcmd_core::dcs::DcsOrderItem::Field(field)] if field.field().as_str() == "Код"
         ));
 
-        let packed =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
 
         assert_eq!(parsed.layout, r#"{7,{"layout"}}"#);
@@ -2111,8 +2118,13 @@ mod tests {
 "#
         .as_bytes();
 
-        let packed =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
         let attributes_fields = super::scan_braced_fields(&parsed.trailing[0], 0)?;
         let attribute_fields =
@@ -2202,8 +2214,13 @@ mod tests {
 "#
         .as_bytes();
 
-        let packed =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
 
         assert_eq!(parsed.layout, r#"{7,{"layout"}}"#);
@@ -2250,8 +2267,13 @@ mod tests {
 "#
         .as_bytes();
 
-        let packed =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
         let parameters_fields = super::scan_braced_fields(&parsed.trailing[1], 0)?;
         let parameter_fields =
@@ -2324,8 +2346,13 @@ mod tests {
 </Form>
 "#;
 
-        let packed =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
 
         assert_eq!(parsed.layout, r#"{7,{"layout"}}"#);
@@ -2385,8 +2412,13 @@ mod tests {
 </Form>
 "#;
 
-        let packed =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
         let fields = super::scan_braced_fields(&parsed.trailing[3], 0)?;
 
@@ -2437,8 +2469,13 @@ mod tests {
 </Form>
 "#;
 
-        let packed =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
         let _ = std::fs::remove_dir_all(&root);
 
@@ -2475,8 +2512,13 @@ mod tests {
         )?;
         let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ChildItems><UsualGroup name="MainGroup" id="22"><TitleTextColor>style:AccentLegacy</TitleTextColor><TitleFont ref="style:NormalTextFont" kind="StyleItem"/><Behavior>PopUp</Behavior></UsualGroup></ChildItems></Form>"#;
 
-        let packed =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
         let _ = std::fs::remove_dir_all(&root);
 
@@ -2509,8 +2551,10 @@ mod tests {
 </Form>
 "#;
 
-        let source_less = super::pack_form_body_blob_from_form_xml(&base, xml, None)
-            .expect_err("custom StyleItem must not resolve without a source root");
+        let source_less = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base, xml, None, None, None,
+        )
+        .expect_err("custom StyleItem must not resolve without a source root");
         assert!(format!("{source_less:#}").contains("source root is required"));
 
         let root = std::env::temp_dir().join(format!(
@@ -2520,9 +2564,14 @@ mod tests {
         let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         std::fs::create_dir_all(root.join("StyleItems"))?;
         let source = super::MetadataSourceContext::new(root.clone());
-        let missing_style =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))
-                .expect_err("undeclared StyleItem must not produce a serialized UUID");
+        let missing_style = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )
+        .expect_err("undeclared StyleItem must not produce a serialized UUID");
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(format!("{missing_style:#}").contains("failed to read StyleItem XML"));
@@ -2534,7 +2583,9 @@ mod tests {
         let base = super::deflate_raw(br#"{4,{59,0},"Old module",{0}}"#)?;
         let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ChildItems><Pages name="Tabs" id="1"><ChildItems><Page name="General" id="2"><ChildItems><TextDocumentField name="Notes" id="3"/></ChildItems></Page></ChildItems></Pages></ChildItems></Form>"#;
 
-        let packed = super::pack_form_body_blob_from_form_xml(&base, xml, None)?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base, xml, None, None, None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
         let layout_fields = super::scan_braced_fields(&parsed.layout, 0)?;
         let pages_fields = super::scan_braced_fields(&parsed.layout, layout_fields[3].start)?;
@@ -2583,8 +2634,13 @@ mod tests {
 </Form>
 "#;
 
-        let packed =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
 
         assert!(
@@ -2638,8 +2694,13 @@ mod tests {
 </Form>
 "#;
 
-        let packed =
-            super::pack_form_body_blob_from_form_xml_with_source(&base, xml, None, Some(&source))?;
+        let packed = super::pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &base,
+            xml,
+            None,
+            Some(&source),
+            None,
+        )?;
         let parsed = super::parse_form_body_blob(&packed.blob)?;
 
         assert!(parsed.trailing[3].contains("99999999-9999-4999-8999-999999999999"));

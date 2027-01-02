@@ -2983,25 +2983,17 @@ pub fn pack_form_body_blob_from_module_text(
     ibcmd_form_writer::replace_form_module(base_blob, module_text)
 }
 
-pub fn pack_form_body_blob_from_form_xml(
+#[cfg(test)]
+fn pack_form_body_blob_from_form_xml(
     base_blob: &[u8],
     form_xml: &[u8],
     module_text: Option<&[u8]>,
-) -> Result<PackedRawDeflatedBlob> {
-    pack_form_body_blob_from_form_xml_with_source(base_blob, form_xml, module_text, None)
-}
-
-pub fn pack_form_body_blob_from_form_xml_with_source(
-    base_blob: &[u8],
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&MetadataSourceContext>,
 ) -> Result<PackedRawDeflatedBlob> {
     pack_form_body_blob_from_form_xml_with_source_and_assets(
         base_blob,
         form_xml,
         module_text,
-        source,
+        None,
         None,
     )
 }
