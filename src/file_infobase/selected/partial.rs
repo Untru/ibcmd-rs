@@ -66,18 +66,6 @@ pub(super) fn owner_dialect(
     version.with_context(|| format!("{owner}: missing XML dialect"))
 }
 
-pub(super) fn retained_descriptor(
-    owner: &StoredObject,
-    stored: &mut StoredConfiguration,
-) -> Result<Vec<u8>> {
-    let (export, path) = stored.read_file(&owner.path)?;
-    export
-        .files
-        .get(&path)
-        .cloned()
-        .with_context(|| format!("cannot verify retained descriptor {path}"))
-}
-
 /// A partial catalog selection may replace its header. Scalar edits require
 /// the full import path, even when the patch codec can encode the new value.
 pub(super) fn check_catalog_scalars(stored: &[u8], requested: &[u8]) -> Result<()> {
@@ -293,7 +281,8 @@ impl Assets<'_> {
         &mut self,
         owner: &StoredObject,
         xml: &[u8],
-        stored: &mut StoredConfiguration,
+        retained: &[u8],
+        platform: crate::platform::PlatformSpec,
         shape: StoredShape,
     ) -> Result<()> {
         use crate::compiler::bodies::template::{
@@ -310,10 +299,10 @@ impl Assets<'_> {
             Ok(TemplateKind::parse(name)?)
         };
         let kind = declared(xml)?;
-        let layout = template_layout(kind, stored.platform(), shape, self.source.version)?;
+        let layout = template_layout(kind, platform, shape, self.source.version)?;
         let modern = layout >= crate::platform::FormLayout::V8_5_1;
         ensure!(
-            kind == declared(&retained_descriptor(owner, stored)?)?,
+            kind == declared(retained)?,
             "selected template type differs from the retained descriptor"
         );
         let path = format!("{}/Ext/{}", owner.folder, kind.source_file());
@@ -403,7 +392,7 @@ impl Assets<'_> {
         &mut self,
         owner: &StoredObject,
         xml: &[u8],
-        stored: &mut StoredConfiguration,
+        retained: &[u8],
     ) -> Result<()> {
         let Some(route) = SourceAssetRegistry.route(&owner.kind, SourceAssetRole::Predefined)
         else {
@@ -418,8 +407,7 @@ impl Assets<'_> {
         if self.selected.contains(&owner.path) {
             self.model_body(owner, xml, &path)
         } else {
-            let retained = retained_descriptor(owner, stored)?;
-            self.model_body(owner, &retained, &path)
+            self.model_body(owner, retained, &path)
         }
     }
 
@@ -472,17 +460,14 @@ impl Assets<'_> {
         &mut self,
         owner: &StoredObject,
         xml: &[u8],
-        stored: &mut StoredConfiguration,
+        retained: &[u8],
     ) -> Result<()> {
         let group = |bytes: &[u8]| -> Result<String> {
             crate::mssql::configuration_asset_owner_uuid_in_xml(std::str::from_utf8(bytes)?)
                 .context("missing or ambiguous configuration module group")
         };
         let id = group(xml)?;
-        ensure!(
-            id == group(&retained_descriptor(owner, stored)?)?,
-            "configuration module group changed"
-        );
+        ensure!(id == group(retained)?, "configuration module group changed");
         for route in SourceAssetRegistry.module_routes(&owner.kind) {
             let path = route.relative_path();
             if self.selected.contains(path) {
@@ -496,13 +481,12 @@ impl Assets<'_> {
         &mut self,
         owner: &StoredObject,
         xml: &[u8],
-        stored: &mut StoredConfiguration,
+        retained: &[u8],
     ) -> Result<()> {
         let folder = format!("{}/Commands/", owner.folder);
         let route = SourceAssetRegistry
             .route("Command", SourceAssetRole::CommandModule)
             .context("command module route missing")?;
-        let mut retained = None;
         let selected = self.selected;
         for path in selected
             .range(folder.clone()..)
@@ -514,12 +498,9 @@ impl Assets<'_> {
             if relative != route.relative_path() {
                 continue;
             }
-            if retained.is_none() {
-                retained = Some(retained_descriptor(owner, stored)?);
-            }
             let id = command_id(xml, name)?;
             ensure!(
-                id == command_id(retained.as_deref().context("missing command owner")?, name)?,
+                id == command_id(retained, name)?,
                 "selected command {path} does not match the stored command"
             );
             self.module(path, format!("{id}{}", route.suffix()), xml)?;

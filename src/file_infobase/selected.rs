@@ -395,18 +395,26 @@ fn plan_members(
             "selected path {path} does not identify the exact stored owner {}",
             owner.path
         );
+        let retained = before
+            .as_ref()
+            .map(|files| {
+                files
+                    .get(path)
+                    .with_context(|| format!("missing published descriptor {path}"))
+            })
+            .transpose()?;
         let xml = if partial
             && owner.kind == "Form"
             && !selected.contains(path)
             && source.held.baseline().file(path)?.is_none()
         {
-            let retained = partial::retained_descriptor(&owner, &mut stored)?;
+            let retained = retained.context("missing stored form descriptor")?;
             ensure!(
-                crate::mssql::source_xml_version_from_bytes(&retained)?.as_deref()
+                crate::mssql::source_xml_version_from_bytes(retained)?.as_deref()
                     == Some(source.version.as_str()),
                 "stored form descriptor dialect differs from the selected layout"
             );
-            Arc::new(retained)
+            Arc::clone(retained)
         } else {
             source.held.source_bytes(path)?
         };
@@ -437,10 +445,7 @@ fn plan_members(
                 }
                 "Catalog" | "Document" | "Form" | "Template" | "Recalculation" if partial => {
                     if kind == "Catalog" {
-                        let retained = before
-                            .as_ref()
-                            .and_then(|files| files.get(path))
-                            .with_context(|| format!("missing stored Catalog {path}"))?;
+                        let retained = retained.context("missing stored Catalog")?;
                         partial::check_catalog_scalars(retained, &xml)
                             .with_context(|| format!("cannot import Catalog {path}"))?;
                     }
@@ -463,7 +468,7 @@ fn plan_members(
             // any unselected changes to that descriptor in the source tree.
             owner_delta.insert(id.clone(), original.as_ref().clone());
         }
-        if let (Some(context), Some(shape)) = (&context, shape) {
+        if let (Some(context), Some(shape), Some(retained)) = (&context, shape, retained) {
             let mut assets = partial::Assets {
                 source,
                 context,
@@ -475,14 +480,14 @@ fn plan_members(
             if matches!(kind.as_str(), "Form" | "CommonForm") {
                 assets.form(&owner, &xml)?;
             } else if kind == "Template" {
-                assets.template(&owner, &xml, &mut stored, shape)?;
+                assets.template(&owner, &xml, retained, platform, shape)?;
             }
             if kind == "Configuration" {
-                assets.configuration_modules(&owner, &xml, &mut stored)?;
+                assets.configuration_modules(&owner, &xml, retained)?;
             } else {
                 assets.help(&owner, &xml)?;
-                assets.commands(&owner, &xml, &mut stored)?;
-                assets.predefined(&owner, &xml, &mut stored)?;
+                assets.commands(&owner, &xml, retained)?;
+                assets.predefined(&owner, &xml, retained)?;
                 assets.external(&owner)?;
             }
         }
