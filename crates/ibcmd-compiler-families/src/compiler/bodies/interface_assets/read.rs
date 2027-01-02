@@ -1,7 +1,7 @@
-//! Strict inverse of the stored client-interface layout.
+//! Strict inverses of the stored client-interface and standalone content layouts.
 use super::*;
 use crate::compiler::families::native::{
-    exact_token, parse_optional_bom, required_list, required_text, required_token,
+    exact_token, parse_bool_token, parse_optional_bom, required_list, required_text, required_token,
 };
 use ibcmd_1c_vocab::client_application_panel_def_is_standard;
 use ibcmd_format_schema::command_interface::{PANEL_PICTURE, PANEL_PICTURE_ON_LEFT_AND_TEXT};
@@ -15,6 +15,86 @@ fn uuid(value: &NativeValue, field: &'static str) -> Result<ObjectUuid, NativeEr
         return Err(shape(field));
     }
     ObjectUuid::parse(raw).map_err(|_| shape(field))
+}
+
+fn standalone_items<T>(
+    fields: &mut std::slice::Iter<'_, NativeValue>,
+    field: &'static str,
+    mut read: impl FnMut(ObjectUuid, &mut std::slice::Iter<'_, NativeValue>) -> Result<T, NativeError>,
+) -> Result<Vec<T>, NativeError> {
+    let count = required_token(fields.next().ok_or_else(|| shape(field))?, field)?
+        .parse::<usize>()
+        .map_err(|_| shape(field))?;
+    if count > fields.len() {
+        return Err(shape(field));
+    }
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = uuid(fields.next().ok_or_else(|| shape(field))?, field)?;
+        items.push(read(id, fields)?);
+    }
+    Ok(items)
+}
+
+pub fn parse_standalone_content_plaintext(
+    bytes: &[u8],
+) -> Result<StandaloneContentModel, NativeError> {
+    let native = parse_optional_bom(bytes)?;
+    let mut fields = required_list(&native, "StandaloneContent")?.iter();
+    let revision = match fields.next().and_then(NativeValue::as_token) {
+        Some("2") => StandaloneContentRevision::V2,
+        Some("3") => StandaloneContentRevision::V3,
+        _ => return Err(shape("StandaloneContent revision")),
+    };
+    let used = standalone_items(&mut fields, "StandaloneContent.UsedItem", |id, _| Ok(id))?;
+    let unused = standalone_items(&mut fields, "StandaloneContent.UnusedItem", |id, _| Ok(id))?;
+    let priorities = standalone_items(
+        &mut fields,
+        "StandaloneContent.PriorityItem",
+        |id, fields| {
+            let priority = fields
+                .next()
+                .and_then(NativeValue::as_token)
+                .and_then(StandalonePriority::from_code)
+                .ok_or_else(|| shape("StandaloneContent.PriorityItem.Priority"))?;
+            Ok((id, priority))
+        },
+    )?;
+    let [plan, on_change, period, count, reserved, timeout, tail @ ..] = fields.as_slice() else {
+        return Err(shape("StandaloneContent.DataExchangeSettings"));
+    };
+    let exchange_plan = if plan.as_token() == Some(NIL_UUID) {
+        None
+    } else {
+        Some(uuid(plan, "DataExchangeSettings.ExchangePlanUUID")?)
+    };
+    exact_token(reserved, "0", "DataExchangeSettings reserved field")?;
+    match (revision, tail) {
+        (StandaloneContentRevision::V2, []) => {}
+        (StandaloneContentRevision::V3, [end]) => {
+            exact_token(end, "0", "DataExchangeSettings revision 3 tail")?;
+        }
+        _ => return Err(shape("StandaloneContent.DataExchangeSettings tail")),
+    }
+    let number = |value: &NativeValue, field: &'static str| {
+        required_token(value, field)?
+            .parse::<u32>()
+            .map_err(|_| shape(field))
+    };
+    let settings = DataExchangeSettings {
+        exchange_on_change_data: parse_bool_token(on_change, "ExchangeOnChangeData")?,
+        exchange_period: number(period, "ExchangePeriod")?,
+        transaction_count: number(count, "TransactionCount")?,
+        inactive_nodes_cleanup_timeout: number(timeout, "InactiveNodesCleanupTimeout")?,
+    };
+    Ok(StandaloneContentModel {
+        revision,
+        used,
+        unused,
+        priorities,
+        exchange_plan,
+        settings,
+    })
 }
 
 pub fn parse_client_application_interface_plaintext(

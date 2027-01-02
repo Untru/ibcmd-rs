@@ -10,9 +10,12 @@
 
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_format_schema::command_interface::{CUSTOM_PANEL, STANDARD_PANEL};
+pub use ibcmd_schema::source_asset_storage_facts::{
+    DataExchangeSettings, StandaloneContentRevision, StandalonePriority,
+};
 
 mod read;
-pub use read::parse_client_application_interface_plaintext;
+pub use read::{parse_client_application_interface_plaintext, parse_standalone_content_plaintext};
 
 use crate::compiler::bodies::command_interface::{VisibilityValue, native_visibility};
 use crate::compiler::families::native::{
@@ -175,42 +178,50 @@ fn client_application_children(nodes: &[ClientApplicationNode]) -> NativeValue {
     platform_list(fields)
 }
 
-/// `{2,<used count>,<used>…}` alone, or followed by the extended sections
-/// `<unused count>,<unused>…,<priority count>,(<uuid>,2)…` and the data
-/// exchange settings.
+/// Both revisions carry three counted lists followed by settings, even
+/// when every list is empty. A record ending after the used list is truncated.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StandaloneContentModel {
+    pub revision: StandaloneContentRevision,
     pub used: Vec<ObjectUuid>,
-    pub extended: Option<StandaloneContentExtended>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StandaloneContentExtended {
     pub unused: Vec<ObjectUuid>,
-    /// Items whose priority is `LocalServer`, stored as `<uuid>,2`.
-    pub local_server_priority: Vec<ObjectUuid>,
+    pub priorities: Vec<(ObjectUuid, StandalonePriority)>,
+    pub exchange_plan: Option<ObjectUuid>,
+    pub settings: DataExchangeSettings,
 }
 
 pub fn standalone_content_plaintext(
     model: &StandaloneContentModel,
 ) -> Result<Vec<u8>, NativeError> {
-    let mut fields = vec![token("2"), token(model.used.len().to_string())];
+    let v3 = model.revision == StandaloneContentRevision::V3;
+    let mut fields = vec![
+        token(if v3 { "3" } else { "2" }),
+        token(model.used.len().to_string()),
+    ];
     fields.extend(model.used.iter().map(|uuid| token(uuid.to_string())));
-    if let Some(extended) = &model.extended {
-        fields.push(token(extended.unused.len().to_string()));
-        fields.extend(extended.unused.iter().map(|uuid| token(uuid.to_string())));
-        fields.push(token(extended.local_server_priority.len().to_string()));
-        for uuid in &extended.local_server_priority {
-            fields.push(token(uuid.to_string()));
-            fields.push(token("2"));
-        }
-        // `<DataExchangeSettings>` as both corpora store it, which is also
-        // the only one the exporter writes: exchange on change `true`, period
-        // 300, 1000 records per transaction, cleanup timeout 0, between a nil
-        // uuid and a trailing 0 the source has no element for.
-        for value in [NIL_UUID, "1", "300", "1000", "0", "0"] {
-            fields.push(token(value));
-        }
+    fields.push(token(model.unused.len().to_string()));
+    fields.extend(model.unused.iter().map(|uuid| token(uuid.to_string())));
+    fields.push(token(model.priorities.len().to_string()));
+    for (uuid, priority) in &model.priorities {
+        fields.push(token(uuid.to_string()));
+        fields.push(token(priority.code()));
+    }
+    // The timeout follows the reserved zero on all three builds.
+    let settings = &model.settings;
+    fields.extend([
+        token(
+            model
+                .exchange_plan
+                .map_or_else(|| NIL_UUID.to_owned(), |id| id.to_string()),
+        ),
+        token(u8::from(settings.exchange_on_change_data).to_string()),
+        token(settings.exchange_period.to_string()),
+        token(settings.transaction_count.to_string()),
+        token("0"),
+        token(settings.inactive_nodes_cleanup_timeout.to_string()),
+    ]);
+    if v3 {
+        fields.push(token("0"));
     }
     serialize(&platform_list(fields))
 }

@@ -64,8 +64,8 @@ pub use ibcmd_metadata_blob::form_planner;
 pub mod interface_assets {
     pub use ibcmd_compiler_families::compiler::bodies::interface_assets::{
         ClientApplicationInterfaceModel, ClientApplicationNode, ClientApplicationPanelDef,
-        HomePageWorkAreaItem, HomePageWorkAreaModel, StandaloneContentExtended,
-        StandaloneContentModel,
+        DataExchangeSettings, HomePageWorkAreaItem, HomePageWorkAreaModel, StandaloneContentModel,
+        StandaloneContentRevision, StandalonePriority,
     };
 }
 /// Profile-gated codec for SpreadsheetDocument (MOXCEL/MXL) bodies:
