@@ -1257,6 +1257,46 @@ fn a_service_name_does_not_excuse_a_malformed_deletion_list() {
 }
 
 #[test]
+fn update_refreshes_the_inventory_when_only_the_count_changed() {
+    let temp = TempDirectory::new();
+    let tree = temp.0.join("tree");
+    let make = |count| {
+        let mut entries = canonical_configuration_entries("Demo");
+        entries.push(packed(
+            "versions",
+            &format!(r#"{{1,{count},"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION}}}"#),
+        ));
+        let file = temp.0.join(format!("{count}.cf"));
+        let bytes = write_format15_to_vec(&Format15Document::new(7, entries)).unwrap();
+        fs::write(&file, bytes).unwrap();
+        file
+    };
+    let full = make(2);
+    let short = make(1);
+    indexed(&full, &tree, "2.20");
+    let path = tree.join("ConfigDumpInfo.xml");
+    let original = fs::read(&path).unwrap();
+    success(run(&short, &tree, "2.20", &["--update"]));
+    let info = fs::read_to_string(&path).unwrap();
+    assert!(info.contains(CONFIG) && !info.contains("configVersion="));
+
+    // A previous exporter could have indexed the same CF with no root entry.
+    let empty = ibcmd_xml::config_dump_info::ConfigDumpInfo::native(
+        ibcmd_xml::config_dump_info::NativeVersion::V2_20,
+        Vec::new(),
+    );
+    fs::write(&path, empty.to_native_bytes().unwrap()).unwrap();
+    success(run(&short, &tree, "2.20", &["--update"]));
+    assert_eq!(fs::read_to_string(&path).unwrap(), info);
+    success(run(&full, &tree, "2.20", &["--update"]));
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(tree.join(".user/notes.txt")).unwrap(),
+        "retained unindexed user file"
+    );
+}
+
+#[test]
 fn unstored_nil_body_allows_full_export_and_overwrite() {
     let temp = TempDirectory::new();
     let input = temp.0.join("nil.cf");

@@ -62,6 +62,26 @@ fn native_row_and_part_spelling_matches_real_import_captures() {
 }
 
 #[test]
+fn native_hierarchical_rows_without_stamps_retain_their_parts() {
+    let doc = ConfigDumpInfo::native(
+        NativeVersion::V2_20,
+        vec![Entry {
+            name: "Catalog.C".into(),
+            id: "row".into(),
+            config_version: String::new(),
+            children: vec![Part {
+                name: "Catalog.C.Attribute.A".into(),
+                id: "part".into(),
+            }],
+        }],
+    );
+    let bytes = doc.to_native_bytes().unwrap();
+    let xml = std::str::from_utf8(&bytes).unwrap();
+    assert!(xml.contains("<Metadata name=\"Catalog.C\" id=\"row\">\r\n"));
+    assert_eq!(ConfigDumpInfo::parse(&bytes).unwrap(), doc);
+}
+
+#[test]
 fn attribute_values_are_typed_unescaped_and_native_writer_escapes_once() {
     let document = ConfigDumpInfo::native(
         NativeVersion::V2_21,

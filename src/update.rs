@@ -170,6 +170,35 @@ fn prune_empty_dirs(tree: &Path) {
     }
 }
 
+// Old indexes recorded all raw stamps even when the XML omitted whole rows.
+// An identical archive can reuse unstamped rows, but an incremental rewrite
+// needs an actual configVersion attribute to replace.
+fn inventory_covers_outputs(tree: &Path, index: &index::TreeIndex, identical: bool) -> bool {
+    let path = tree.join(CONFIG_DUMP_INFO);
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(info) = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&bytes) else {
+        return false;
+    };
+    let mut listed = BTreeSet::new();
+    for entry in info.entries {
+        if !identical && entry.config_version.is_empty() {
+            return false;
+        }
+        listed.insert(entry.id);
+    }
+    index.keys().iter().all(|(path, id)| {
+        let owner = id.split_once('.').map_or(id.as_str(), |(base, _)| base);
+        !ibcmd_1c_text::is_uuid_like_ascii(owner.as_bytes())
+            || (path.starts_with("Ext/ParentConfigurations/") && path.ends_with(".cf"))
+            || listed.contains(id)
+    })
+}
+
 /// Even an unmarked tree may have lost files in an older overwrite. Check
 /// their presence without rehashing the output or decoding the archive.
 pub fn already_current(
@@ -185,7 +214,11 @@ pub fn already_current(
         return None;
     }
     let present = load::relative_files(tree).ok()?;
-    if !index.paths().all(|path| present.contains(path)) || index::update_interrupted(tree) {
+    if !index.paths().all(|path| present.contains(path))
+        || (index.paths().any(|path| path == CONFIG_DUMP_INFO)
+            && !inventory_covers_outputs(tree, &index, true))
+        || index::update_interrupted(tree)
+    {
         return None;
     }
     Some(UpdateSummary {
@@ -216,10 +249,10 @@ pub fn plan(
     // An incremental export drops unchanged bodies and removes old files for
     // changed ones. Check the whole archive while all its rows are available.
     if let Some((_, blob)) = entries.iter().find(|(name, _)| name == "versions") {
-        if !tree.join(CONFIG_DUMP_INFO).is_file()
-            || !index.paths().any(|path| path == CONFIG_DUMP_INFO)
+        if !index.paths().any(|path| path == CONFIG_DUMP_INFO)
+            || !inventory_covers_outputs(tree, &index, false)
         {
-            return Err("the indexed tree lacks ConfigDumpInfo.xml".to_owned());
+            return Err("the indexed tree lacks a fully stamped ConfigDumpInfo.xml".to_owned());
         }
         let names = entries.iter().map(|(name, _)| name.clone()).collect();
         if !crate::mssql_dump::validate_cf_inventory(blob, &names)
@@ -228,7 +261,8 @@ pub fn plan(
             return Err("the archive lists unstored nil-stamped objects".to_owned());
         }
     }
-    let new = stored_config_versions(entries).ok_or("the file records no versions")?;
+    let new = crate::mssql_dump::cf_update_versions(entries)
+        .ok_or("the file lacks a complete set of version stamps")?;
     // Only stamped rows may rely on the previous render. In particular
     // dynamic update aliases are outside the live versions inventory.
     if entries.iter().any(|(name, _)| name == "versions")

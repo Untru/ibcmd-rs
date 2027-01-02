@@ -426,7 +426,9 @@ fn prepare_locked(
                             .get(a)
                             .zip(now_entries.get(b))
                             .is_some_and(|(old, now)| {
-                                old.name == now.name && old.config_version == now.config_version
+                                old.name == now.name
+                                    && !old.config_version.is_empty()
+                                    && old.config_version == now.config_version
                             })
                 });
                 if !unchanged {

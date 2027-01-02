@@ -99,9 +99,9 @@ mod command_interface;
 pub use config_dump_info::read_config_dump_info;
 #[doc(hidden)]
 pub use config_dump_info::{
-    NativeInventoryAttempt, NativeInventoryReuse, read_config_dump_info_reusing,
-    read_config_dump_info_with_sql, validate_cf_inventory, validate_effective_inventory,
-    validate_ordinary_inventory,
+    NativeInventoryAttempt, NativeInventoryReuse, cf_update_versions,
+    read_config_dump_info_reusing, read_config_dump_info_with_sql, validate_cf_inventory,
+    validate_effective_inventory, validate_ordinary_inventory,
 };
 pub mod config_check;
 mod config_dump_info;
@@ -5420,6 +5420,7 @@ fn dump_table_rows_with_options_mode(
                     ConfigDumpInfoPartialInventoryPolicy::Skip
                 },
                 ConfigDumpInfoInventory {
+                    emitted_rows: &manifests,
                     orphans: &orphans,
                     file_names: &file_names_owned,
                     metadata_texts: &metadata_audit.rows,
@@ -5437,7 +5438,10 @@ fn dump_table_rows_with_options_mode(
             // A full snapshot must get a positive writer result. Keep the
             // diagnostic on the service entry alongside all other row errors.
             let result = written.and_then(|emitted| {
-                anyhow::ensure!(emitted || !snapshot, "incomplete snapshot inventory");
+                anyhow::ensure!(
+                    emitted.is_some() || !snapshot,
+                    "incomplete snapshot inventory"
+                );
                 Ok(())
             });
             if let Err(error) = result {
@@ -5463,6 +5467,7 @@ fn dump_table_rows_with_options_mode(
                 packed_sha1,
                 ConfigDumpInfoPartialInventoryPolicy::Fail,
                 ConfigDumpInfoInventory {
+                    emitted_rows: &manifests,
                     orphans: &orphans,
                     file_names: &file_names_owned,
                     metadata_texts: &metadata_audit.rows,
@@ -5565,7 +5570,6 @@ impl ConfigDumpInfoInventory<'_> {
                     .template_refs
                     .get(owner)
                     .is_some_and(|template| template.orphaned)
-                || self.source_assets.contains_key(id)
             {
                 continue;
             }
@@ -5586,6 +5590,8 @@ impl ConfigDumpInfoInventory<'_> {
                 warnings.push(format!(
                     "{UNKNOWN_STORAGE_ROW}: skipped by sync [id={id}] {error}"
                 ));
+            } else {
+                warnings.push(config_dump_info::uncounted_warning(id));
             }
         }
         for id in current.vendors.keys() {
@@ -6877,6 +6883,7 @@ fn dump_table_rows_streamed(
             VersionsBlobOrigin::MssqlConfigTable,
             ConfigDumpInfoPartialInventoryPolicy::Fail,
             ConfigDumpInfoInventory {
+                emitted_rows: &[],
                 orphans: &orphans,
                 file_names: &file_names,
                 metadata_texts: &index_metadata_texts,
@@ -6890,7 +6897,8 @@ fn dump_table_rows_streamed(
                 emitted_source_asset_paths: &BTreeMap::new(),
                 configuration_module_groups: &configuration_module_groups,
             },
-        )?;
+        )?
+        .context("incomplete database inventory")?;
         output.finish()?;
         detail_ms(&mut timings, "inventory.render", write_started);
         if let Some(reuse) = inventory_reuse
@@ -7221,6 +7229,7 @@ fn dump_table_rows_streamed(
                 .context("incremental export requires a verified Config inventory")?;
             let no_emitted_paths = BTreeMap::new();
             let inventory = ConfigDumpInfoInventory {
+                emitted_rows: &[],
                 orphans: &orphans,
                 file_names: &file_names,
                 metadata_texts: &index_metadata_texts,
@@ -7883,7 +7892,7 @@ fn dump_table_rows_streamed(
                     .or_insert_with(|| PathBuf::from(format!("{role}.xml")));
             }
         }
-        write_config_dump_info(
+        let warnings = write_config_dump_info(
             &output,
             output_dir,
             source_version,
@@ -7893,6 +7902,7 @@ fn dump_table_rows_streamed(
             VersionsBlobOrigin::MssqlConfigTable,
             ConfigDumpInfoPartialInventoryPolicy::Fail,
             ConfigDumpInfoInventory {
+                emitted_rows: &manifests,
                 orphans: &orphans,
                 file_names: &file_names,
                 metadata_texts: &index_metadata_texts,
@@ -7907,6 +7917,7 @@ fn dump_table_rows_streamed(
                 configuration_module_groups: &configuration_module_groups,
             },
         )?;
+        skipped_warnings.extend(warnings.context("incomplete database inventory")?);
         timings.source_asset_config_dump_info_cpu_ms += elapsed_ms(started);
     }
 

@@ -80,7 +80,7 @@ pub(super) fn is_configuration_alias(id: &str, object_refs: &BTreeMap<String, St
 /// only the first `count` of them in `ConfigDumpInfo.xml`, so a `Config` row's
 /// reader keeps them all and marks those ([`ConfigVersionEntry::counted`]).
 ///
-/// A CF archive's `versions` storage element embeds no service pairs either --
+/// A CF archive's `versions` storage element can omit service pairs too --
 /// confirmed by decoding the `versions` element's content against three
 /// independent native-evidence corpora (T1/T2/T3,
 /// `scratchpad/evidence-batch/session12`): each has `root`/`version`/`versions`
@@ -94,8 +94,10 @@ pub(super) fn is_configuration_alias(id: &str, object_refs: &BTreeMap<String, St
 /// `4230` in `8.5.1.1529/combined`, `449` for `450` in
 /// `8.5.1.1529/corpus-form-observed-scalars`, and `896` for `897` in
 /// `8.5.1.1529/corpus-owned-observed-scalars`). Both origins therefore keep all
-/// pairs, mark the first `count` as [`ConfigVersionEntry::counted`], and still
-/// reject odd field counts or a declared count exceeding the stored pairs.
+/// pairs and mark the first `count` as [`ConfigVersionEntry::counted`].
+/// Native CF load expands the inventory and gives the remaining rows nil
+/// stamps. Export then lists them without configVersion, unlike export of
+/// a database whose own versions row still declares a short count.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum VersionsBlobOrigin {
     MssqlConfigTable,
@@ -120,20 +122,33 @@ const EXTENSION_SERVICE_NAMES: [&str; 1] = ["configinfo"];
 
 struct ConfigVersionEntry {
     id: String,
-    /// The `configVersion` as written: 40 hex digits.
+    /// The stored stamp as 40 hex digits, before projection to XML.
     version: String,
-    /// Whether the entry is among the first `count` pairs of its row, the ones
-    /// the platform lists in `ConfigDumpInfo.xml`. Every entry of a row that
-    /// states its count exactly is; see [`VersionsBlobOrigin`]. The inventory
-    /// check and the children of an object read every entry.
+    /// Whether the pair falls within the declared count in serialized order.
+    /// The effect on the exported inventory depends on [`VersionsBlobOrigin`].
     counted: bool,
 }
+
+impl ConfigVersionEntry {
+    fn into_export_pair(self, origin: VersionsBlobOrigin) -> (String, String) {
+        if origin != VersionsBlobOrigin::ExtensionConfigInfo
+            && (!self.counted || self.version == NIL_CONFIG_VERSION)
+        {
+            (self.id, String::new())
+        } else {
+            (self.id, self.version)
+        }
+    }
+}
+
+const NIL_CONFIG_VERSION: &str = "0000000000000000000000000000000000000000";
 
 use ibcmd_xml::config_dump_info::{
     ConfigDumpInfo, Entry as ConfigDumpMetadata, NativeVersion, Part as ConfigDumpChildMetadata,
 };
 
 pub(super) struct ConfigDumpInfoInventory<'a> {
+    pub(super) emitted_rows: &'a [MssqlDumpRowManifest],
     pub(super) orphans: &'a OrphanDescriptors,
     pub(super) file_names: &'a BTreeSet<String>,
     pub(super) metadata_texts: &'a [MetadataTextRow],
@@ -162,8 +177,8 @@ pub(super) enum ConfigDumpInfoPartialInventoryPolicy {
     Skip,
 }
 
-/// Returns whether `ConfigDumpInfo.xml` was written (`false` = skipped under
-/// [`ConfigDumpInfoPartialInventoryPolicy::Skip`]).
+/// Returns warnings about emitted rows outside a database's counted prefix,
+/// or None for a skipped partial inventory.
 pub(super) fn write_config_dump_info(
     output: &OutputWriter,
     output_dir: &Path,
@@ -172,7 +187,7 @@ pub(super) fn write_config_dump_info(
     versions_blob_origin: VersionsBlobOrigin,
     partial_inventory_policy: ConfigDumpInfoPartialInventoryPolicy,
     inventory: ConfigDumpInfoInventory<'_>,
-) -> Result<bool> {
+) -> Result<Option<Vec<String>>> {
     let versions = without_unstored_nil_versions(
         export_versions(versions_blob, versions_blob_origin)?,
         inventory.file_names,
@@ -183,6 +198,7 @@ pub(super) fn write_config_dump_info(
         output_dir,
         source_version,
         versions,
+        versions_blob_origin,
         partial_inventory_policy,
         inventory,
     )
@@ -227,9 +243,11 @@ pub(super) fn write_extension_config_dump_info(
         output_dir,
         source_version,
         versions,
+        VersionsBlobOrigin::ExtensionConfigInfo,
         partial_inventory_policy,
         inventory,
     )
+    .map(|written| written.is_some())
 }
 
 /// Every name `ConfigDumpInfo.xml` takes from the configuration's own
@@ -339,9 +357,10 @@ fn write_config_dump_info_entries(
     output_dir: &Path,
     source_version: InfobaseConfigSourceVersion,
     versions: Vec<ConfigVersionEntry>,
+    origin: VersionsBlobOrigin,
     partial_inventory_policy: ConfigDumpInfoPartialInventoryPolicy,
     inventory: ConfigDumpInfoInventory<'_>,
-) -> Result<bool> {
+) -> Result<Option<Vec<String>>> {
     let canonical_refs = canonical_reference_names(&inventory)?;
 
     let version_ids = versions
@@ -358,19 +377,25 @@ fn write_config_dump_info_entries(
         partial_inventory_policy,
     )?
     else {
-        return Ok(false);
+        return Ok(None);
     };
 
     let mut metadata = Vec::with_capacity(versions.len());
     let mut names = BTreeMap::<String, String>::new();
     let mut unresolved_top_routes = Vec::<String>::new();
+    let mut uncounted = BTreeSet::new();
+    let unknown_rows = inventory
+        .emitted_rows
+        .iter()
+        .filter(|row| row.warning == Some(UNKNOWN_STORAGE_ROW))
+        .map(|row| row.file_name.as_str())
+        .collect::<BTreeSet<_>>();
     for entry in versions {
-        // The platform lists the first `count` pairs of the row and no more
-        // (see [`VersionsBlobOrigin`]): what lies beyond it -- the last entries
-        // of a row a native import staged, at most a few, which may be a whole
-        // object -- is left out with its children. Its files are written all
-        // the same.
-        //
+        if !entry.counted && origin == VersionsBlobOrigin::MssqlConfigTable {
+            children_by_owner.remove(&entry.id);
+            uncounted.insert(entry.id);
+            continue;
+        }
         // A configuration under vendor support stores each parent
         // configuration's full `.cf` as a row named by the configuration root
         // and the parent's uuid. The platform writes it out as
@@ -380,7 +405,7 @@ fn write_config_dump_info_entries(
         let vendor = is_parent_configuration_body_id(&entry.id, &canonical_refs);
         // Validate storage membership above, but a detached object cannot
         // claim the canonical name of a live replacement in the checkpoint.
-        if vendor || !entry.counted || inventory.orphans.contains_row(&entry.id) {
+        if vendor || inventory.orphans.contains_row(&entry.id) {
             children_by_owner.remove(&entry.id);
             continue;
         }
@@ -392,6 +417,9 @@ fn write_config_dump_info_entries(
             inventory.emitted_source_asset_paths,
         ) {
             Ok(name) => name,
+            // An unknown uncounted storage row already has a row diagnostic.
+            // The completeness check below still requires every emitted row.
+            Err(_) if !entry.counted && unknown_rows.contains(entry.id.as_str()) => continue,
             Err(error) => {
                 unresolved_top_routes.push(format!("{}: {error}", entry.id));
                 continue;
@@ -409,16 +437,17 @@ fn write_config_dump_info_entries(
             .into_iter()
             .map(|(id, name)| ConfigDumpChildMetadata { name, id })
             .collect();
+        let (id, config_version) = entry.into_export_pair(origin);
         metadata.push(ConfigDumpMetadata {
             name,
-            id: entry.id,
-            config_version: entry.version,
+            id,
+            config_version,
             children,
         });
     }
     if !unresolved_top_routes.is_empty() {
         if partial_inventory_policy == ConfigDumpInfoPartialInventoryPolicy::Skip {
-            return Ok(false);
+            return Ok(None);
         }
         let unresolved = unresolved_top_routes
             .iter()
@@ -443,6 +472,20 @@ fn write_config_dump_info_entries(
         );
     }
 
+    let warnings = check_emitted_inventory(
+        inventory.emitted_rows.iter().filter_map(|row| {
+            let id = row.file_name.as_str();
+            let owner = id.split_once('.').map_or(id, |(owner, _)| owner);
+            ((row.metadata_xml_path.is_some()
+                || row.module_text_path.is_some()
+                || row.source_asset_path.is_some())
+                && is_uuid_like_ascii(owner.as_bytes())
+                && !is_parent_configuration_body_id(id, &canonical_refs))
+            .then_some(id)
+        }),
+        &metadata,
+        &uncounted,
+    )?;
     metadata.sort_by(|left, right| left.name.cmp(&right.name));
     let serialize_started = Instant::now();
     let xml = format_config_dump_info_xml(source_version, metadata)?;
@@ -456,14 +499,64 @@ fn write_config_dump_info_entries(
     output
         .write(&path, xml)
         .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(true)
+    Ok(Some(warnings))
 }
 
-/// Entry name → the `configVersion` ConfigDumpInfo.xml gives it, as the
-/// container records them: a configuration's `versions`, an extension's
-/// `configinfo`. `None` for a container that records neither (an external
-/// object) or records them unreadably.
+pub(super) fn uncounted_warning(id: &str) -> String {
+    format!(
+        "uncounted_config_version: omitted from ConfigDumpInfo.xml beyond the declared database versions count [id={id}]"
+    )
+}
+
+fn check_emitted_inventory<'a>(
+    emitted: impl Iterator<Item = &'a str>,
+    metadata: &[ConfigDumpMetadata],
+    uncounted: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let mut missing = emitted.collect::<BTreeSet<_>>();
+    for entry in metadata {
+        missing.remove(entry.id.as_str());
+    }
+    let mut warnings = Vec::new();
+    for id in missing {
+        if !uncounted.contains(id) {
+            bail!("missing_config_version: exported row has no ConfigDumpInfo.xml entry [id={id}]");
+        }
+        warnings.push(uncounted_warning(id));
+    }
+    Ok(warnings)
+}
+
+/// Raw stamps from `versions` or `configinfo`, including any CF pairs
+/// beyond the declared count. These are storage identities, not XML stamps.
 pub fn stored_config_versions(entries: &[(String, Vec<u8>)]) -> Option<BTreeMap<String, String>> {
+    let (_, versions) = stored_entries(entries)?;
+    Some(
+        versions
+            .into_iter()
+            .map(|entry| (entry.id, entry.version))
+            .collect(),
+    )
+}
+
+/// An incremental CF render only patches existing configVersion attributes.
+/// A row without an effective stamp needs a full render even if the raw UUID
+/// in the archive matches the previous one.
+#[doc(hidden)]
+pub fn cf_update_versions(entries: &[(String, Vec<u8>)]) -> Option<BTreeMap<String, String>> {
+    let (origin, versions) = stored_entries(entries)?;
+    versions
+        .into_iter()
+        .map(|entry| {
+            let (id, stamp) = entry.into_export_pair(origin);
+            (!stamp.is_empty()).then_some((id, stamp))
+        })
+        .collect()
+}
+
+fn stored_entries(
+    entries: &[(String, Vec<u8>)],
+) -> Option<(VersionsBlobOrigin, Vec<ConfigVersionEntry>)> {
     let has = |name: &str| entries.iter().any(|(entry, _)| entry == name);
     let (name, origin) = if has("versions") {
         ("versions", VersionsBlobOrigin::CfStorageImage)
@@ -479,12 +572,7 @@ pub fn stored_config_versions(entries: &[(String, Vec<u8>)]) -> Option<BTreeMap<
         .collect::<BTreeSet<_>>();
     let versions =
         without_unstored_nil_versions(parse_versions_blob(blob, origin).ok()?, &file_names);
-    Some(
-        versions
-            .into_iter()
-            .map(|entry| (entry.id, entry.version))
-            .collect(),
-    )
+    Some((origin, versions))
 }
 
 /// The same partition as write_config_dump_info_entries. Unlisted rows
@@ -512,7 +600,8 @@ pub(super) fn current_config_versions(
         } else {
             &mut current.listed
         };
-        group.insert(entry.id, entry.version);
+        let (id, stamp) = entry.into_export_pair(VersionsBlobOrigin::MssqlConfigTable);
+        group.insert(id, stamp);
     }
     Ok(current)
 }
@@ -713,13 +802,12 @@ fn inventory_entries(
     mut versions: Vec<ConfigVersionEntry>,
     file_names: &BTreeSet<String>,
 ) -> (Vec<ConfigVersionEntry>, Option<String>) {
-    let nil = config_version(Uuid::nil());
     let mut omitted = None;
     versions.retain(|entry| {
         if entry.id == OPTIONAL_SERVICE_NAME {
-            return entry.version != nil && !file_names.contains(&entry.id);
+            return entry.version != NIL_CONFIG_VERSION && !file_names.contains(&entry.id);
         }
-        if entry.version == nil && !file_names.contains(&entry.id) {
+        if entry.version == NIL_CONFIG_VERSION && !file_names.contains(&entry.id) {
             omitted.get_or_insert_with(|| entry.id.clone());
             return false;
         }
@@ -1769,6 +1857,15 @@ mod tests {
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(text.as_bytes()).unwrap();
         encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn an_emitted_row_missing_from_the_inventory_is_named() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let error = check_emitted_inventory([id].into_iter(), &[], &BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing_config_version") && error.contains(id));
     }
 
     #[test]
