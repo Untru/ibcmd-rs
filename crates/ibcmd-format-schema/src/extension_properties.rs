@@ -377,6 +377,11 @@ const ELEMENT_RULES: &[PropertyRule] = {
             states: PropertyStates::RecordedOrExtended,
         },
         rule(&["CommandGroup"], Property("Category")),
+        PropertyRule {
+            elements: &["Document"],
+            meaning: Property("Numerator"),
+            states: RecordedOnly,
+        },
         rule(&["Document"], Property("NumberType")),
         rule(
             &["Document", "Task", "BusinessProcess", "DocumentNumerator"],
@@ -762,6 +767,20 @@ pub fn control_for_xml(element: &str, name: &str) -> Option<(&'static str, u8)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numerator_is_a_recorded_document_reference_only() {
+        let guid = "216e0434-4ec5-4d1b-8e60-643d982d5fd9";
+        assert_eq!(control_for_xml("Document", "Numerator"), Some((guid, 2)));
+        assert_eq!(
+            meaning_for_state("Document", guid, 2),
+            Some(Meaning::Property("Numerator"))
+        );
+        for state in [0, 1, 3, 4] {
+            assert_eq!(meaning_for_state("Document", guid, state), None);
+        }
+        assert_eq!(meaning_for_state("DocumentNumerator", guid, 2), None);
+    }
 
     #[test]
     fn adopted_header_resolves_schema_guids_without_widening_states() {

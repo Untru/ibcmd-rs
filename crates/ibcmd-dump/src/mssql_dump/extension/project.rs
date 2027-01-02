@@ -1704,6 +1704,47 @@ mod tests {
     }
 
     #[test]
+    fn recorded_document_numerator_keeps_the_value_and_only_explicit_checks() {
+        let id = "fe87cad8-b9d5-5f0e-8253-3117ee178bd8";
+        let numerator = "216e0434-4ec5-4d1b-8e60-643d982d5fd9";
+        let length = "490eb6bd-24c4-4943-82aa-d0c4b666861b";
+        for (version, manual) in [
+            ("2.20", false),
+            ("2.21", false),
+            ("2.22", false),
+            ("2.22", true),
+        ] {
+            let xml = format!(
+                "<MetaDataObject version=\"{version}\">\r\n\t<Document uuid=\"{id}\">\r\n\t\t<InternalInfo/>\r\n\t\t<Properties>\r\n\t\t\t<Name>D</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Numerator/>\r\n\t\t\t<NumberLength>12</NumberLength>\r\n\t\t\t<RegisterRecords/>\r\n\t\t</Properties>\r\n\t\t<ChildObjects/>\r\n\t</Document>\r\n</MetaDataObject>"
+            );
+            let mut adopted = header(
+                id,
+                &[
+                    EXTENDED_OBJECT,
+                    (numerator, STATE_RECORDED),
+                    (length, STATE_EXTENDED),
+                ],
+            );
+            if manual {
+                adopted.manual_check_properties.push(numerator.into());
+            }
+            let context = context(adopted);
+            let linked = "<Numerator>DocumentNumerator.Shared</Numerator>";
+            let reference =
+                project_object_xml(&xml.replace("<Numerator/>", linked), &context).unwrap();
+            assert!(reference.contains(linked));
+            let out = project_object_xml(&xml, &context).unwrap();
+            assert!(out.contains("<Numerator/>\r\n\t\t\t<NumberLength>12</NumberLength>"));
+            let check = out.find("<xr:Property>Numerator</xr:Property>");
+            assert_eq!(check.is_some(), manual);
+            if let Some(index) = check {
+                assert!(out[index..].contains("<xr:State>CheckedManual</xr:State>"));
+                assert!(index < out.find("<xr:Property>NumberLength</xr:Property>").unwrap());
+            }
+        }
+    }
+
+    #[test]
     fn v4_scalar_states_follow_designer_properties_across_kinds() {
         use ibcmd_format_schema::extension_properties::guid_for;
         let id = "ec474baa-f0cd-5632-89fa-f3f111593568";

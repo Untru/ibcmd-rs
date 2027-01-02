@@ -2415,6 +2415,97 @@ mod tests {
     }
 
     #[test]
+    fn adopted_document_compiles_nil_and_linked_numerators_and_manual_checks() -> Result<()> {
+        use crate::metadata_model::index::ObjectEntry;
+        use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema};
+        let guid = "216e0434-4ec5-4d1b-8e60-643d982d5fd9";
+        let base = "c8ee53eb-ddd9-5acd-a07e-0ef94fdf6a50";
+        for (profile, manual, linked) in [
+            (ProfileId::V8_3_27, false, false),
+            (ProfileId::V8_5_1, false, false),
+            (ProfileId::V8_5_4, false, false),
+            (ProfileId::V8_5_4, true, false),
+            (ProfileId::V8_3_27, false, true),
+            (ProfileId::V8_5_1, false, true),
+            (ProfileId::V8_5_4, true, true),
+        ] {
+            let version = profile.xml_version();
+            let mut context = DescriptorContext::standalone(version);
+            let (control, value, expected) = if linked {
+                let name = "DocumentNumerator.Shared";
+                let id = "c81322d2-e931-5e1e-bb1d-35044b4fdc47";
+                context.index.objects.insert(
+                    name.into(),
+                    ObjectEntry {
+                        kind: "DocumentNumerator".into(),
+                        name: "Shared".into(),
+                        uuid: id.into(),
+                        full_name: name.into(),
+                        path: "DocumentNumerators/Shared.xml".into(),
+                    },
+                );
+                context.index.objects_by_uuid.insert(id.into(), name.into());
+                (
+                    "",
+                    format!("<Numerator>{name}</Numerator>"),
+                    format!("{id},1,9"),
+                )
+            } else {
+                (
+                    "<xr:PropertyState><xr:Property>NumberLength</xr:Property><xr:State>Extended</xr:State></xr:PropertyState>",
+                    "<Numerator/><NumberLength>12</NumberLength>".to_owned(),
+                    "00000000-0000-0000-0000-000000000000,1,12".to_owned(),
+                )
+            };
+            let types: String = ResolvedSchema::resolve_cached(ObjectKind::Document, profile)
+                .produced_types
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| {
+                    format!(
+                        r#"<xr:GeneratedType name="{}.Example" category="{}">
+                        <xr:TypeId>30000000-0000-4000-8000-{i:012}</xr:TypeId>
+                        <xr:ValueId>40000000-0000-4000-8000-{i:012}</xr:ValueId>
+                    </xr:GeneratedType>"#,
+                        ty.designer_type_prefix, ty.category,
+                    )
+                })
+                .collect();
+            let state = if manual {
+                "<xr:PropertyState><xr:Property>Numerator</xr:Property><xr:State>CheckedManual</xr:State></xr:PropertyState>"
+            } else {
+                ""
+            };
+            let xml = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="{version}">
+                <Document uuid="fe87cad8-b9d5-5f0e-8253-3117ee178bd8">
+                <InternalInfo>{types}{state}{control}</InternalInfo>
+                <Properties><ObjectBelonging>Adopted</ObjectBelonging>
+                <Name>Example</Name><Comment/><ExtendedConfigurationObject>{base}</ExtendedConfigurationObject>
+                {value}<RegisterRecords/>
+                </Properties><ChildObjects/></Document></MetaDataObject>"#
+            );
+            let bytes = compile_descriptor(
+                "Document",
+                Path::new("Documents/Example.xml"),
+                xml.as_bytes(),
+                &context,
+            )?;
+            let row = std::str::from_utf8(&bytes)?.replace("\r\n", "");
+            assert!(row.contains(&format!(",{guid},2,")), "{row}");
+            let tail = if manual {
+                format!("{base},0,1,{guid},3")
+            } else if version == "2.22" {
+                format!("{base},0,0,3")
+            } else {
+                format!("{base},0")
+            };
+            assert!(row.contains(&format!("{tail}}}}},{expected},")), "{row}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn adopted_notify_length_properties_compile_to_state_four() -> Result<()> {
         const ID: &str = "ec474baa-f0cd-5632-89fa-f3f111593568";
         use ibcmd_format_schema::extension_properties::guid_for;
