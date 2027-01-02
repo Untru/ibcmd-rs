@@ -36,7 +36,7 @@ use serde_json::Value;
 
 use crate::common;
 
-const HEAD: &str = concat!(
+pub(crate) const HEAD: &str = concat!(
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
     "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" ",
     "xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" ",
@@ -193,7 +193,7 @@ fn read_archive_entry_text(archive_path: &Path, entry_name: &str) -> String {
     String::from_utf8(entry.unpacked_payload().to_vec()).unwrap()
 }
 
-fn minimal_config_xml(cfg_uuid: &str, name: &str, children_xml: &str) -> String {
+pub(crate) fn minimal_config_xml(cfg_uuid: &str, name: &str, children_xml: &str) -> String {
     format!(
         r#"{HEAD}
 	<Configuration uuid="{cfg_uuid}">
@@ -256,7 +256,7 @@ fn minimal_config_xml(cfg_uuid: &str, name: &str, children_xml: &str) -> String 
     )
 }
 
-fn minimal_language_xml(uuid: &str) -> String {
+pub(crate) fn minimal_language_xml(uuid: &str) -> String {
     format!(
         r#"{HEAD}
 	<Language uuid="{uuid}">
