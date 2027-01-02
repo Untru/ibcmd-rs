@@ -53,12 +53,11 @@ use ibcmd_restructure::brace_list;
 /// The border and line record's constant member.
 const LINE_RECORD_UUID: &str = "e45c0cd8-a878-4bcb-8e1a-af934481e1cc";
 
+pub(super) const FLOWCHART_XML: &str = "Flowchart.xml";
+
 /// `Ext/Flowchart.xml` next to the business process's XML.
 pub fn flowchart_path(owner_xml: &Path) -> PathBuf {
-    owner_xml
-        .with_extension("")
-        .join("Ext")
-        .join("Flowchart.xml")
+    owner_xml.with_extension("").join("Ext").join(FLOWCHART_XML)
 }
 
 /// The `<uuid>.7` row, `None` when the process has no `Ext/Flowchart.xml`.

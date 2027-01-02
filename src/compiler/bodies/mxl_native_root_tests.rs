@@ -178,10 +178,16 @@ mod tests {
 {0},0,0,0,1,0,0,0}"#;
 
     #[test]
-    fn writes_the_row_the_platform_stored_and_reads_it_back() {
+    fn fresh_and_stored_language_flags_read_back_to_the_same_xml() {
         let xml = format!("\u{feff}{}", crlf(REPORT_XML));
         let body = write_native_moxel_body(xml.as_bytes(), None).unwrap();
-        assert_eq!(body, crlf(REPORT_BODY));
+        // Fresh import clears the unpublished flag, but an existing sheet
+        // can still carry it. Every other byte must match the stored row.
+        let stored = crlf(REPORT_BODY);
+        let fresh = stored.replacen(r#"{"ru","ru",1,1,"#, r#"{"ru","ru",0,1,"#, 1);
+        assert_ne!(stored, fresh);
+        assert_eq!(body, fresh);
+        assert_eq!(read_back(&stored), xml);
         assert_eq!(read_back(&body), xml);
     }
 

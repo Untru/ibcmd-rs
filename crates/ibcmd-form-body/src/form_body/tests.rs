@@ -27748,6 +27748,16 @@ fn revision_ten_check_box_option_block_names_its_check_box_type() {
     assert_eq!(item.tag, "CheckBoxField");
     assert_eq!(item.name, "СтандартныйСчетФактура");
     assert_eq!(item.check_box_type, Some("Tumbler"));
+    assert!(
+        item.measured
+            .contains(&("ItemTitleHeight", measured_slots::Value::Required))
+    );
+    assert!(
+        !item
+            .measured
+            .iter()
+            .any(|(key, _)| *key == "PropertyBag.Revision")
+    );
 }
 
 /// `LocationInCommandBar` at the coordinate revision `29` keeps it in.

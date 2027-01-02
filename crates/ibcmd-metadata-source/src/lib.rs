@@ -39,6 +39,11 @@ pub trait MetadataSource: std::fmt::Debug + Send + Sync {
     /// source holds them in memory, else read for the caller.
     fn read_source(&self, path: &Path) -> std::io::Result<SourceBytes>;
 
+    /// The root XML shared by configuration consumers in a build.
+    fn configuration_xml(&self) -> std::io::Result<SourceBytes> {
+        self.read_source(&self.source_root().join("Configuration.xml"))
+    }
+
     /// The uuid `Configuration.xml` declares for the configuration itself,
     /// or `None` when it cannot be read.
     fn configuration_uuid(&self) -> Option<String>;
@@ -154,6 +159,17 @@ impl SourceBytes {
     }
 }
 
+/// Inputs shared by fresh list and report writers. A missing child list
+/// disables common field ranking without hiding the script variant.
+#[derive(Debug)]
+pub struct FormConfiguration {
+    pub script_variant: String,
+    pub common_attributes: Option<Vec<String>>,
+}
+
+/// Common attribute names indexed by main table.
+pub type CommonFields = BTreeMap<String, Vec<String>>;
+
 /// What resolving names reads more than once, kept for the life of the
 /// source context: the class and uuid of a metadata file, and the commands an
 /// owner declares.
@@ -164,8 +180,11 @@ pub struct InterfaceResolutionMemo {
     /// The commands an owner's file declares, name -> uuid, by path; `None`
     /// when it cannot be read.
     pub commands: BTreeMap<PathBuf, Option<Arc<BTreeMap<String, String>>>>,
+    /// Ordinary configuration facts, absent for extensions or unreadable XML.
+    pub form_configuration: Arc<std::sync::OnceLock<Option<Arc<FormConfiguration>>>>,
     /// Explicit common fields available to automatic lists, by main table.
-    pub list_common_fields: Option<BTreeMap<String, Vec<String>>>,
+    /// A completed lookup with no index also belongs to the source snapshot.
+    pub list_common_fields: Arc<std::sync::OnceLock<Option<CommonFields>>>,
 }
 
 /// What a readable reference names in the source tree.

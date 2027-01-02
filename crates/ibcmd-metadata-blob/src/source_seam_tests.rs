@@ -131,6 +131,17 @@ fn the_context_answers_through_the_trait_as_through_its_own_methods() {
     };
     assert_eq!(left, right);
     assert_eq!(left, fs::read(&configuration).unwrap());
+
+    // The build's root consumers and cloned contexts share one read.
+    let (Ok(SourceBytes::Shared(first)), Ok(SourceBytes::Shared(second))) = (
+        source.configuration_xml(),
+        context.clone().configuration_xml(),
+    ) else {
+        panic!("expected shared configuration XML");
+    };
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(*first, left);
+
     let missing = tree.path("Нет.xml");
     let (Err(left), Err(right)) = (
         source.read_source(&missing),

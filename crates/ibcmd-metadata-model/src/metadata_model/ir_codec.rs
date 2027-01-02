@@ -330,8 +330,9 @@ fn encode_db_row(
     resolver: &dyn RefResolver,
 ) -> Result<Brace> {
     let spec = db_wire_spec(codec.object_kind()).expect("registered DB descriptor");
-    // Revision 56 omits TypeReductionMode. The measured legacy catalogs
-    // with Owner.TransformValues use revision 57 and revision-14 bags.
+    // Import and save on 8.3.27.2214 in Version8_3_20 and Version8_3_24
+    // store even Owner's default Deny explicitly (row 57, bag 14).
+    // Row 56 has no TypeReductionMode member.
     let mut storage = compat;
     if !compat.is_modern()
         && object.kind == ObjectKind::Catalog
@@ -350,15 +351,15 @@ fn encode_db_row(
             let code = ibcmd_format_schema::basic_feature::TYPE_REDUCTION_MODE_VALUES
                 .from_xml(Some(mode))
                 .and_then(|entry| entry.brace.parse::<i64>().ok());
-            if Some(mode) == ibcmd_format_schema::basic_feature::TYPE_REDUCTION_DENY.xml
-                && code == default
-            {
+            let Some(code) = code else {
                 bail!(
-                    "Catalog.StandardAttribute.{}.TypeReductionMode Deny: unverified legacy storage revision",
+                    "Catalog.StandardAttribute.{}.TypeReductionMode {mode}: unknown value",
                     attribute.name
                 );
-            }
-            if code.is_none() || code != default {
+            };
+            if Some(mode) == ibcmd_format_schema::basic_feature::TYPE_REDUCTION_DENY.xml
+                || Some(code) != default
+            {
                 storage = DbWriteCompat::Modern8_3_27;
             }
         }
@@ -1409,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_owner_keeps_an_explicit_nondefault_type_reduction() -> Result<()> {
+    fn catalog_owner_stores_all_explicit_reduction_modes_in_revision_57() -> Result<()> {
         use ibcmd_ir::xml_codec::XmlNode;
         let resolver = MapResolver::default();
         let uuid = "11111111-0000-4000-8000-000000000001";
@@ -1426,7 +1427,7 @@ mod tests {
                 let id = |n: usize| format!("33333333-0000-4000-8000-{n:012}");
                 object.set_generated_type(ty.category, id(2 * i), id(2 * i + 1));
             }
-            for mode in ["TransformValues", "Deny"] {
+            for mode in ["TransformValues", "DeleteData", "Deny", "Unknown"] {
                 let node = XmlNode {
                     local: "StandardAttributes".into(),
                     children: vec![XmlNode {
@@ -1463,10 +1464,11 @@ mod tests {
                     DbWriteCompat::Legacy8_3_24,
                     &resolver,
                 );
-                if mode == "Deny" {
+                if mode == "Unknown" {
                     let message = row.unwrap_err().to_string();
                     assert!(
-                        message.contains("Catalog.StandardAttribute.Owner.TypeReductionMode Deny"),
+                        message
+                            .contains("Catalog.StandardAttribute.Owner.TypeReductionMode Unknown"),
                         "{message}"
                     );
                     continue;

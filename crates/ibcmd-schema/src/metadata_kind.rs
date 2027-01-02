@@ -6,6 +6,8 @@
 
 /// Directory for separately stored object bodies.
 pub const BODY_DIRECTORY: &str = "Ext";
+/// XML body of a managed form under the object body directory.
+pub const MANAGED_FORM_BODY: &str = "Form.xml";
 
 /// Is this file a metadata object's own XML (not a body under `Ext`)?
 pub fn is_descriptor_xml(relative: &str) -> bool {

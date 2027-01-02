@@ -74,16 +74,36 @@ pub const DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE: &str = "cfg:DynamicList";
 pub mod appearance {
     pub const ATTRIBUTE: &str = "Attribute";
     pub const SECTION: &str = "TabularSection";
-    pub const FILTER: &[u8] = b"dcsset:filter";
-    pub const FIELD: &[u8] = b"dcscor:Field";
-    pub const VALUE: &[u8] = b"dcsset:value";
+    pub const FORM_NS: &[u8] = b"http://v8.1c.ru/8.3/xcf/logform";
+    pub const DCS_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/core";
+    pub const DCS_SETTINGS_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/settings";
+    pub const DATA_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data/core";
+    pub const DATA_UI_NS: &[u8] = b"http://v8.1c.ru/8.1/data/ui";
+    pub const XSI_NS: &[u8] = b"http://www.w3.org/2001/XMLSchema-instance";
+    pub const XS_NS: &[u8] = b"http://www.w3.org/2001/XMLSchema";
+    pub const TYPE: &[u8] = b"type";
+    pub const NIL: &[u8] = b"nil";
+    pub const SECTION_NAME: &[u8] = b"ConditionalAppearance";
+    pub const FILTER_NAME: &[u8] = b"filter";
+    pub const VALUE_NAME: &[u8] = b"value";
+    pub const LEFT: &[u8] = b"left";
+    pub const RIGHT: &[u8] = b"right";
+
+    pub fn field_type(ns: &[u8], local: &[u8]) -> Option<bool> {
+        match (ns, local) {
+            (DCS_CORE_NS, b"Field") => Some(true),
+            (DCS_CORE_NS, b"DesignTimeValue")
+            | (XS_NS, b"boolean" | b"string" | b"decimal")
+            | (DATA_UI_NS, b"Color" | b"Font" | b"HorizontalAlign")
+            | (DATA_CORE_NS, b"LocalStringType" | b"StandardBeginningDate" | b"ValueListType") => {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
 
     pub fn register_field(tag: &str) -> bool {
         matches!(tag, "Dimension" | "Resource")
-    }
-
-    pub fn filter_operand(name: &[u8]) -> bool {
-        matches!(name, b"dcsset:left" | b"dcsset:right")
     }
 }
 
@@ -5296,12 +5316,15 @@ impl FormFieldSchema {
             || matches!(
                 (wrapper, tag, revision, options.len()),
                 ("37", "InputField", "32", 62)
+                    | ("37", "CheckBoxField", "10", 12)
                     | ("37", "SpreadSheetDocumentField", "12", 31)
                     | ("37", "GanttChartField", "1", 11)
                     | ("37", "GanttChartField", "2", 12)
                     | ("22", "UsualGroup", "28", 28)
                     | ("22", "Page", "17", 18)
                     | ("22", "Pages", "3", 5)
+                    | ("22", "AutoCommandBar", "1", 4)
+                    | ("12", "PictureDecoration", "2", 11)
                     | ("12", "PictureDecoration", "3", 12)
                     | (
                         "5",
@@ -7584,6 +7607,7 @@ impl FormRootPropertyBagSchema {
         FormRootItemReferenceSchema::CUSTOM_SETTINGS_FOLDER_KEY,
         "28",
     ];
+    pub const MAIN_REPORT_FORM: &'static str = "Main";
     pub const REPORT_OBJECT_TYPE: &'static str = "cfg:ReportObject";
     pub const REPORT_RESULT_KEY: &'static str = "5";
     pub const REPORT_DETAILS_DATA_KEY: &'static str = "6";
@@ -10170,6 +10194,28 @@ pub fn form_table_counted_property_bag_bounds(fields: &[&str]) -> Option<(usize,
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct FormTableSchema;
 
+/// Publication order on both sides of a table's extended tooltip.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub enum FormTableChild {
+    ContextMenu,
+    AutoCommandBar,
+    Addition,
+    Regular,
+}
+
+impl FormTableChild {
+    pub fn of(tag: &str) -> Self {
+        match tag {
+            "ContextMenu" => Self::ContextMenu,
+            FormNestedAutoCommandBarSchema::XML_TAG => Self::AutoCommandBar,
+            "SearchStringAddition" | "ViewStatusAddition" | "SearchControlAddition" => {
+                Self::Addition
+            }
+            _ => Self::Regular,
+        }
+    }
+}
+
 /// Short wrapper-55 patch templates end with a counted patch bag directly
 /// after the command/event markers. Full records instead have the complete
 /// appearance run, a different bag and a fixed suffix. The keys overlap.
@@ -10741,6 +10787,7 @@ impl FormTableSchema {
     }
 
     pub const XML_TAG: &str = "Table";
+    pub const ZERO_ID: &str = "0";
 
     pub fn empty_picture_binding(raw: &str) -> bool {
         raw.trim() == "{0}"
@@ -12940,8 +12987,14 @@ pub mod automatic_list {
         }
     }
 
-    pub fn independent_separator(separation: &str, usage: &str) -> bool {
-        separation == "Separate" && usage == "Independently"
+    /// Only the independent automatic separator is absent from the search.
+    pub fn automatic_separator(auto: &str, separation: &str, usage: &str) -> Option<bool> {
+        match (auto, separation, usage) {
+            ("Use", "Separate", "Independently") => Some(true),
+            ("DontUse", "DontUse", "Independently")
+            | ("DontUse", "Separate", "IndependentlyAndSimultaneously") => Some(false),
+            _ => None,
+        }
     }
 }
 

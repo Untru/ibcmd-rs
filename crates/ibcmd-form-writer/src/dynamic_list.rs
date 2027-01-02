@@ -374,7 +374,7 @@ impl FieldMap {
     }
 
     /// The field-map block of the bag.
-    pub(crate) fn pairs(&self, required: &[String]) -> Vec<(String, String)> {
+    pub(crate) fn pairs(&self, required: &[String], fresh: bool) -> Vec<(String, String)> {
         let mut pairs = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
             pairs.push((
@@ -402,7 +402,7 @@ impl FieldMap {
         }
         pairs.push((
             "FieldsMapSecondaryNamesLoaded".to_string(),
-            format!("{{\"B\",{}}}", u8::from(!self.entries.is_empty())),
+            format!("{{\"B\",{}}}", u8::from(!fresh || !self.entries.is_empty())),
         ));
         let mut required = required.to_vec();
         required.sort_by_key(|id| id.parse::<i64>().unwrap_or(i64::MAX));
@@ -1122,7 +1122,8 @@ pub(crate) mod automatic {
         parse_form_dynamic_list_query_selection_diagnostic,
     };
     use ibcmd_form_schema::automatic_list as schema;
-    use ibcmd_metadata_source::MetadataSource;
+    use ibcmd_metadata_source::{FormConfiguration, MetadataSource};
+    use std::sync::Arc;
 
     use super::{
         CATALOG, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, XmlChildren, direct_children, element,
@@ -1153,12 +1154,12 @@ pub(crate) mod automatic {
         if scalar(&props, "Name")? != name {
             return None;
         }
-        if schema::explicit_use(&scalar(&props, "AutoUse")?)? {
-            return schema::independent_separator(
-                &scalar(&props, "DataSeparation")?,
-                &scalar(&props, "SeparatedDataUse")?,
-            )
-            .then_some(());
+        if schema::automatic_separator(
+            &scalar(&props, "AutoUse")?,
+            &scalar(&props, "DataSeparation")?,
+            &scalar(&props, "SeparatedDataUse")?,
+        )? {
+            return Some(());
         }
         for (tag, raw) in children(&props, "Content")? {
             if tag != schema::CONTENT_ITEM {
@@ -1175,26 +1176,54 @@ pub(crate) mod automatic {
         Some(())
     }
 
-    fn read_common_fields(source: &dyn MetadataSource) -> Option<BTreeMap<String, Vec<String>>> {
-        let root = source.source_root();
-        let xml = source.read_source(&root.join("Configuration.xml")).ok()?;
+    fn read_configuration(source: &dyn MetadataSource) -> Option<Arc<FormConfiguration>> {
+        let xml = source.configuration_xml().ok()?;
         let configuration = object(std::str::from_utf8(&xml).ok()?, "Configuration")?;
         let props = children(&configuration, "Properties")?;
-        if scalar(&props, "ScriptVariant")? != schema::RUSSIAN_SCRIPT {
+        // An extension's UUID cannot stand in for the base UUID in form URNs.
+        if element(&props, "ConfigurationExtensionPurpose").is_some()
+            || element(&props, "ObjectBelonging").is_some()
+        {
+            return None;
+        }
+        let script_variant = scalar(&props, "ScriptVariant")?;
+        let common_attributes = children(&configuration, "ChildObjects").map(|items| {
+            items
+                .into_iter()
+                .filter(|(tag, _)| tag == schema::COMMON_ATTRIBUTE)
+                .map(|(_, raw)| text_of(&raw))
+                .collect()
+        });
+        Some(Arc::new(FormConfiguration {
+            script_variant,
+            common_attributes,
+        }))
+    }
+
+    pub(crate) fn configuration(source: &dyn MetadataSource) -> Option<Arc<FormConfiguration>> {
+        let memo = source
+            .interface_memo()
+            .lock()
+            .ok()?
+            .form_configuration
+            .clone();
+        memo.get_or_init(|| read_configuration(source)).clone()
+    }
+
+    fn read_common_fields(source: &dyn MetadataSource) -> Option<BTreeMap<String, Vec<String>>> {
+        let root = source.source_root();
+        let config = configuration(source)?;
+        if config.script_variant != schema::RUSSIAN_SCRIPT {
             return None;
         }
         let mut fields = BTreeMap::new();
-        for (tag, raw) in children(&configuration, "ChildObjects")? {
-            if tag != schema::COMMON_ATTRIBUTE {
-                continue;
-            }
-            let name = text_of(&raw);
-            if !identifier(&name) {
+        for name in config.common_attributes.as_ref()? {
+            if !identifier(name) {
                 return None;
             }
             let path = root.join("CommonAttributes").join(format!("{name}.xml"));
             let xml = source.read_source(&path).ok()?;
-            common_fields(std::str::from_utf8(&xml).ok()?, &name, &mut fields)?;
+            common_fields(std::str::from_utf8(&xml).ok()?, name, &mut fields)?;
         }
         Some(fields)
     }
@@ -1204,14 +1233,16 @@ pub(crate) mod automatic {
         table: &str,
         fields: &mut BTreeSet<String>,
     ) -> Option<()> {
-        let memo = source.interface_memo();
-        // Read the tree outside the lock. Other form writers share this memo.
-        if memo.lock().ok()?.list_common_fields.is_none() {
-            let index = read_common_fields(source)?;
-            memo.lock().ok()?.list_common_fields.get_or_insert(index);
-        }
-        let cache = memo.lock().ok()?;
-        if let Some(names) = cache.list_common_fields.as_ref()?.get(table) {
+        // Release the shared memo lock before reading metadata. Concurrent
+        // writers await the same initialization, including a refusal.
+        let memo = source
+            .interface_memo()
+            .lock()
+            .ok()?
+            .list_common_fields
+            .clone();
+        let index = memo.get_or_init(|| read_common_fields(source)).as_ref()?;
+        if let Some(names) = index.get(table) {
             fields.extend(names.iter().cloned());
         }
         Some(())
@@ -1398,6 +1429,9 @@ pub(crate) mod automatic {
         let manual = scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?;
         let table = scalar(&settings, "MainTable").unwrap_or_default();
         let query = if manual {
+            if configuration(source)?.script_variant != schema::RUSSIAN_SCRIPT {
+                return None;
+            }
             let text = scalar(&settings, "QueryText")?;
             let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
             if query.sources().len() != 1 {
@@ -1452,7 +1486,8 @@ pub(crate) mod available {
     use ibcmd_metadata_source::MetadataSource;
 
     use super::automatic::{
-        children, extend_common_fields, identifier, object, table_fields, table_fields_for_search,
+        children, configuration, extend_common_fields, identifier, object, table_fields,
+        table_fields_for_search,
     };
     use super::{
         CATALOG, DEFAULT_PICTURE, DELETION_MARK, DOCUMENT, FOLDER_HIERARCHY, FieldMap, ListPath,
@@ -1761,6 +1796,9 @@ pub(crate) mod available {
     ) -> Option<FieldMap> {
         let settings = direct_children(settings_inner(form, attribute).ok()?).ok()?;
         let manual = scalar(&settings, "ManualQuery")?.parse::<bool>().ok()?;
+        if manual && configuration(source)?.script_variant != schema::RUSSIAN_SCRIPT {
+            return None;
+        }
         if scalar(&settings, "AutoFillAvailableFields")
             .is_some_and(|flag| flag.parse::<bool>() != Ok(true))
         {
@@ -2156,6 +2194,7 @@ pub(crate) fn dynamic_list_bag(
     attribute: &str,
     map: &FieldMap,
     required: &[String],
+    fresh: bool,
     configuration: &ListConfiguration<'_>,
 ) -> Result<String> {
     let inner = settings_inner(form, attribute)?;
@@ -2208,7 +2247,7 @@ pub(crate) fn dynamic_list_bag(
     let manual_query =
         scalar("ManualQuery").ok_or_else(|| anyhow!("a dynamic list names no <ManualQuery>"))?;
     pairs.push(("ManualQuery".into(), boolean(manual_query == "true")));
-    pairs.extend(map.pairs(required));
+    pairs.extend(map.pairs(required, fresh));
     pairs.push((
         "AutoSaveUserSettings".into(),
         boolean(scalar("AutoSaveUserSettings").as_deref() != Some("false")),
@@ -2567,10 +2606,17 @@ mod tests {
     </Settings>
 </Attribute>"#;
         assert!(
-            dynamic_list_bag(form, "List", &FieldMap::default(), &[], &configuration)
-                .unwrap_err()
-                .to_string()
-                .contains("UnsupportedKey")
+            dynamic_list_bag(
+                form,
+                "List",
+                &FieldMap::default(),
+                &[],
+                false,
+                &configuration,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("UnsupportedKey")
         );
         let mut settings = crate::FormXmlDynamicListSettings {
             main_table: Some("Catalog.Sample".into()),
@@ -2669,7 +2715,7 @@ mod tests {
         assert_eq!(twin_of(&map, "Ref"), None);
         assert_eq!(twin_of(&map, "DeletionMark"), None);
         assert_eq!(twin_of(&map, "Code"), Some("Код"));
-        let pairs = map.pairs(&[]);
+        let pairs = map.pairs(&[], true);
         let secondary = pairs
             .iter()
             .filter(|(key, _)| key.starts_with("FieldsMapItemSecondaryName"))

@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
 fn empty_map_has_no_loaded_secondary_names() {
-    let pairs = FieldMap::default().pairs(&[]);
+    let map = FieldMap::default();
+    assert_eq!(map.pairs(&[], false)[0].1, r#"{"B",1}"#);
+    let pairs = map.pairs(&[], true);
     assert_eq!(
         pairs,
         [(
@@ -88,11 +90,19 @@ fn register_and_common_fields_require_their_own_declarations() {
     assert!(table_fields(&bound, "InformationRegister", "Rates").is_none());
 
     let attr = "<MetaDataObject><CommonAttribute><Properties><Name>Region</Name>\
-        <AutoUse>DontUse</AutoUse><Content><xr:Item><xr:Metadata>InformationRegister.Rates\
+        <AutoUse>DontUse</AutoUse><DataSeparation>DontUse</DataSeparation>\
+        <SeparatedDataUse>Independently</SeparatedDataUse><Content><xr:Item><xr:Metadata>InformationRegister.Rates\
         </xr:Metadata><xr:Use>Use</xr:Use></xr:Item></Content>\
         </Properties></CommonAttribute></MetaDataObject>";
     let mut index = BTreeMap::new();
     common_fields(attr, "Region", &mut index).unwrap();
+    assert_eq!(index["InformationRegister.Rates"], ["Region"]);
+    let separated = attr.replace("DataSeparation>DontUse", "DataSeparation>Separate");
+    assert!(common_fields(&separated, "Region", &mut index).is_none());
+    let explicit = separated.replace("Independently", "IndependentlyAndSimultaneously");
+    common_fields(&explicit, "Region", &mut BTreeMap::new()).unwrap();
+    let automatic = separated.replace("AutoUse>DontUse", "AutoUse>Use");
+    common_fields(&automatic, "Region", &mut index).unwrap();
     assert_eq!(index["InformationRegister.Rates"], ["Region"]);
     assert!(common_fields(&attr.replace("DontUse", "Unknown"), "Region", &mut index).is_none());
 }
