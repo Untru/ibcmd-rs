@@ -1679,6 +1679,8 @@ fn unknown_main_configuration_preparation_refuses_extension_publication() {
         !result.status.success(),
         "an unmeasured prepared main configuration was ignored"
     );
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("finish or repeat the main apply"), "{error}");
     assert!(!output.exists());
     assert_eq!(fs::read(path).unwrap(), before);
 }
