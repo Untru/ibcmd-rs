@@ -316,6 +316,30 @@ fn plan_published(
         root.is_unsigned(),
         "selected import of a signed configuration generation is not modeled"
     );
+    if partial {
+        let configuration = crate::metadata_model::brace::parse_row(
+            &ibcmd_restructure::configuration_service::inflate_complete_row(
+                &published[&root.configuration_uuid],
+            )?,
+        )?;
+        let flags = snapshot::constant_flags(&configuration, &published)?;
+        return ibcmd_form_writer::with_container_settings(
+            move || flags.clone(),
+            false,
+            || plan_members(platform, file, source, published, names),
+        );
+    }
+    plan_members(platform, file, source, published, names)
+}
+
+fn plan_members(
+    platform: crate::platform::PlatformSpec,
+    file: bool,
+    source: &SelectedSource,
+    published: BTreeMap<String, Arc<Vec<u8>>>,
+    names: BTreeSet<String>,
+) -> Result<Stage> {
+    let partial = file && source.partial;
     let active_version = ibcmd_restructure::configuration_service::parse_version_plain(
         &ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?,
     )?;

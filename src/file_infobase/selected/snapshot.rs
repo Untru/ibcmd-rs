@@ -83,3 +83,26 @@ pub(super) fn context(
     );
     MetadataSourceContext::with_partial_descriptors(Arc::new(snapshot))
 }
+
+pub(super) fn constant_flags(
+    configuration: &crate::metadata_model::brace::Brace,
+    published: &BTreeMap<String, Arc<Vec<u8>>>,
+) -> Result<Vec<String>> {
+    let mut flags = Vec::new();
+    for (kind, id) in crate::metadata_model::export::configuration_objects(configuration)? {
+        if kind != "Constant" {
+            continue;
+        }
+        let row = published
+            .get(&id)
+            .with_context(|| format!("missing stored Constant {id}"))?;
+        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(row)?;
+        if crate::mssql_dump::constant_row_always_used(std::str::from_utf8(&plain)?, &id)
+            .with_context(|| format!("cannot read UseAlways for stored Constant {id}"))?
+        {
+            flags.push(id);
+        }
+    }
+    flags.sort();
+    Ok(flags)
+}
