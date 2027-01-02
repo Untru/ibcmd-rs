@@ -30,7 +30,20 @@ pub(super) fn template_layout(
     Ok(platform.form_layout())
 }
 
-pub(super) fn template_kind(xml: &[u8]) -> Result<TemplateKind> {
+pub(super) fn existing_scalar_route(
+    platform: crate::platform::PlatformSpec,
+    xml: &[u8],
+) -> Result<bool> {
+    Ok(matches!(
+        template_kind(xml)?,
+        TemplateKind::TextDocument | TemplateKind::BinaryData
+    ) && matches!(
+        platform.display(),
+        "8.3.27.2214" | "8.5.1.1150" | "8.5.1.1529"
+    ))
+}
+
+fn template_kind(xml: &[u8]) -> Result<TemplateKind> {
     let doc = crate::metadata_model::xml::MetadataXml::parse(xml)?;
     let name = doc
         .object()?
@@ -359,7 +372,21 @@ impl Assets<'_> {
         let source = Some(self.context);
         let blob = match kind {
             TemplateKind::TextDocument | TemplateKind::BinaryData => {
-                compile_scalar_source_template(kind, &bytes)?
+                let compiled = compile_scalar_source_template(kind, &bytes)?;
+                if owner.kind == COMMON_TEMPLATE_KIND {
+                    let typed = if kind == TemplateKind::TextDocument {
+                        ScalarTemplateKind::Text
+                    } else {
+                        ScalarTemplateKind::Binary
+                    };
+                    let previous = self
+                        .published
+                        .get(&key)
+                        .context("missing scalar CommonTemplate body")?;
+                    validate_retained_scalar_template_body(typed, suffix, previous)?;
+                    validate_retained_scalar_template_body(typed, suffix, &compiled)?;
+                }
+                compiled
             }
             TemplateKind::SpreadsheetDocument => {
                 let packed = compile_evidenced_template(

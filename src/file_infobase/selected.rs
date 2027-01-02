@@ -468,6 +468,11 @@ fn plan_members(
             // any unselected changes to that descriptor in the source tree.
             owner_delta.insert(id.clone(), original.as_ref().clone());
         }
+        // Older measured scalar stages have their own apply contract,
+        // including the text-only build. Keep that contract for those targets.
+        let common_body = partial
+            && kind == COMMON_TEMPLATE_KIND
+            && !partial::existing_scalar_route(platform, &xml)?;
         if let (Some(context), Some(shape), Some(retained)) = (&context, shape, retained) {
             let mut assets = partial::Assets {
                 source,
@@ -479,7 +484,22 @@ fn plan_members(
             };
             if matches!(kind.as_str(), "Form" | "CommonForm") {
                 assets.form(&owner, &xml)?;
-            } else if kind == "Template" {
+            } else if kind == "Template" || common_body {
+                if common_body {
+                    let suffix = crate::metadata_model::bodies_rows::body_row_suffix(&kind)
+                        .context("missing retained CommonTemplate suffix")?;
+                    let body = format!("{id}.{suffix}");
+                    for member in [&id, &body] {
+                        ensure!(
+                            active_versions
+                                .entries
+                                .get(member)
+                                .is_some_and(|stamp| uuid::Uuid::parse_str(stamp)
+                                    .is_ok_and(|value| !value.is_nil())),
+                            "partial CommonTemplate {path} has an unversioned member {member}"
+                        );
+                    }
+                }
                 assets.template(
                     &owner,
                     &xml,
@@ -497,8 +517,8 @@ fn plan_members(
                 assets.external(&owner)?;
             }
             if shape.0 == crate::metadata_model::root::ConfigurationShape::V68
-                && matches!(kind.as_str(), "Form" | "Template")
-                && source.version != InfobaseConfigSourceVersion::V2_20
+                && (matches!(kind.as_str(), "Form" | "Template") || common_body)
+                && matches!(platform.display(), "8.5.1.1621" | "8.5.4.2145")
             {
                 let blob = owner_delta.get_mut(&id).context("missing staged owner")?;
                 let original = crate::module_blob::inflate_raw(blob)?;
@@ -517,7 +537,7 @@ fn plan_members(
                 }
             }
         }
-        if owner.kind == COMMON_TEMPLATE_KIND {
+        if owner.kind == COMMON_TEMPLATE_KIND && !common_body {
             // A selected scalar body is not a selected descriptor edit.
             // Bind the type from the exact retained descriptor, rather than
             // accepting any file with a template-looking suffix.

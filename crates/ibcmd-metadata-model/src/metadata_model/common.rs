@@ -491,7 +491,7 @@ pub fn restamp_owned_descriptor(
 ) -> Result<()> {
     use ibcmd_format_schema::metadata_kind::form_wrapper_for_dialect;
     use ibcmd_ir::db_object_codec::{decode_form_descriptor_row, encode_form_record};
-    use ibcmd_schema::metadata_kind::{FORM_KIND, TEMPLATE_KIND};
+    use ibcmd_schema::metadata_kind::{COMMON_TEMPLATE_KIND, FORM_KIND, TEMPLATE_KIND};
 
     fn fields(row: &mut Brace) -> Result<&mut [Brace]> {
         Ok(row
@@ -502,6 +502,21 @@ pub fn restamp_owned_descriptor(
 
     let target = super::profile_for_version(version)?;
     match kind {
+        COMMON_TEMPLATE_KIND if target == ProfileId::V8_5_4 => {
+            let resolver = ibcmd_ir::ir::MapResolver::default();
+            let object = brace_codec::decode_common_template_row(row, target, &resolver)?;
+            let modern = brace_codec::encode_common_template_row(&object, target, &resolver)?;
+            if modern != *row {
+                let previous = brace_codec::decode_common_template_row(row, old, &resolver)?;
+                anyhow::ensure!(
+                    !previous.is_adopted()
+                        && brace_codec::encode_common_template_row(&previous, old, &resolver)?
+                            == *row,
+                    "unrepresented carried CommonTemplate fields"
+                );
+                *row = modern;
+            }
+        }
         TEMPLATE_KIND if target == ProfileId::V8_5_4 => {
             let object = brace_codec::decode_template_descriptor_row(row, target)?;
             let modern = brace_codec::encode_template_descriptor_row(&object, target)?;

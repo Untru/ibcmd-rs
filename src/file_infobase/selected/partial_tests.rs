@@ -921,6 +921,52 @@ fn graphical_template_uses_the_target_layout_despite_a_stale_configuration() -> 
 }
 
 #[test]
+fn partial_common_schema_rebuilds_the_stored_role_on_both_85_targets() -> Result<()> {
+    let root = fixture()?;
+    let descriptor = "CommonTemplates/Shared.xml";
+    let body = "CommonTemplates/Shared/Ext/Template.xml";
+    let id = "80366ff3-9f21-40c0-baca-ae1fb560bef0";
+    let sample =
+        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
+    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
+    edit(
+        &root,
+        "Configuration.xml",
+        "</ChildObjects>",
+        "<CommonTemplate>Shared</CommonTemplate></ChildObjects>",
+    )?;
+    fs::create_dir_all(root.join(body).parent().unwrap())?;
+    fs::write(
+        root.join(descriptor),
+        sample
+            .replace(&old, id)
+            .replace("MainSchema", "Shared")
+            .replace("<Template ", "<CommonTemplate ")
+            .replace("</Template>", "</CommonTemplate>"),
+    )?;
+    fs::copy(root.join(SCHEMA), root.join(body))?;
+    let before = compile(&root)?;
+    let key = format!("{id}.0");
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let target = crate::platform::parse(build)?;
+        let files = partial::export_before(&before, target.xml_version())?;
+        for path in [descriptor, body] {
+            fs::write(root.join(path), files[path].as_slice())?;
+        }
+        edit(&root, body, "web:Red", "web:Blue")?;
+        let stage = partial_on(&root, &[body], &before, target)?;
+        let row = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == key)
+            .context("missing shared template")?;
+        let plain = crate::module_blob::inflate_raw(&row.binary)?;
+        assert!(String::from_utf8_lossy(&plain).contains(ibcmd_1c_text::PALETTE_COLORS_NS));
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_85_schema_rewrites_a_carried_template_without_a_source_palette() -> Result<()> {
     let root = fixture()?;
     let before = compile(&root)?;
