@@ -4439,10 +4439,12 @@ fn stage_source_objects_patch(
         // names them all (see `patch_refusal`).
         let mut failures = Vec::new();
         let prepare_started = std::time::Instant::now();
-        let forms = delta.as_ref().map_or_else(
+        let verify = verify_sparse_patch || stage_guard::wanted(args.verify);
+        let mut forms = delta.as_ref().map_or_else(
             || FormImports::new(&args.source_root),
             |delta| delta.form_imports(&args.source_root, &manifest),
         );
+        forms.staged_readback = verify.then(Default::default);
         let mut metadata_objects = parallel::install(|| {
             metadata_xmls
                 .par_iter()
@@ -4673,7 +4675,7 @@ fn stage_source_objects_patch(
                     .flat_map(|o| &o.body_rows)
                     .any(|row| row.path == args.source_root.join(path))
         });
-        let verification = if verify_sparse_patch || stage_guard::wanted(args.verify) {
+        let verification = if let Some(stored_forms) = forms.staged_readback {
             let staged = bulk_stage_rows(
                 &metadata_objects,
                 &common_modules,
@@ -4694,6 +4696,7 @@ fn stage_source_objects_patch(
                     original,
                     &staged,
                     (&additions.deleted_names, &plan.added),
+                    stored_forms.into_inner().unwrap(),
                 )
             });
             match verified {
@@ -7702,10 +7705,25 @@ fn prepare_form_body_row(
         Some(&form_item_assets_root),
     )
     .with_context(|| format!("{}: {refusal:#}", failure()))?;
-    eprintln!(
-        "warning: {}: retained stored layout: {refusal:#}",
-        form_path.display()
-    );
+    let mut detail = format!("retained stored layout: {refusal:#}");
+    if !imports.is_some_and(|forms| forms.staged_readback.is_some()) {
+        let actual = crate::mssql_dump::extract_import_form_xml(
+            &packed.blob,
+            ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml),
+        )
+        .with_context(|| format!("{}: {detail}", failure()))?;
+        let differences = ibcmd_form_writer::form_readback_differences(&form_xml, &actual)
+            .with_context(|| format!("{}: {detail}", failure()))?;
+        if !differences.is_empty() {
+            detail.push_str(" -- Form.xml differs on readback: ");
+            detail.push_str(&differences.join(", "));
+        }
+    }
+    if let Some(forms) = imports {
+        forms.record_compatibility(&form_path, &detail);
+    } else {
+        eprintln!("warning: {}: {detail}", form_path.display());
+    }
     stage(form_path, packed.blob)
 }
 

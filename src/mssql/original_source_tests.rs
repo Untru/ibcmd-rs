@@ -308,6 +308,15 @@ fn stage_field(
     stored: &[u8],
     source: Option<&MetadataSourceContext>,
 ) -> Result<Vec<u8>> {
+    stage_field_with_warnings(fixture, stored, source, None)
+}
+
+fn stage_field_with_warnings(
+    fixture: &Fixture,
+    stored: &[u8],
+    source: Option<&MetadataSourceContext>,
+    forms: Option<&FormImports>,
+) -> Result<Vec<u8>> {
     let metadata = fixture.0.join("CommonForms/Item.xml");
     let descriptor = fs::read(&metadata)?;
     let properties = parse_simple_metadata_xml_properties(&descriptor)?;
@@ -321,7 +330,7 @@ fn stage_field(
             &properties,
             source,
             &mssql_compile_axes_from_metadata_xml(&descriptor)?,
-            None,
+            forms.map(FormWarnings::Patch),
         )?;
         Ok(rows.remove(0).blob)
     })
@@ -436,6 +445,55 @@ fn missing_input_survives_the_writer_but_damage_and_unknown_members_do_not() -> 
                 "{unknown:#}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let original = field_form(
+        "2.20",
+        "Object",
+        "xs:string",
+        "<BackColor>#112233</BackColor>",
+    )
+    .replace(
+        "<ChildItems>",
+        r#"<ChildItems><Button name="Run" id="4"><Type>UsualButton</Type>
+        <ExtendedTooltip name="RunTip" id="5"/></Button>"#,
+    );
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        None,
+        None,
+        None,
+    )?;
+    // Resolve the first control before the changed binding on the second.
+    let request = field_form(
+        "2.20", "Object.Code", "cfg:CatalogObject.Entry",
+        r#"<TextColor>#334455</TextColor><Font kind="AutoFont" bold="true"/>"#,
+    )
+    .replace("<ChildItems>", r#"<ChildItems><Button name="Run" id="4"><Type>UsualButton</Type>
+        <UserVisible><xr:Common>true</xr:Common><xr:Value name="Role.Missing">false</xr:Value></UserVisible>
+        <ExtendedTooltip name="RunTip" id="5"/></Button>"#)
+    .replace("</ChildItems>", r#"<LabelDecoration name="Added" id="6"/></ChildItems>"#);
+    fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+    let forms = FormImports::new(&fixture.0);
+    let source = fixture.source();
+    stage_field_with_warnings(&fixture, &stored.blob, Some(&source), Some(&forms))?;
+    let warning = forms.warnings_for(|_| true).join("\n");
+    for detail in [
+        "Missing.xml",
+        "Editor",
+        "DataPath",
+        "TextColor",
+        "BackColor",
+        "Font",
+        "Added",
+    ] {
+        assert!(warning.contains(detail), "missing {detail} in {warning}");
     }
     Ok(())
 }

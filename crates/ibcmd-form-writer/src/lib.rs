@@ -25,7 +25,7 @@ pub mod form_chart;
 pub mod form_planner;
 mod replace;
 pub use replace::{
-    FormModule, FormTarget, overlay_form_xml_equal, replace_form_body,
+    FormModule, FormTarget, form_readback_differences, overlay_form_xml_equal, replace_form_body,
     replace_form_body_for_target, replace_form_module,
 };
 

@@ -679,6 +679,7 @@ fn verify_loaded(
             .any(|entry| entry.logical_key == "root");
     let mut warnings = Vec::new();
     let mut differ = Vec::new();
+    let mut form_details = Vec::new();
     for path in tree.union(&back).filter(|path| in_scope(path)) {
         let mut warning = None;
         let same = match (tree.contains(path), back.contains(path)) {
@@ -696,14 +697,19 @@ fn verify_loaded(
                     package && !external,
                 )
                 .unwrap_or(mine);
-                edited_source_matches_export(path, &mine, &theirs)
+                let matches = edited_source_matches_export(path, &mine, &theirs)
                     || (package
                         && path.ends_with(FORM_XML_SUFFIX)
                         && projected_form_matches(edited, path, &mine, &theirs, &mut warnings))
                     || (configuration
                         && path.ends_with(FORM_XML_SUFFIX)
                         && diff.changed.contains(path)
-                        && crate::mssql::projected_form_matches(path, &theirs, &mine, &mut warning))
+                        && crate::mssql::projected_form_matches(
+                            path,
+                            &theirs,
+                            &mine,
+                            &mut warning,
+                        ))
                     || crate::extension::adopted_type_witness::matches_sparse_register(
                         path,
                         &mine,
@@ -719,7 +725,15 @@ fn verify_loaded(
                                 main,
                                 |name| context.index.generated_types.contains_key(name),
                             )
-                        }))
+                        }));
+                if !matches && path.ends_with(FORM_XML_SUFFIX) {
+                    let details = ibcmd_form_writer::form_readback_differences(&mine, &theirs)
+                        .unwrap_or_else(|error| vec![format!("{error:#}")]);
+                    if !details.is_empty() {
+                        form_details.push(format!("\n{path}: {}", details.join(", ")));
+                    }
+                }
+                matches
             }
             _ => false,
         };
@@ -736,8 +750,9 @@ fn verify_loaded(
         return Ok(keys_by_output(&exported));
     }
     Err(anyhow::anyhow!(
-        "the loaded file does not export back to the edited tree -- the compiler does not write these faithfully yet, so nothing was written: {}",
-        differ.iter().take(LISTED_PATHS).cloned().collect::<Vec<_>>().join(", ")
+        "the loaded file does not export back to the edited tree -- the compiler does not write these faithfully yet, so nothing was written: {}{}",
+        differ.iter().take(LISTED_PATHS).cloned().collect::<Vec<_>>().join(", "),
+        form_details.concat()
     )
     .into())
 }

@@ -156,9 +156,176 @@ pub fn readback_difference(source: &[u8], exported: &[u8]) -> Option<String> {
     exterior(a.after_root(), b.after_root(), &offsets.after, source.len())
 }
 
+// Name sibling controls independently of their position. Otherwise a single
+// insertion looks like a change to every property of the following controls.
+fn form_children(element: &XmlElement) -> Vec<(String, &XmlElement)> {
+    let mut counts = HashMap::new();
+    let mut children = Vec::new();
+    for node in element.children() {
+        let XmlNode::Element(child) = node else {
+            continue;
+        };
+        let mut key = child.name().raw().to_owned();
+        for attr in ["name", "id"] {
+            if let Some(value) = child
+                .attributes()
+                .iter()
+                .find(|a| matches!(a.kind(), crate::AttributeKind::Ordinary(n) if n.raw() == attr))
+            {
+                key.push_str(&format!("[{attr}={:?}]", value.value()));
+                break;
+            }
+        }
+        let count = counts.entry(key.clone()).or_insert(0usize);
+        *count += 1;
+        if *count > 1 {
+            key.push_str(&format!("[{count}]"));
+        }
+        children.push((key, child));
+    }
+    children
+}
+
+fn form_content(
+    element: &XmlElement,
+    structural: bool,
+) -> Vec<(usize, std::mem::Discriminant<XmlNode>, &str)> {
+    nodes(element.children(), structural)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            let value = match node {
+                XmlNode::Element(_) => return None,
+                XmlNode::Text(text) => text.value(),
+                XmlNode::CData(text) => text.value(),
+                XmlNode::Comment(text) => text.value(),
+                XmlNode::ProcessingInstruction(text) | XmlNode::DocType(text) => text.value(),
+            };
+            Some((index, std::mem::discriminant(node), value))
+        })
+        .collect()
+}
+
+fn missing_subtree(changes: &mut Vec<String>, path: String, element: &XmlElement) {
+    let mut pending = vec![(path, element)];
+    while let Some((path, element)) = pending.pop() {
+        for (key, child) in form_children(element) {
+            pending.push((format!("{path}/{key}"), child));
+        }
+        changes.push(path);
+    }
+}
+
+/// All changes in a form, using the same formatting rules as source
+/// comparison. Include control identities but never echo property values.
+pub fn form_readback_differences(
+    source: &[u8],
+    exported: &[u8],
+) -> Result<Vec<String>, crate::XmlError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let a = XmlReader::from_slice(source)?;
+    let b = XmlReader::from_slice(exported)?;
+    let used = used_prefixes(a.root(), b.root());
+    let mut differences = Vec::new();
+    if super::outside(a.before_root()) != super::outside(b.before_root())
+        || super::outside(a.after_root()) != super::outside(b.after_root())
+    {
+        differences.push("document outside Form".to_owned());
+    }
+    let mut pending = vec![(a.root(), b.root(), String::from("Form"), false)];
+    while let Some((left, right, path, inherited)) = pending.pop() {
+        if left.name() != right.name() {
+            differences.push(format!("{path} element name"));
+        }
+        let requested: BTreeMap<_, _> = attributes(left, &used).into_iter().collect();
+        let actual: BTreeMap<_, _> = attributes(right, &used).into_iter().collect();
+        for key in requested
+            .keys()
+            .chain(actual.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            if requested.get(key) != actual.get(key) {
+                let name = match key.split_once(':') {
+                    Some(("n", "")) => "xmlns".to_owned(),
+                    Some(("n", prefix)) => format!("xmlns:{prefix}"),
+                    Some((_, name)) => name.to_owned(),
+                    None => key.clone(),
+                };
+                differences.push(format!("{path}/@{name}"));
+            }
+        }
+        let preserve = preserve_space(left, inherited);
+        let structural = !preserve && indentation(left.children()) && indentation(right.children());
+        if form_content(left, structural) != form_content(right, structural) {
+            differences.push(path.clone());
+        }
+        let expected = form_children(left);
+        let found = form_children(right);
+        let mut by_key: HashMap<_, _> = found
+            .iter()
+            .enumerate()
+            .map(|(i, (key, child))| (key, (i, *child)))
+            .collect();
+        let mut last = None;
+        for (key, child) in &expected {
+            let Some((position, other)) = by_key.remove(key) else {
+                missing_subtree(&mut differences, format!("missing {path}/{key}"), child);
+                continue;
+            };
+            if last.is_some_and(|previous| position < previous) {
+                differences.push(format!("order {path}/{key}"));
+            }
+            last = Some(position);
+            pending.push((*child, other, format!("{path}/{key}"), preserve));
+        }
+        for (key, child) in &found {
+            if by_key.contains_key(key) {
+                missing_subtree(&mut differences, format!("unexpected {path}/{key}"), child);
+            }
+        }
+    }
+    differences.sort();
+    Ok(differences)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_differences_follow_named_siblings_and_keep_all_properties() {
+        let expected =
+            br#"<Form><ChildItems><InputField name="New"/><InputField name="Kept" id="2">
+            <DataPath>First</DataPath><TextColor>auto</TextColor><Font bold="true"/>
+            <Title>A</Title><Title>B</Title></InputField></ChildItems></Form>"#;
+        let actual =
+            br#"<Form><ChildItems><InputField name="Kept" id="7"><DataPath>Second</DataPath>
+            <BackColor>auto</BackColor><Font bold="false"/><Title>A</Title><Title>C</Title>
+            </InputField></ChildItems></Form>"#;
+        let changes = form_readback_differences(expected, actual).unwrap();
+        assert_eq!(changes.len(), 7, "{changes:?}");
+        for property in [
+            "@id",
+            "DataPath",
+            "TextColor",
+            "BackColor",
+            "Font/@bold",
+            "Title[2]",
+        ] {
+            assert!(
+                changes
+                    .iter()
+                    .any(|c| c.contains("Kept") && c.ends_with(property)),
+                "{changes:?}"
+            );
+        }
+        assert!(changes.iter().any(|c| c.contains("New")));
+        assert!(
+            form_readback_differences(expected, expected)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn readback_depth_and_namespace_diagnostics() {

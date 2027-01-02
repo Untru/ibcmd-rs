@@ -239,6 +239,7 @@ pub(super) fn verify_patch_stage(
     original: Option<&MetadataSourceContext>,
     rows: &[super::BulkStageRow<'_>],
     changes: (&[String], &[String]),
+    stored_forms: HashSet<String>,
 ) -> Result<StageVerification> {
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
     let (removed, added) = changes;
@@ -247,7 +248,16 @@ pub(super) fn verify_patch_stage(
         .filter_map(|descriptor| descriptor.strip_suffix(".xml"))
         .map(|stem| format!("{stem}/Ext/Form.xml"))
         .collect::<Vec<_>>();
-    verify_staged_state(
+    let _engine = ibcmd_cancel::engine();
+    let comparison = Comparison::Patch {
+        added: if kind == StageKind::SparsePatch {
+            HashSet::new()
+        } else {
+            added_forms.iter().cloned().collect()
+        },
+        stored: stored_forms,
+    };
+    verify_comparison(
         &GuardRequest {
             kind,
             source_root: &args.source_root,
@@ -271,6 +281,7 @@ pub(super) fn verify_patch_stage(
             super::prefetched_base_rows(&args.database),
         ),
         &staged_rows(rows),
+        comparison,
     )
 }
 
@@ -284,7 +295,10 @@ enum Comparison {
     Live(Arc<Bindings>),
     /// Verify the export of the finished stage, including native import rewrites.
     Verify,
-    Patch(HashSet<String>),
+    Patch {
+        added: HashSet<String>,
+        stored: HashSet<String>,
+    },
     BaseFree,
     FreshImport,
     Retained(Arc<Bindings>),
@@ -382,7 +396,10 @@ pub(crate) fn verify_staged_state_locked(
     let comparison = match request.kind {
         StageKind::FreshImport => Comparison::FreshImport,
         StageKind::BaseFree => Comparison::BaseFree,
-        StageKind::Patch => Comparison::Patch(request.added_forms.iter().cloned().collect()),
+        StageKind::Patch => Comparison::Patch {
+            added: request.added_forms.iter().cloned().collect(),
+            stored: HashSet::new(),
+        },
         StageKind::SparsePatch => Comparison::Verify,
     };
     verify_comparison(request, base, staged, comparison)
@@ -911,12 +928,21 @@ impl FileSink for TreeComparer {
         }
         let mut warning = None;
         let mut compare = |source: &[u8]| {
+            if let Comparison::Patch { stored, .. } = &self.comparison
+                && stored.contains(&relative)
+            {
+                // The indexed UI diff collapses whitespace, loses empty
+                // elements and caps the detail at three properties.
+                let leaves = ibcmd_form_writer::form_readback_differences(source, bytes)
+                    .unwrap_or_else(|error| vec![format!("Form.xml: {error:#}")]);
+                return (!leaves.is_empty()).then_some(Difference::Changed { leaves });
+            }
             let generated = if relative.ends_with("/Ext/Form.xml")
                 && match &self.comparison {
                     Comparison::BaseFree | Comparison::FreshImport | Comparison::Retained(_) => {
                         true
                     }
-                    Comparison::Patch(added) => added.contains(&relative),
+                    Comparison::Patch { added, .. } => added.contains(&relative),
                     Comparison::Verify | Comparison::Select | Comparison::Live(_) => false,
                 } {
                 ibcmd_xml::source_defaults::project_generated_table_bars(source, || {
@@ -956,7 +982,7 @@ impl FileSink for TreeComparer {
                     });
                 }
                 Comparison::Verify
-                | Comparison::Patch(_)
+                | Comparison::Patch { .. }
                 | Comparison::BaseFree
                 | Comparison::FreshImport => {}
             }
@@ -1709,7 +1735,12 @@ fn refusal_text(
         differences.len(),
         compared.max(differences.len())
     )];
-    for difference in differences.iter().take(LISTED_FILES) {
+    let mut omitted = 0;
+    for (index, difference) in differences.iter().enumerate() {
+        if index >= LISTED_FILES && !difference.path.ends_with("/Ext/Form.xml") {
+            omitted += 1;
+            continue;
+        }
         match &difference.difference {
             Difference::Changed { leaves } => {
                 if leaves.len() == 1 {
@@ -1731,11 +1762,8 @@ fn refusal_text(
             )),
         }
     }
-    if differences.len() > LISTED_FILES {
-        lines.push(format!(
-            "  ... и ещё файлов: {}",
-            differences.len() - LISTED_FILES
-        ));
+    if omitted > 0 {
+        lines.push(format!("  ... и ещё файлов: {omitted}"));
     }
     match kind {
         StageKind::SparsePatch => {
@@ -2102,6 +2130,38 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn stored_patch_guard_refuses_all_differences_with_the_existing_advice() -> Result<()> {
+        let path = "CommonForms/Item/Ext/Form.xml";
+        let source = br#"<Form><ChildItems><InputField name="Editor" id="1">
+            <DataPath>Object.Code</DataPath><TextColor>#112233</TextColor><Font bold="true"/>
+            </InputField><LabelDecoration name="Added" id="4"/></ChildItems></Form>"#;
+        let back = br#"<Form><ChildItems><InputField name="Editor" id="1">
+            <DataPath>Object</DataPath><BackColor>#334455</BackColor></InputField></ChildItems></Form>"#;
+        let (root, mut target) = comparer(&[(path, source)], &[]);
+        target.comparison = Comparison::Patch {
+            added: HashSet::new(),
+            stored: HashSet::from([path.to_owned()]),
+        };
+        produce(&target, path, back);
+        let result = target.finish()?;
+        for kind in [StageKind::Patch, StageKind::SparsePatch] {
+            let text = refusal_text(kind, &root, &result.differences, result.compared);
+            for detail in [
+                "Editor",
+                "DataPath",
+                "TextColor",
+                "Font",
+                "BackColor",
+                "Added",
+            ] {
+                assert!(text.contains(detail), "missing {detail} in {text}");
+            }
+            assert_eq!(text.contains("--no-verify"), kind == StageKind::Patch);
+        }
+        Ok(())
     }
 
     #[test]
@@ -2663,8 +2723,20 @@ mod tests {
         for (mode, accepted) in [
             (Comparison::BaseFree, true),
             (Comparison::Retained(Arc::new(Bindings::default())), true),
-            (Comparison::Patch(HashSet::from([PATH.to_owned()])), true),
-            (Comparison::Patch(HashSet::new()), false),
+            (
+                Comparison::Patch {
+                    added: HashSet::from([PATH.to_owned()]),
+                    stored: HashSet::new(),
+                },
+                true,
+            ),
+            (
+                Comparison::Patch {
+                    added: HashSet::new(),
+                    stored: HashSet::new(),
+                },
+                false,
+            ),
             (Comparison::Select, false),
             (Comparison::Verify, false),
         ] {

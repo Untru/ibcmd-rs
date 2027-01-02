@@ -567,6 +567,9 @@ pub(crate) struct FormImports {
     root: std::path::PathBuf,
     matching: HashMap<String, (String, bool)>,
     warnings: std::sync::Mutex<BTreeMap<String, FormWarning>>,
+    // Only the verified SQL route can defer comparison to the export
+    // with all metadata names, sidecars and the selected XML dialect.
+    pub(super) staged_readback: Option<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl FormImports {
@@ -575,6 +578,7 @@ impl FormImports {
             root: root.into(),
             matching: HashMap::new(),
             warnings: Default::default(),
+            staged_readback: None,
         }
     }
 
@@ -642,6 +646,20 @@ impl FormImports {
                 Ok(blob)
             }
         }
+    }
+
+    pub(super) fn record_compatibility(&self, path: &Path, detail: &str) {
+        let path = super::source_relative_path(&self.root, path);
+        if let Some(paths) = &self.staged_readback {
+            paths.lock().unwrap().insert(path.clone());
+        }
+        self.warnings.lock().unwrap().insert(
+            path.clone(),
+            FormWarning {
+                message: format!("{path}: {detail}"),
+                retained: false,
+            },
+        );
     }
 
     pub(crate) fn record_reset(&self, path: &str, stored: &[u8], compiled: &[u8]) {
