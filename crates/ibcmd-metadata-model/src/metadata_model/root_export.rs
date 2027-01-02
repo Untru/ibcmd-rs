@@ -1370,7 +1370,17 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     };
     expect(t, 12, &first.to_ascii_lowercase())?;
     let content = refs(cfg::F_CONTENT)?;
-    let content_refs = if elevated_legacy { &[][..] } else { content };
+    // With both modes set to the exporting edition, 8.3.27, 8.5.1 and
+    // 8.5.4 retain the links in the row but publish an empty Content,
+    // even in a configuration without a standalone content file.
+    let same_edition = shape == own_shape
+        && compat_26 == platform.compatibility_packed()
+        && compat_43 == compat_26;
+    let content_refs = if same_edition || elevated_legacy {
+        &[][..]
+    } else {
+        content
+    };
 
     let property = |id: FieldId| -> Result<Element> {
         let name = schema
@@ -2053,8 +2063,8 @@ mod tests {
         assert_ne!(expected, staged);
         assert_eq!(grafted, expected.as_bytes());
 
-        // Round-trip DataLockControlMode (`Automatic`, `AutomaticAndManaged`),
-        // ObjectAutonumerationMode (`AutoFree`), and non-empty `<Content>`.
+        // Lock and numbering modes round-trip. Native XML leaves Content
+        // empty even when the descriptor stores a language reference.
         for (lock_mode, autonum, content) in [
             (
                 "Automatic",
@@ -2081,9 +2091,16 @@ mod tests {
                 &descriptor_context,
             )
             .unwrap();
+            let tree = parse_row(&compiled).unwrap();
+            let slot = super::cfg::property_slot(super::cfg::F_CONTENT).unwrap();
+            let links = &super::read_row(&tree).unwrap().tuple[slot];
+            assert_eq!(
+                super::serialize(links).contains(language_uuid),
+                content.contains("Language.")
+            );
             assert_eq!(
                 export_descriptor("Configuration", &compiled, &context).unwrap(),
-                variant
+                variant.replace(content, "\t\t\t<Content/>")
             );
         }
 

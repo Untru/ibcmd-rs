@@ -913,6 +913,33 @@ fn missing_characteristic_sources_detach_even_named_fields() -> Result<()> {
 }
 
 #[test]
+fn configuration_stores_content_but_exports_an_empty_list_in_its_own_edition() -> Result<()> {
+    for (version, _) in DIALECTS {
+        let members = [("Constant", "A", CONSTANT)];
+        let links = r#"<Content><xr:Item xsi:type="xr:MDObjectRef">Constant.A</xr:Item></Content>"#;
+        let linked = configuration_with_properties(version, &members, links)?;
+        let empty = configuration_with_properties(version, &members, "<Content/>")?;
+        let mut context = ExportContext {
+            names: NameIndex::default(),
+            version: version.as_str().into(),
+            compat: Compat(8, 3, 27),
+        };
+        context.names.insert_name(CONSTANT, "Constant.A");
+        let linked = raw_row_text(&linked)?;
+        let empty = raw_row_text(&empty)?;
+        assert_ne!(linked, empty);
+        let exported = export_descriptor("Configuration", &linked, &context)?;
+        assert!(exported.contains("<Content/>"));
+        assert!(exported.contains("<Constant>A</Constant>"));
+        assert_eq!(
+            exported,
+            export_descriptor("Configuration", &empty, &context)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn configuration_projects_absent_roles_dictionaries_and_defaults() -> Result<()> {
     for (version, _) in DIALECTS {
         let roles = raw_member(GONE);
