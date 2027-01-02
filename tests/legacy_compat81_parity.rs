@@ -295,8 +295,7 @@ fn legacy_compat81_xml_to_cf_and_edt_conversion() {
         }
     }
 
-    // 2. The same tree at 8.3.27 includes a scale-less MXL font and
-    // Configuration Content. Both now compile and must survive readback.
+    // 2. Raising CompatibilityMode to 8.3.27 makes both modes match the edition.
     let patched_xml = scratch.join("xml-compat8327");
     copy_dir_all(&native_xml, &patched_xml);
     let cfg_path = patched_xml.join("Configuration.xml");
@@ -333,6 +332,14 @@ fn legacy_compat81_xml_to_cf_and_edt_conversion() {
     // Native 8.3.27.2214 writes scale="100" for an Absolute font in
     // Version8_3_27 even when the imported XML omitted the attribute.
     let mut expected = common::files(&patched_xml);
+    // Native export keeps the references in storage but emits empty Content
+    // when both modes match. Step 1 still compares all three references.
+    let config = expected.get_mut("Configuration.xml").unwrap();
+    let xml = std::str::from_utf8(config).unwrap();
+    let (before, rest) = xml.split_once("<Content>").unwrap();
+    let (items, after) = rest.split_once("</Content>").unwrap();
+    assert_eq!(items.matches("<xr:Item ").count(), 3);
+    *config = format!("{before}<Content/>{after}").into_bytes();
     let template = expected
         .get_mut("CommonTemplates/CovLegacyMxl/Ext/Template.xml")
         .unwrap();
@@ -513,10 +520,8 @@ fn configuration_content_lock_mode_and_autonumeration_round_trip_8327_and_851() 
             "[{tag}] missing AutoFree in CF->XML"
         );
         assert!(
-            exported_cfg.contains(
-                "<xr:Item xsi:type=\"xr:MDObjectRef\">CommonModule.ФайловаяБазаПроверка</xr:Item>"
-            ),
-            "[{tag}] missing Content item in CF->XML"
+            exported_cfg.contains("<Content/>") && !exported_cfg.contains("<Content>"),
+            "[{tag}] expected empty Content in CF->XML for matching compatibility modes"
         );
 
         // 2. XML -> CF -> XML with AutomaticAndManaged.

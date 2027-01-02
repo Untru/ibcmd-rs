@@ -160,9 +160,8 @@ root comparison and remain unverified.
 8.5.1.189 import rejected its combination with `ManagedApplication`.
 That combination remains a platform validation gap.
 
-**23 cases accepted only by the platform.** The writer reports unsupported
-storage for the following 22 root settings and one standalone content case.
-The limits apply to ordinary configurations.
+**22 cases accepted only by the platform.** The writer reports unsupported
+storage for the following root settings in ordinary configurations.
 
 | Reported input | Reason for refusal |
 | --- | --- |
@@ -174,4 +173,3 @@ The limits apply to ordinary configurations.
 | `ClientApplicationTheme=Light`, `MainClientApplicationWindowMode=Workplace`, `MainClientApplicationWindowInterfaceVariant=NavigationTop`, `DatabaseTablespacesUseMode=Use` | The supported values are `Auto`, `Normal`, `NavigationLeft` and `DontUse`, respectively. |
 | `InterfaceCompatibilityMode=Version8_5` | No known layout 76 pair represents this value. |
 | `CompatibilityMode=DontUse` | The writer has no packed version for this mode. |
-| `Content=minimal` (`StandaloneConfigurationContent.bin`) | Export emits `DataExchangeSettings` exactly when there are `UnusedItem` entries. A mismatch would add or drop settings on export. |

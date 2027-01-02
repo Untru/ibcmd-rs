@@ -664,6 +664,17 @@ fn verify_loaded(
                     fs::read(edited.join(path)).context("tree file")?,
                     fs::read(scratch.0.join(path)).context("exported file")?,
                 );
+                let generated = if configuration
+                    && path.ends_with(FORM_XML_SUFFIX)
+                    && diff.added.contains(path)
+                {
+                    ibcmd_xml::source_defaults::project_generated_table_bars(&mine, || {
+                        fs::read(edited.join("Configuration.xml")).ok()
+                    })
+                } else {
+                    None
+                };
+                let mine = generated.unwrap_or(mine);
                 edited_source_matches_export(path, &mine, &theirs)
                     || (package
                         && path.ends_with(FORM_XML_SUFFIX)
@@ -1658,6 +1669,30 @@ mod tests {
                 (false, vec![])
             );
             assert_eq!(compare(&separate, &form(after)), (false, vec![]));
+        }
+    }
+
+    #[test]
+    fn form_readback_checks_nested_table_visibility_and_location() {
+        let path = "CommonForms/Example/Ext/Form.xml";
+        let same =
+            |a: &str, b: &str| edited_source_matches_export(path, a.as_bytes(), b.as_bytes());
+        for version in ["2.21", "2.22"] {
+            let form = |properties: &str| {
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"><ChildItems><GanttChartField name="Chart" id="1"><Table name="Grid" id="2">{properties}</Table></GanttChartField></ChildItems></Form>"#
+                )
+            };
+            let auto = form("<ShowCommandBar>auto</ShowCommandBar>");
+            let hidden = form("<ShowCommandBar>false</ShowCommandBar>");
+            let none = form(
+                "<CommandBarLocation>None</CommandBarLocation><ShowCommandBar>false</ShowCommandBar>",
+            );
+            assert!(same(&form(""), &auto));
+            assert!(same(&hidden, &none));
+            assert!(!same(&form(""), &none));
+            assert!(!same(&hidden, &auto));
+            assert!(!same(&auto, &form("")));
         }
     }
 

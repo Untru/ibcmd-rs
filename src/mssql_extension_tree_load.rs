@@ -705,6 +705,25 @@ fn metadata_descriptor(path: &str, bytes: &[u8]) -> bool {
 /// `diff_trees` for a tree an editor may have saved: `ConfigDumpInfo.xml` is
 /// derived and left out, and a module counts as changed only by its text.
 pub(crate) fn diff_trees_normalized(base: &Path, edited: &Path) -> Result<TreeDiff> {
+    diff_trees_by(base, edited, |path, stored, input| {
+        if path.ends_with("/Ext/Form.xml") {
+            stored == input || ibcmd_xml::source_defaults::form_edit_equal(stored, input)
+        } else {
+            same_content(path, stored, input)
+        }
+    })
+}
+
+/// Only readback can project the changes import makes to table command bars.
+pub(crate) fn diff_exported_tree(expected: &Path, actual: &Path) -> Result<TreeDiff> {
+    diff_trees_by(expected, actual, same_content)
+}
+
+fn diff_trees_by(
+    base: &Path,
+    edited: &Path,
+    equal: impl Fn(&str, &[u8], &[u8]) -> bool,
+) -> Result<TreeDiff> {
     let (a, b) = (relative_files(base)?, relative_files(edited)?);
     let mut diff = TreeDiff::default();
     for path in a.intersection(&b) {
@@ -715,7 +734,7 @@ pub(crate) fn diff_trees_normalized(base: &Path, edited: &Path) -> Result<TreeDi
             std::fs::read(base.join(path))?,
             std::fs::read(edited.join(path))?,
         );
-        if !same_content(path, &x, &y) {
+        if !equal(path, &x, &y) {
             diff.changed.push(path.clone());
         }
     }
@@ -1868,6 +1887,68 @@ mod tests {
         assert!(report.applied.is_empty());
         assert!(!output.exists());
         Ok(())
+    }
+
+    #[test]
+    fn extension_diff_keeps_explicit_table_visibility_even_with_another_edit() -> Result<()> {
+        let base = Scratch::new("bar-base");
+        let input = Scratch::new("bar-input");
+        let form = "CommonForms/F/Ext/Form.xml";
+        let module = "CommonForms/F/Ext/Form/Module.bsl";
+        let stored = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><ChildItems><GanttChartField name="Graph" id="1"><Table name="Grid" id="2"></Table></GanttChartField></ChildItems></Form>"#;
+        for root in [&base.0, &input.0] {
+            std::fs::create_dir_all(root.join("CommonForms/F/Ext/Form"))?;
+            std::fs::write(root.join(module), "// original")?;
+        }
+        std::fs::write(base.0.join(form), stored)?;
+        let changed = || diff_trees_normalized(&base.0, &input.0).map(|diff| diff.changed);
+        std::fs::write(
+            input.0.join(form),
+            stored.replace("<ChildItems>", "\n  <ChildItems>"),
+        )?;
+        assert!(changed()?.is_empty());
+        let edited = stored.replace("</Table>", "<ShowCommandBar>auto</ShowCommandBar></Table>");
+        std::fs::write(input.0.join(form), edited)?;
+        assert_eq!(changed()?, [form]);
+        assert!(diff_exported_tree(&base.0, &input.0)?.changed.is_empty());
+        std::fs::write(input.0.join(module), "// edited")?;
+        assert_eq!(changed()?, [form, module]);
+        Ok(())
+    }
+
+    #[test]
+    fn extension_comparisons_check_the_source_table_bar() {
+        let scratch = Scratch::new("extension-table-bar");
+        let path = "CommonForms/F/Ext/Form.xml";
+        let files = Expected {
+            tree: &scratch.0,
+            active_export: &scratch.0,
+            prefixes: &[],
+            preserved_common_forms: BTreeMap::new(),
+            register_updates: BTreeMap::new(),
+        };
+        let form = |properties: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"><ChildItems><CalendarField name="Dates" id="1"><Table name="Grid" id="2">{properties}</Table></CalendarField></ChildItems></Form>"#
+            )
+        };
+        let check = |source: &str, output: &str, matches| {
+            let (a, b) = (source.as_bytes(), output.as_bytes());
+            assert_eq!(same_content(path, a, b), matches);
+            assert_eq!(
+                exported_form_matches(a, b, &files, path, &mut Vec::new()),
+                matches
+            );
+        };
+        let auto = form("<ShowCommandBar>auto</ShowCommandBar>");
+        let shown = form("<ShowCommandBar>true</ShowCommandBar>");
+        let top = form(
+            "<CommandBarLocation>Top</CommandBarLocation><ShowCommandBar>true</ShowCommandBar>",
+        );
+        check(&form(""), &auto, true);
+        check(&shown, &top, true);
+        check(&shown, &auto, false);
+        check(&form(""), &top, false);
     }
 
     #[test]

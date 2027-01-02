@@ -149,8 +149,10 @@ pub fn is_empty_form_data_path(path: &str) -> bool {
 pub use ibcmd_format_schema::form::{
     FormRootChildItemsTitleLocationSchema, FormRootV85AppendedRole, FormRootV85TrailerMember,
     FormRootV85TrailerSchema, FormTableHierarchyPanelLocationSchema,
-    FormTableMarkRequiredCompleteSchema,
+    FormTableMarkRequiredCompleteSchema, is_form_child_item_xml_tag,
 };
+pub use ibcmd_format_schema::form_v85_rules::TableCommandBar;
+pub use ibcmd_format_schema::form_xml_order::child_order_2_21;
 
 /// Fresh attribute titles with measured UTF-16 escapes.
 pub fn attribute_title_uses_utf16_escapes(types: &[String]) -> bool {
@@ -4858,7 +4860,7 @@ impl FormPeriodFieldSchema {
                 );
         prefix
             && Self::has_item_namespace(fields)
-            && Self::identity_tuple(fields)
+            && control_identity_tuple(fields)
                 .is_some_and(|(id, _)| id.trim().parse::<i64>().is_ok_and(|id| id > 0))
             && fields
                 .get(6 + offset)
@@ -4880,7 +4882,7 @@ impl FormPeriodFieldSchema {
     pub fn options_slot_for_record(fields: &[&str]) -> Option<usize> {
         let known_wrapper = matches!(fields.first().copied(), Some("37" | "48"));
         if !(Self::has_item_namespace(fields)
-            || known_wrapper && Self::identity_tuple(fields).is_some())
+            || known_wrapper && control_identity_tuple(fields).is_some())
         {
             return None;
         }
@@ -4890,19 +4892,11 @@ impl FormPeriodFieldSchema {
     }
 
     fn has_item_namespace(fields: &[&str]) -> bool {
-        Self::identity_tuple(fields).is_some_and(|(_, class)| {
+        control_identity_tuple(fields).is_some_and(|(_, class)| {
             class
                 .trim()
                 .eq_ignore_ascii_case("02023637-7868-4a5f-8576-835a76e0c9ba")
         })
-    }
-
-    fn identity_tuple<'a>(fields: &[&'a str]) -> Option<(&'a str, &'a str)> {
-        fields
-            .get(1)
-            .and_then(|identity| identity.strip_prefix('{')?.strip_suffix('}'))
-            .and_then(|identity| identity.split_once(','))
-            .filter(|(_, class)| !class.chars().any(|ch| matches!(ch, ',' | '{' | '}')))
     }
 
     pub fn item_tag_from_raw_layout(wrapper: &str, fields: &[&str]) -> Option<&'static str> {
@@ -4952,7 +4946,45 @@ impl FormPeriodFieldSchema {
     }
 }
 
+fn control_identity_tuple<'a>(fields: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    fields
+        .get(1)
+        .and_then(|identity| identity.strip_prefix('{')?.strip_suffix('}'))
+        .and_then(|identity| identity.split_once(','))
+        .filter(|(_, class)| !class.chars().any(|ch| matches!(ch, ',' | '{' | '}')))
+}
+
+/// Identity shared by full field and table records.
+pub fn form_control_record_id<'a>(fields: &[&'a str]) -> Option<&'a str> {
+    let (id, class) = control_identity_tuple(fields)?;
+    let id = id.trim();
+    (class.trim() == ibcmd_format_schema::form::FORM_ITEM_CLASS_UUID && id.parse::<u32>().ok()? > 0)
+        .then_some(id)
+}
+
 impl FormFieldSchema {
+    /// The counted service table directly before the revision 48 suffix.
+    pub fn modern_table_slot(fields: &[&str]) -> Option<usize> {
+        use ibcmd_format_schema::form::{FIELD_V48_TAIL_LEN, modern_item_prefix};
+
+        if *fields.first()? != Self::MODERN_RECORD {
+            return None;
+        }
+        let kept = fields.len().checked_sub(FIELD_V48_TAIL_LEN)?;
+        let offset = modern_item_prefix(
+            Self::MODERN_RECORD,
+            kept,
+            fields.get(Self::KIND)?.starts_with('{'),
+        )?;
+        let count = FormSpecialFieldSchema::NESTED_ITEM_COUNT_SLOT + offset;
+        if kept != count + 2 || fields[count] != "1" {
+            return None;
+        }
+        let table = ibcmd_format_schema::form::item_revision_from_8_3(FormTableSchema::REVISION)?;
+        let (revision, _) = fields[count + 1].strip_prefix('{')?.split_once(',')?;
+        (revision.trim() == table.v8_5_1_rev).then_some(count + 1)
+    }
+
     pub fn supports_title_font_slot(wrapper: &str, tag: &str) -> bool {
         matches!(wrapper, "37" | "48")
             && matches!(
@@ -10647,6 +10679,33 @@ impl FormTableSchema {
             "Row" => Some("1"),
             _ => None,
         }
+    }
+
+    /// A stored snapshot can acquire a missing flag without changing its
+    /// location, its dormant value or any explicit visibility.
+    pub fn snapshot_bar_flag(
+        self,
+        values: &[&str],
+        tail: &[&str],
+        bar: &TableCommandBar,
+    ) -> Result<Option<usize>, &'static str> {
+        if tail.len() != ibcmd_format_schema::form::TABLE_V73_TAIL_LEN
+            || tail[TableCommandBar::SET_SLOT] == "1"
+        {
+            return Ok(None);
+        }
+        let location = self
+            .overlay_slot(values, FormTableXmlProperty::CommandBarLocation)
+            .ok_or("invalid snapshot table location")?;
+        if !bar.set
+            || tail[TableCommandBar::SET_SLOT] != "0"
+            || tail[TableCommandBar::VALUE_SLOT] != bar.value
+            || Some(values[location])
+                != encode_form_table_command_bar_location(bar.location.unwrap_or("Auto"))
+        {
+            return Err("inconsistent snapshot table command bar");
+        }
+        Ok(Some(TableCommandBar::SET_SLOT))
     }
 
     /// XML 2.21 reads RowSelectionMode from the appended members. In

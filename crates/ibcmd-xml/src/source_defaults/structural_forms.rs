@@ -342,6 +342,13 @@ pub fn managed_form_load_equal(expected: &[u8], actual: &[u8]) -> bool {
         return false;
     };
     let root = source.root();
+    let bars = super::project_table_bars(root);
+    if let Some(projected) = &bars
+        && super::documents_equal(&source.with_root(projected.clone()), &back)
+    {
+        return true;
+    }
+    let root = bars.as_ref().unwrap_or(root);
     if root.name().raw() != "Form"
         || namespace(root) != Some(FORM_NS)
         || attr(root, "version") != Some("2.21")

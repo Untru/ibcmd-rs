@@ -4969,6 +4969,110 @@ pub(crate) fn assert_legacy_forms_854(files: &BTreeMap<String, Vec<u8>>) {
     );
 }
 
+fn gantt_table_source() -> (String, String) {
+    // Combine the chart binding and the table services from the pinned sets.
+    // Neither the column nor the handler belongs to this contrast.
+    let root = coverage_paths::root().join("coverage/8.3.27.2214");
+    let donor = |set: &str, form: &str| {
+        fs::read_to_string(root.join(format!("{set}/native/CommonForms/{form}/Ext/Form.xml")))
+            .unwrap()
+    };
+    let mut source = donor("corpus-form-facets", "CovFacetGanttBeforeExpand");
+    let table = donor("corpus-managed-forms", "CovValueTableChildDataPath");
+    let end = table.find("</SearchControlAddition>").unwrap() + "</SearchControlAddition>".len();
+    let services = table[table.find("<ContextMenu ").unwrap()..end]
+        .replace("Probe", "Grid")
+        .replace(r#"id="3""#, r#"id="17""#);
+    source.replace_range(
+        source.find("<Events>").unwrap()..source.find("</GanttChartField>").unwrap(),
+        &format!(
+            "<Table name=\"Grid\" id=\"18\">\r\n<DataPath>Schedule</DataPath>\r\n{services}\r\n</Table>\r\n"
+        ),
+    );
+    (source, services)
+}
+
+#[test]
+fn import_out_verifies_the_generated_gantt_table_bar() {
+    let (source, _) = gantt_table_source();
+    let temp = TempDirectory::new();
+    let tree = temp.0.join("source");
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/home_page/two_variable/input.cf");
+    let seed = cf_export(&input, &tree, "2.21").unwrap();
+    let (relative, template) = seed
+        .files
+        .iter()
+        .find(|(name, _)| name.starts_with("CommonForms/") && name.ends_with("/Ext/Form.xml"))
+        .unwrap();
+    // Keep the canonical 2.21 namespaces and replace just one common form.
+    let header = std::str::from_utf8(template)
+        .unwrap()
+        .split_once("<AutoCommandBar")
+        .unwrap()
+        .0;
+    let body = &source[source.find("<AutoCommandBar").unwrap()..];
+    let xml = format!("{header}{body}")
+        .lines()
+        .filter(|line| !line.contains("<AutoCommandBar name=\"Grid"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    assert_eq!(xml.matches("<AutoCommandBar ").count(), 1);
+    fs::write(tree.join(relative), xml).unwrap();
+    let cf = temp.0.join("output.cf");
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "--platform",
+            "8.5.1.1529",
+            "--out",
+        ])
+        .arg(&cf)
+        .arg(&tree)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let back = cf_export(&cf, &temp.0.join("out"), "2.21").unwrap();
+    let form = std::str::from_utf8(&back.files[relative]).unwrap();
+    assert!(form.contains(r#"<AutoCommandBar name="GridКоманднаяПанель" id="19"/>"#));
+    assert!(form.contains("<ShowCommandBar>auto</ShowCommandBar>"));
+}
+
+#[test]
+fn imported_gantt_table_materializes_its_command_bar_default() {
+    use ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1;
+    use ibcmd_form_writer::compile_native_form_body_through;
+
+    let (source, services) = gantt_table_source();
+    let compile = |xml: &str| {
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None).unwrap();
+        ibcmd_form_body::parse_form_body_plain(&body).unwrap()
+    };
+    assert!(compile(&source).layout.starts_with("{50,"));
+    for dialect in ["2.21", "2.22"] {
+        let missing = source.replace("2.20", dialect);
+        let explicit = missing.replace(
+            &services,
+            &format!("<ShowCommandBar>auto</ShowCommandBar>\r\n{services}"),
+        );
+        let body = compile(&missing);
+        let (_, facts) = down_convert_form_body_8_5_1(&body).unwrap();
+        let table = &facts.items["18"];
+        assert_eq!(table.revision, "73");
+        assert_eq!(table.tail[11].as_leaf(), Some("1"), "{dialect}");
+        assert_eq!(table.tail[12].as_leaf(), Some("2"), "{dialect}");
+        assert_eq!(body.layout, compile(&explicit).layout, "{dialect}");
+    }
+}
+
 #[test]
 fn legacy_gantt_form_upgrades_only_stored_settings_for_854() {
     use ibcmd_format_schema::form::FORM_ROOT_REVISION_8_3;

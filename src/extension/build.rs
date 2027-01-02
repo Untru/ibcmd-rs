@@ -1799,6 +1799,30 @@ mod tests {
     }
 
     #[test]
+    fn cfe_readback_checks_field_table_defaults_in_the_form_and_snapshot() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.21").unwrap();
+        let controls = r#"<ChildItems><GanttChartField name="Chart" id="1"><Table name="Grid" id="2"><DataPath>Rows</DataPath></Table></GanttChartField></ChildItems>"#;
+        let source = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">{controls}<BaseForm version="2.21">{controls}</BaseForm></Form>"#
+        );
+        let compare = |actual: &str| {
+            form_source_roundtrip_matches(
+                &root.0,
+                "CommonForms/Example/Ext/Form.xml",
+                source.as_bytes(),
+                actual.as_bytes(),
+                &context,
+            )
+            .unwrap()
+        };
+        let output = source.replace("</Table>", "<ShowCommandBar>auto</ShowCommandBar></Table>");
+        assert!(compare(&output));
+        assert!(!compare(&output.replacen(">auto<", ">false<", 1)));
+        assert!(!compare(&output.replace(">Rows<", ">Other<")));
+    }
+
+    #[test]
     fn cfe_readback_combines_proven_form_spellings_and_checks_other_properties() {
         let root = source_fixture();
         let context = DescriptorContext::new(&root.0, "2.21").unwrap();

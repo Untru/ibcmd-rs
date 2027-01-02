@@ -897,14 +897,18 @@ impl OutputReport {
     }
 }
 
+fn sync_wrote_nothing(summary: &IncrementalExportSummary) -> bool {
+    summary.sync
+        && summary.reason.is_none()
+        && summary.written_files == 0
+        && summary.removed_files.is_empty()
+}
+
 fn unchanged_sync_report(
     summary: &IncrementalExportSummary,
     warnings: &[String],
 ) -> Option<serde_json::Value> {
-    (summary.sync
-        && summary.reason.is_none()
-        && summary.written_files == 0
-        && summary.removed_files.is_empty()
+    (sync_wrote_nothing(summary)
         // OutputReport carries the directory warning on short reports too.
         && warnings.iter().all(|warning| warning == EXPORT_LOCK_WARNING))
     .then(|| serde_json::json!({ "unchanged": true, "incremental": summary }))
@@ -1051,6 +1055,22 @@ fn run_export(mut request: ExportRequest) -> i32 {
             if let Some(summary) = &value.incremental {
                 if let Some(short) = unchanged_sync_report(summary, &value.warnings) {
                     return report.succeed(operation, &short);
+                }
+                if sync_wrote_nothing(summary) {
+                    // Inventory warnings require the full report even on a no-op.
+                    #[derive(Serialize)]
+                    struct Unchanged<'a> {
+                        unchanged: bool,
+                        #[serde(flatten)]
+                        export: &'a crate::infobase::InfobaseConfigExportReport,
+                    }
+                    return report.succeed(
+                        operation,
+                        &Unchanged {
+                            unchanged: true,
+                            export: &value,
+                        },
+                    );
                 }
                 if let Some(reason) = &summary.reason {
                     println!("[INFO] Выполнена полная выгрузка ({reason}).");

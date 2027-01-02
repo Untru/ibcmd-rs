@@ -630,9 +630,9 @@ fn project_form(
         {
             bail!("RepresentableDocumentField requires XML 2.22, 8.5 storage and an item id");
         }
-        if !el
+        if el
             .parent
-            .is_some_and(|p| edits.elements[p].tag == Field::CHILD_ITEMS)
+            .is_none_or(|p| edits.elements[p].tag != Field::CHILD_ITEMS)
         {
             bail!("unsupported RepresentableDocumentField parent");
         }
@@ -1472,32 +1472,107 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
 }
 
 fn load_table(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFacts) -> Result<()> {
-    // Member 11 says whether the table sets its command bar visibility, 12
-    // which: false 0, true 1, auto 2 -- or, unset, the bar location's own
-    // reading (None 0, Top/Bottom 1, absent 2).
-    let bar = take(edits, element, "ShowCommandBar")?;
+    use rules::TableCommandBar;
+
+    let shown = take(edits, element, "ShowCommandBar")?;
     let location = peek(edits, element, "CommandBarLocation")?;
-    let (set, which) = match bar.as_deref() {
-        Some("false") => ("1", "0"),
-        Some("true") => ("1", "1"),
-        Some("auto") => ("1", "2"),
-        Some(other) => bail!("<Table> ShowCommandBar {other} has no 8.5 code"),
-        None => (
-            "0",
-            match location.as_deref() {
-                Some("None") => "0",
-                Some("Top" | "Bottom") => "1",
-                None => "2",
-                Some(other) => bail!("<Table> CommandBarLocation {other} has no 8.5 code"),
-            },
-        ),
-    };
-    item.tail.insert(11, set.to_owned());
-    item.tail.insert(12, which.to_owned());
+    let parent = edits.elements[element]
+        .parent
+        .map(|index| edits.elements[index].tag.as_str());
+    let bar = TableCommandBar::from_xml(parent, location.as_deref(), shown.as_deref())
+        .map_err(|error| anyhow!("Table.{error}"))?;
+    if bar.location != location.as_deref() {
+        if let Some(value) = bar.location {
+            put(edits, element, "CommandBarLocation", value)?;
+        } else {
+            take(edits, element, "CommandBarLocation")?;
+        }
+    }
+    item.tail
+        .insert(TableCommandBar::SET_SLOT, u8::from(bar.set).to_string());
+    item.tail
+        .insert(TableCommandBar::VALUE_SLOT, bar.value.to_owned());
     match take(edits, element, "ComplexSettingsViewMode")?.as_deref() {
         None => {}
         Some("Show") => item.complex_settings_view_mode = true,
         Some(other) => bail!("<Table> ComplexSettingsViewMode {other} has no 8.5 code"),
+    }
+    Ok(())
+}
+
+/// A patch retains the inherited body. Native reimport still sets the flag
+/// in its field tables. Match both IDs and require the stored location and
+/// dormant value to agree before changing that single byte.
+pub(crate) fn materialize_snapshot_bars(edits: &XmlEdits<'_>, body: &mut String) -> Result<()> {
+    use ibcmd_form_schema::{FormTableSchema, form_control_record_id};
+    use rules::TableCommandBar;
+
+    let mut requests = BTreeMap::new();
+    for (index, table) in edits.elements.iter().enumerate() {
+        let Some(parent) = table.parent else { continue };
+        if table.tag != FormTableSchema::XML_TAG
+            || !edits.direct_children(index, "ShowCommandBar").is_empty()
+        {
+            continue;
+        }
+        let owner = match edits.elements[parent].tag.as_str() {
+            Field::REPRESENTABLE => Field::DOCUMENT_CODEC,
+            tag => tag,
+        };
+        if !FIELD_TAGS.contains(&owner) {
+            continue;
+        }
+        let location = peek(edits, index, "CommandBarLocation")?;
+        let bar = TableCommandBar::from_xml(Some(owner), location.as_deref(), None)
+            .map_err(|error| anyhow!("BaseForm.Table.{error}"))?;
+        let key = (
+            item_attribute(edits, parent, "id")?.context("missing snapshot field id")?,
+            item_attribute(edits, index, "id")?.context("missing snapshot table id")?,
+        );
+        if requests.insert(key, bar).is_some() {
+            bail!("ambiguous snapshot table");
+        }
+    }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let layout = crate::FormBodyContainer::parse(body)?.layout_range;
+    if !ibcmd_form_body::layout_8_5_1::has_valid_form_root_8_5_1_trailer(&body[layout.clone()]) {
+        return Ok(());
+    }
+    let mut stack = vec![layout.start];
+    let mut matched = std::collections::BTreeSet::new();
+    let mut flags = Vec::new();
+    while let Some(start) = stack.pop() {
+        let fields = crate::scan_braced_fields(body, start)?;
+        stack.extend(fields.iter().filter_map(|range| {
+            let nested = body[range.clone()].strip_prefix('{')?;
+            (!nested.starts_with('#')).then_some(range.start)
+        }));
+        let raw = fields.iter().map(|r| &body[r.clone()]).collect::<Vec<_>>();
+        let Some(slot) = Field::modern_table_slot(&raw) else {
+            continue;
+        };
+        let Some(field_id) = form_control_record_id(&raw) else {
+            continue;
+        };
+        let table = crate::scan_braced_fields(body, fields[slot].start)?;
+        let values = table.iter().map(|r| &body[r.clone()]).collect::<Vec<_>>();
+        let Some(id) = form_control_record_id(&values) else {
+            continue;
+        };
+        let Some(bar) = requests.get(&(field_id.to_owned(), id.to_owned())) else {
+            continue;
+        };
+        if !matched.insert((field_id, id)) {
+            bail!("ambiguous stored snapshot table");
+        }
+        if let Some(flag) = crate::stored_table::snapshot_bar_flag(body, &table, bar)? {
+            flags.push(flag);
+        }
+    }
+    for flag in flags {
+        body.replace_range(flag, "1");
     }
     Ok(())
 }
@@ -2935,6 +3010,17 @@ mod tests {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\">\r\n\t<ChildItems>\r\n\t\t<Table name=\"Rows\" id=\"1\">\r\n{property}\t\t</Table>\r\n\t</ChildItems>\r\n</Form>"
         )
+    }
+
+    #[test]
+    fn explicit_table_visibility_cannot_hide_an_unknown_location() {
+        for (location, shown) in [("Side", "auto"), ("Bottom", "sometimes")] {
+            let xml = hierarchy_table(&format!(
+                "\t\t\t<CommandBarLocation>{location}</CommandBarLocation>\r\n\
+                 \t\t\t<ShowCommandBar>{shown}</ShowCommandBar>\r\n"
+            ));
+            assert!(down_convert_xml_2_21_form(&xml, None, None).is_err());
+        }
     }
 
     #[test]
