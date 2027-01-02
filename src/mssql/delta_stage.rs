@@ -495,9 +495,16 @@ pub(crate) fn handler_slot_defaults(blob: &[u8]) -> Option<bool> {
 }
 
 /// Return whether all slots are default. Never infer a slot from a failed parse.
-fn visit_bindings(blob: &[u8], visit: impl FnMut(&str, &str, &'static str)) -> Option<bool> {
+fn visit_bindings(blob: &[u8], mut visit: impl FnMut(&str, &str, &'static str)) -> Option<bool> {
     let bytes = ibcmd_restructure::configuration_service::inflate_complete_row(blob).ok()?;
-    ibcmd_form_body::visit_form_handler_slots(std::str::from_utf8(&bytes).ok()?, visit)
+    ibcmd_form_body::visit_form_handler_slots(
+        std::str::from_utf8(&bytes).ok()?,
+        |owner, handler, mode| {
+            if handler != r#""""# {
+                visit(owner, handler, mode);
+            }
+        },
+    )
 }
 
 /// Count by command name or event identifier and handler. A single handler

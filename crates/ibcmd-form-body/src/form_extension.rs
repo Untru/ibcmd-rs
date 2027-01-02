@@ -331,7 +331,7 @@ impl EventOwner {
     }
 }
 
-/// Walk the complete stored envelope. Return whether every binding uses
+/// Visit stored slots including empty handlers. Return whether every binding uses
 /// its default slot, or None if the previous call modes cannot be read.
 pub fn visit_form_handler_slots(
     plain: &str,
@@ -359,9 +359,7 @@ pub fn visit_form_handler_slots(
     let mut binding = |owner: &str, handler: &str, code: &str, first: bool| {
         let mode = FormCommandActionCallType::from_slot_code(code.trim())?;
         defaults &= first && mode == FormCommandActionCallType::Before;
-        if handler.trim() != r#""""# {
-            visit(owner.trim(), handler.trim(), mode.xml_name());
-        }
+        visit(owner.trim(), handler.trim(), mode.xml_name());
         Some(())
     };
     let commands = fields(section(FormBodyFieldRole::Commands)?, 0)?;
