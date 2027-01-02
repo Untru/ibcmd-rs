@@ -156,7 +156,8 @@ struct Load<'a> {
     source_root: &'a Path,
 }
 
-fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<()> {
+fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<Option<PlatformSpec>> {
+    let mut target = load.platform;
     crate::platform::clear_export_platform();
     if let Some(platform) = load.platform {
         check_tree(platform, load.source_root, load.database)?;
@@ -169,7 +170,7 @@ fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<()> {
         user: load.user.as_ref().is_some_and(|user| user.is_none()),
     };
     if !open.any() {
-        return Ok(());
+        return Ok(target);
     }
     let settings = read_settings()?;
     let mut no_login = None;
@@ -196,12 +197,13 @@ fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<()> {
             // A source dialect does not identify an exact native writer.
             // Keep the legacy unprofiled spelling when only the tree chose it.
             if !matches!(resolved.source, SettingSource::SourceTree { .. }) {
+                target = resolved.configured_platform();
                 crate::platform::note_export_platform(resolved.value);
             }
             *load.source_version = Some(resolved.value.xml_version());
         }
     }
-    Ok(())
+    Ok(target)
 }
 
 /// `mssql-stage-source-objects`.
@@ -210,7 +212,7 @@ pub fn prepare_stage_source_objects_with(
     matches: &ArgMatches,
     load: Loader<'_>,
 ) -> Result<()> {
-    prepare_load(
+    args.platform = prepare_load(
         Load {
             platform: args.platform,
             explicit_xml: given(matches, "source_version"),
@@ -222,7 +224,8 @@ pub fn prepare_stage_source_objects_with(
             source_root: &args.source_root,
         },
         load,
-    )
+    )?;
+    Ok(())
 }
 
 /// `mssql-audit-source-parity` (it takes no login).
@@ -244,6 +247,7 @@ pub fn prepare_audit_source_parity_with(
         },
         load,
     )
+    .map(|_| ())
 }
 
 /// `mssql-dump-extension`.

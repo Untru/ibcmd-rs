@@ -37,6 +37,19 @@ const CONFIGINFO_KEY: &str = "configinfo";
 /// returned payload must be in the same representation as the corresponding
 /// base entry (`stored` or complete raw DEFLATE).
 pub trait OverlayCodec {
+    /// In-memory overlays apply entries in request order after preflight.
+    /// Dependent codecs can inspect the replacements already materialized.
+    /// Additional packed-only rows are available for owner-qualified lookups.
+    /// A decoded image supplies an empty map.
+    fn prepare_with_packed(
+        &mut self,
+        _target: &StoragePatchTarget,
+        _entries: &[StorageEntry],
+        _packed: &BTreeMap<&str, &[u8]>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Resolves a compiler outcome that explicitly requires one base entry.
     fn resolve_needs_base(
         &mut self,
@@ -109,7 +122,11 @@ pub struct OverlayReport {
     pub versions_updated: bool,
     pub configinfo_updated: bool,
     pub patch_sha256: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub output_image_sha256: String,
+    /// Packed-only overlays do not have a complete decoded image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_archive_sha256: Option<String>,
     pub changes: Vec<OverlayChangeReport>,
 }
 
@@ -452,7 +469,49 @@ pub fn apply_overlay<C: OverlayCodec>(
         codec.updates_configinfo(),
     )
     .map_err(OverlayError::Preflight)?;
-    let mut entries = base.entries().to_vec();
+    apply_plan(base.entries().to_vec(), patch, codec, limits, plan, None)
+}
+
+/// Consume only the entries retained by the indexed reader. Hashing the
+/// neutral image would require decoding every untouched payload as well.
+pub(crate) fn apply_selected(
+    base: StorageImage,
+    packed: &BTreeMap<&str, &[u8]>,
+    patch: &StoragePatch,
+    codec: &mut impl OverlayCodec,
+    limits: ResourceLimits,
+) -> Result<(StorageImage, OverlayReport), OverlayError> {
+    let plan = preflight(
+        &base,
+        patch,
+        codec.requires_versions(),
+        codec.updates_configinfo(),
+    )
+    .map_err(OverlayError::Preflight)?;
+    apply_plan(
+        base.into_entries(),
+        patch,
+        codec,
+        limits,
+        plan,
+        Some(packed),
+    )
+}
+
+fn apply_plan(
+    mut entries: Vec<StorageEntry>,
+    patch: &StoragePatch,
+    codec: &mut impl OverlayCodec,
+    limits: ResourceLimits,
+    plan: OverlayPlan,
+    remaining: Option<&BTreeMap<&str, &[u8]>>,
+) -> Result<(StorageImage, OverlayReport), OverlayError> {
+    let empty = BTreeMap::new();
+    let full_image = remaining.is_none();
+    let remaining = remaining.unwrap_or(&empty);
+    let original_manifest = plan
+        .configinfo_index
+        .map(|i| entries[i].payloads().packed().sha256());
     let mut changes = Vec::with_capacity(patch.len().saturating_add(1));
 
     for planned in &plan.entries {
@@ -460,11 +519,14 @@ pub fn apply_overlay<C: OverlayCodec>(
         let packed = match patch_entry.outcome() {
             StoragePatchOutcome::Compiled(payload) => payload.bytes().to_vec(),
             StoragePatchOutcome::NeedsBase { required, .. } => codec
-                .resolve_needs_base(
-                    patch_entry.target(),
-                    required,
-                    &entries[planned.required_base_index.expect("preflighted base")],
-                )
+                .prepare_with_packed(patch_entry.target(), &entries, remaining)
+                .and_then(|()| {
+                    codec.resolve_needs_base(
+                        patch_entry.target(),
+                        required,
+                        &entries[planned.required_base_index.expect("preflighted base")],
+                    )
+                })
                 .map_err(|message| OverlayError::NeedsBaseCodec {
                     logical_key: patch_entry.target().key().as_str().to_owned(),
                     required: required.as_str().to_owned(),
@@ -486,6 +548,7 @@ pub fn apply_overlay<C: OverlayCodec>(
             source,
             limits,
             &mut changes,
+            !full_image,
         )?;
     }
 
@@ -500,6 +563,7 @@ pub fn apply_overlay<C: OverlayCodec>(
             OverlayChangeSource::Versions,
             limits,
             &mut changes,
+            !full_image,
         )?;
     }
 
@@ -524,8 +588,7 @@ pub fn apply_overlay<C: OverlayCodec>(
             }
             changed_payloads.push((key.clone(), first.packed_payload().to_vec()));
         }
-        let original_before_sha256 =
-            Sha256Digest::for_bytes(base.entries()[configinfo_index].packed_payload()).to_string();
+        let original_before_sha256 = original_manifest.expect("planned configinfo").to_string();
         let packed = codec
             .update_configinfo(&entries[configinfo_index], &changed_payloads)
             .map_err(|message| OverlayError::ConfigInfoCodec { message })?;
@@ -536,6 +599,7 @@ pub fn apply_overlay<C: OverlayCodec>(
             OverlayChangeSource::ConfigInfo,
             limits,
             &mut changes,
+            !full_image,
         )?;
         // If the patch also explicitly replaced `configinfo`, collapse the
         // intermediate record so the report reflects base -> final directly.
@@ -563,14 +627,19 @@ pub fn apply_overlay<C: OverlayCodec>(
         .len();
     let report = OverlayReport {
         schema_version: 1,
-        base_entries: base.len(),
+        base_entries: image.len(),
         output_entries: image.len(),
         preserved_entries: image.len().saturating_sub(changed_physical),
         requested_entries: patch.len(),
         versions_updated: plan.versions_index.is_some(),
         configinfo_updated: plan.configinfo_index.is_some(),
         patch_sha256: patch.sha256().to_string(),
-        output_image_sha256: image.sha256().to_string(),
+        output_image_sha256: if full_image {
+            image.sha256().to_string()
+        } else {
+            String::new()
+        },
+        output_archive_sha256: None,
         changes,
     };
     Ok((image, report))
@@ -747,9 +816,21 @@ fn replace_payload(
     source: OverlayChangeSource,
     limits: ResourceLimits,
     changes: &mut Vec<OverlayChangeReport>,
+    verified: bool,
 ) -> Result<(), OverlayError> {
     let base = &entries[index];
     let encoding = compression_encoding(base.logical_key().as_str(), base.compression())?;
+    if verified && packed == base.packed_payload() {
+        let digest = base.payloads().packed().sha256().to_string();
+        changes.push(OverlayChangeReport {
+            logical_key: base.logical_key().as_str().to_owned(),
+            part_index: base.multipart().part_index(),
+            source,
+            before_sha256: digest.clone(),
+            after_sha256: digest,
+        });
+        return Ok(());
+    }
     let unpacked = decode_payload(encoding, &packed, limits)
         .map_err(|source| OverlayError::PayloadDecode {
             logical_key: base.logical_key().as_str().to_owned(),

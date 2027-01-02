@@ -357,8 +357,17 @@ pub trait OriginalSourceTree: std::fmt::Debug + Send + Sync {
     }
 }
 
+/// Ordinary trees own all their inputs. The form overlay can instead
+/// borrow a descriptor reader for the lifetime of one batch.
+pub type MetadataSourceContext = MetadataSourceWithReader<'static>;
+
+pub trait ContainerDescriptors: std::fmt::Debug + Send + Sync {
+    fn read(&self, path: &Path) -> Result<Option<Arc<Vec<u8>>>>;
+}
+
 #[derive(Debug, Clone)]
-pub struct MetadataSourceContext {
+pub struct MetadataSourceWithReader<'reader> {
+    descriptors: Option<&'reader dyn ContainerDescriptors>,
     source_root: PathBuf,
     /// Read-only names of the main configuration an extension extends, used
     /// only when an object file is absent from the extension's tree.
@@ -415,6 +424,8 @@ pub struct MetadataSourceContext {
     /// workstation every file open waits in the on-access scanner's queue;
     /// ERP УХ's stage re-read metadata XMLs 150 000 times, about 20 ms each.
     preloaded: PreloadedSourceFiles,
+    preloaded_only: bool,
+    failed_read: Arc<std::sync::OnceLock<String>>,
     /// Explicit operation-local original census, never a path-cache fallback.
     original_source: Option<Arc<dyn OriginalSourceTree>>,
     /// Shared by descriptor compilers for this input snapshot, never by path.
@@ -444,7 +455,7 @@ impl std::fmt::Debug for PreloadedSourceFiles {
     }
 }
 
-impl MetadataSourceContext {
+impl<'reader> MetadataSourceWithReader<'reader> {
     pub fn new(source_root: PathBuf) -> Self {
         Self {
             role_rights_source: Arc::new(SourceTreeRoleRightsSource::new(source_root.clone())),
@@ -470,6 +481,9 @@ impl MetadataSourceContext {
             script_variant: Arc::default(),
             moxel_object_refs: Arc::new(std::sync::OnceLock::new()),
             preloaded: PreloadedSourceFiles::default(),
+            preloaded_only: false,
+            descriptors: None,
+            failed_read: Arc::default(),
             original_source: None,
             tree_layout_8_5_1: Arc::default(),
             descriptor_context_cache: Arc::new(std::sync::OnceLock::new()),
@@ -604,7 +618,7 @@ impl MetadataSourceContext {
     }
 
     pub fn set_external_metadata_source(&mut self, root: PathBuf) {
-        self.external_metadata_source = Some(Arc::new(Self::new(root)));
+        self.external_metadata_source = Some(Arc::new(MetadataSourceContext::new(root)));
     }
 
     /// Preload derived compiler inputs without adding them to the source tree.
@@ -638,6 +652,41 @@ impl MetadataSourceContext {
             preloaded: PreloadedSourceFiles(files),
             ..Self::new(source_root)
         }
+    }
+
+    /// A virtual tree owned by a container. A missing name or Items file
+    /// must never resolve to a file on the host.
+    pub fn from_container(root: PathBuf, files: HashMap<PathBuf, Arc<Vec<u8>>>) -> Self {
+        let mut source = Self::with_preloaded(root, Arc::new(files));
+        source.preloaded_only = true;
+        Arc::make_mut(&mut source.role_rights_source).preloaded_only = true;
+        source
+    }
+
+    pub fn with_container_descriptors(mut self, reader: &'reader dyn ContainerDescriptors) -> Self {
+        self.descriptors = Some(reader);
+        Arc::make_mut(&mut self.role_rights_source).incomplete_inventory =
+            Some(self.failed_read.clone());
+        self
+    }
+
+    // Preloaded form files are only a subset of a lazy container. Record
+    // the refusal even when the caller treats a lookup as optional.
+    fn require_inventory(&self, operation: &str) -> Result<()> {
+        if self.descriptors.is_some() {
+            let reason = self
+                .failed_read
+                .get_or_init(|| format!("{operation} requires a complete descriptor inventory"));
+            anyhow::bail!("{reason}");
+        }
+        Ok(())
+    }
+
+    pub fn check_descriptor_reads(&self) -> Result<()> {
+        if let Some(reason) = self.failed_read.get() {
+            return Err(anyhow!("{reason}"));
+        }
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -678,8 +727,7 @@ impl MetadataSourceContext {
             }
             files.insert(path, xml);
         }
-        let mut context = Self::with_preloaded(source.canonical_root().to_owned(), Arc::new(files));
-        Arc::make_mut(&mut context.role_rights_source).use_preloaded_only();
+        let mut context = Self::from_container(source.canonical_root().to_owned(), files);
         context.original_source = Some(source);
         context.partial_descriptors = true;
         context.style_items = Arc::new(std::sync::OnceLock::from(styles));
@@ -723,15 +771,29 @@ impl MetadataSourceContext {
                 .read_original_path(path)
                 .map(SourceBytes::Shared)
                 .map_err(|error| {
-                    if self.partial_descriptors && is_not_found(&error) {
-                        std::io::Error::new(std::io::ErrorKind::NotFound, error.to_string())
+                    let kind = if is_not_found(&error) {
+                        std::io::ErrorKind::NotFound
                     } else {
-                        std::io::Error::other(error.to_string())
-                    }
+                        std::io::ErrorKind::Other
+                    };
+                    std::io::Error::new(kind, error.to_string())
                 });
         }
         match self.preloaded.0.get(path) {
             Some(bytes) => Ok(SourceBytes::Shared(bytes.clone())),
+            None if self.preloaded_only => {
+                if let Some(reader) = self.descriptors {
+                    match reader.read(path) {
+                        Ok(Some(bytes)) => return Ok(SourceBytes::Shared(bytes)),
+                        Ok(None) => {}
+                        Err(error) => {
+                            let reason = self.failed_read.get_or_init(|| format!("{error:#}"));
+                            return Err(std::io::Error::other(reason.clone()));
+                        }
+                    }
+                }
+                Err(std::io::ErrorKind::NotFound.into())
+            }
             None => fs::read(path).map(SourceBytes::Owned),
         }
     }
@@ -776,8 +838,27 @@ impl MetadataSourceContext {
     /// The tree's configuration style items: lowercase uuid -> name. A file
     /// that does not parse contributes nothing rather than failing the scan.
     fn dcs_style_items(&self) -> &BTreeMap<String, String> {
-        self.style_items
-            .get_or_init(|| style_reference_types_from_source_root(&self.source_root))
+        if self.require_inventory("DCS style lookup").is_err() {
+            static EMPTY: BTreeMap<String, String> = BTreeMap::new();
+            return &EMPTY;
+        }
+        self.style_items.get_or_init(|| {
+            if !self.preloaded_only {
+                return style_reference_types_from_source_root(&self.source_root);
+            }
+            let folder = self.source_root.join("StyleItems");
+            self.preloaded
+                .0
+                .iter()
+                .filter(|(path, _)| path.parent() == Some(folder.as_path()))
+                .filter_map(|(path, bytes)| {
+                    Some((
+                        parse_style_item_root_uuid(bytes)?,
+                        path.file_stem()?.to_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
     }
 
     /// One metadata object of the source tree, by `"<Class>.<Name>"`.
@@ -792,29 +873,35 @@ impl MetadataSourceContext {
         {
             return found.clone();
         }
-        let built = self.read_configuration_object(key);
+        let built = self.read_configuration_object(key).ok().flatten();
         if let Ok(mut cache) = self.configuration_objects.lock() {
             cache.insert(key.to_string(), built.clone());
         }
         built
     }
 
-    fn read_configuration_object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
-        let (class, name) = key.split_once('.')?;
-        let folder = configuration_object_source_folder(class)?;
+    fn read_configuration_object(&self, key: &str) -> Result<Option<Arc<ConfigurationObject>>> {
+        let Some((class, name)) = key.split_once('.') else {
+            return Ok(None);
+        };
+        let Some(folder) = configuration_object_source_folder(class) else {
+            return Ok(None);
+        };
         let path = self.source_root.join(folder).join(format!("{name}.xml"));
         let xml = match self.read_source(&path) {
             Ok(xml) => xml,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return self.external_configuration_object(key, self.external_objects.get(key)?);
+                if let Some(uuid) = self.external_objects.get(key) {
+                    return Ok(self.external_configuration_object(key, uuid));
+                }
+                return Err(error).with_context(|| format!("missing {key} at {}", path.display()));
             }
-            Err(_) => return None,
+            Err(error) => return Err(error).with_context(|| format!("cannot read {key}")),
         };
-        let declaration = parse_configuration_object_xml(&xml).ok().flatten()?;
+        let declaration = parse_configuration_object_xml(&xml)?
+            .with_context(|| format!("invalid descriptor for {key}"))?;
         let mut local = declaration.object;
-        if local.class != class {
-            return None;
-        }
+        anyhow::ensure!(local.class == class, "wrong descriptor class for {key}");
         if let Some(base_uuid) = declaration.extended_object_uuid {
             let mut names = self.external_objects.iter().filter(|(reference, uuid)| {
                 uuid.eq_ignore_ascii_case(&base_uuid)
@@ -833,7 +920,7 @@ impl MetadataSourceContext {
                 inherit_configuration_fields(&mut local.fields, &base.fields);
             }
         }
-        Some(Arc::new(local))
+        Ok(Some(Arc::new(local)))
     }
 
     fn external_configuration_object(
@@ -850,6 +937,7 @@ impl MetadataSourceContext {
     }
 
     pub fn moxel_object_refs(&self) -> Result<BTreeMap<String, String>> {
+        self.require_inventory("MOXCEL object lookup")?;
         let refs = self.moxel_object_refs.get_or_init(|| {
             let mut refs = BTreeMap::new();
             self.collect_simple_metadata_refs("CommonPictures", "CommonPicture", &mut refs)
@@ -869,15 +957,28 @@ impl MetadataSourceContext {
         refs: &mut BTreeMap<String, String>,
     ) -> Result<()> {
         let dir = self.source_root.join(folder);
-        if !dir.is_dir() {
-            return Ok(());
+        let mut paths = Vec::new();
+        if self.preloaded_only {
+            paths.extend(
+                self.preloaded
+                    .0
+                    .keys()
+                    .filter(|path| path.parent() == Some(dir.as_path()))
+                    .cloned(),
+            );
+            paths.sort();
+        } else if dir.is_dir() {
+            for entry in
+                fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))?
+            {
+                let path = entry?.path();
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
         }
-        for entry in
-            fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|value| value.to_str()) != Some("xml") {
+        for path in paths {
+            if path.extension().and_then(|value| value.to_str()) != Some("xml") {
                 continue;
             }
             let xml = self
@@ -903,17 +1004,14 @@ impl MetadataSourceContext {
             .join(format!("{name}.xml"));
         // Preserve the reason a common picture could not be read so that
         // a caller can distinguish an absent picture from a damaged tree.
-        let xml = match &self.original_source {
-            Some(source) => source.read_original_path(&path).map(SourceBytes::Shared),
-            None => match self.read_source(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(id) = self.external_objects.get(reference.trim()) {
-                        return Ok(id.clone());
-                    }
-                    Err(anyhow::Error::from(error))
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_objects.get(reference.trim()) {
+                    return Ok(id.clone());
                 }
-                other => other.map_err(anyhow::Error::from),
-            },
+                Err(error)
+            }
+            other => other,
         }
         .with_context(|| format!("failed to read CommonPicture XML {}", path.display()))?;
         let properties = parse_simple_metadata_xml_properties(&xml)?;
@@ -1028,6 +1126,7 @@ impl MetadataSourceContext {
     /// A detached colour may refer to a live style item when the default
     /// style is gone. No other object or inline child can supply that colour.
     fn check_style_color_id(&self, id: &str) -> Result<()> {
+        self.require_inventory("Style colour validation")?;
         let ids = self
             .non_style_ids
             .get_or_init(|| {
@@ -1084,7 +1183,9 @@ impl MetadataSourceContext {
                     .map(|(path, _)| root.join(path)),
             );
         } else {
-            ibcmd_xml::source_tree::check_overwrite(root)?;
+            if !self.preloaded_only {
+                ibcmd_xml::source_tree::check_overwrite(root)?;
+            }
             paths.extend(
                 self.preloaded
                     .0
@@ -1093,7 +1194,7 @@ impl MetadataSourceContext {
                     .cloned(),
             );
             let mut pending = Vec::new();
-            if root.try_exists()? {
+            if !self.preloaded_only && root.try_exists()? {
                 pending.push(root.to_owned());
             }
             while let Some(dir) = pending.pop() {
@@ -1421,7 +1522,7 @@ impl MetadataSourceContext {
 /// name (`MetadataSourceContext::name` is the inherent method, never this
 /// trait's), so a writer that reads the tree through the trait gets the very
 /// answers, errors and memoised values a call on the context gives.
-impl MetadataSource for MetadataSourceContext {
+impl MetadataSource for MetadataSourceWithReader<'_> {
     fn requires_resolved_names(&self) -> bool {
         self.partial_descriptors
     }
@@ -1435,7 +1536,7 @@ impl MetadataSource for MetadataSourceContext {
     }
 
     fn read_source(&self, path: &Path) -> std::io::Result<SourceBytes> {
-        MetadataSourceContext::read_source(self, path)
+        MetadataSourceWithReader::read_source(self, path)
     }
 
     fn configuration_xml(&self) -> std::io::Result<SourceBytes> {
@@ -1453,39 +1554,54 @@ impl MetadataSource for MetadataSourceContext {
     }
 
     fn configuration_uuid(&self) -> Option<String> {
-        MetadataSourceContext::configuration_uuid(self)
+        MetadataSourceWithReader::configuration_uuid(self)
     }
 
     fn configuration_object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
-        MetadataSourceContext::configuration_object(self, key)
+        MetadataSourceWithReader::configuration_object(self, key)
+    }
+
+    fn configuration_owner(&self, key: &str) -> Result<Option<Arc<ConfigurationObject>>> {
+        if let Ok(cache) = self.configuration_objects.lock()
+            && let Some(Some(found)) = cache.get(key)
+        {
+            return Ok(Some(found.clone()));
+        }
+        // The optional lookup also caches negative probes for common
+        // attributes. A cached miss alone cannot establish NotFound.
+        let object = self.read_configuration_object(key)?;
+        if let Ok(mut cache) = self.configuration_objects.lock() {
+            cache.insert(key.to_owned(), object.clone());
+        }
+        Ok(object)
     }
 
     fn resolve_metadata_type_id(&self, reference: &str) -> Result<String> {
-        MetadataSourceContext::resolve_metadata_type_id(self, reference)
+        MetadataSourceWithReader::resolve_metadata_type_id(self, reference)
     }
 
     fn resolve_metadata_reference_uuid(&self, reference: &str) -> Result<String> {
-        MetadataSourceContext::resolve_metadata_reference_uuid(self, reference)
+        MetadataSourceWithReader::resolve_metadata_reference_uuid(self, reference)
     }
 
     fn resolve_style_item_uuid(&self, reference: &str) -> Result<String> {
-        MetadataSourceContext::resolve_style_item_uuid(self, reference)
+        MetadataSourceWithReader::resolve_style_item_uuid(self, reference)
     }
 
     fn resolve_common_picture_uuid(&self, reference: &str) -> Result<String> {
-        MetadataSourceContext::resolve_common_picture_uuid(self, reference)
+        MetadataSourceWithReader::resolve_common_picture_uuid(self, reference)
     }
 
     fn resolve_command_group_uuid(&self, reference: &str) -> Result<String> {
-        MetadataSourceContext::resolve_command_group_uuid(self, reference)
+        MetadataSourceWithReader::resolve_command_group_uuid(self, reference)
     }
 
     fn resolve_command_reference_uuid(&self, reference: &str) -> Result<String> {
-        MetadataSourceContext::resolve_command_reference_uuid(self, reference)
+        MetadataSourceWithReader::resolve_command_reference_uuid(self, reference)
     }
 
     fn resolve_form_uuid(&self, reference: &str) -> Result<String> {
-        MetadataSourceContext::resolve_form_uuid(self, reference)
+        MetadataSourceWithReader::resolve_form_uuid(self, reference)
     }
 
     fn resolve_metadata_child_uuid(
@@ -1494,7 +1610,7 @@ impl MetadataSource for MetadataSourceContext {
         child_kind: &str,
         child_name: &str,
     ) -> Result<String> {
-        MetadataSourceContext::resolve_metadata_child_uuid(
+        MetadataSourceWithReader::resolve_metadata_child_uuid(
             self,
             owner_reference,
             child_kind,
@@ -1503,11 +1619,11 @@ impl MetadataSource for MetadataSourceContext {
     }
 
     fn resolve_predefined_item_id(&self, owner_reference: &str, item_name: &str) -> Result<String> {
-        MetadataSourceContext::resolve_predefined_item_id(self, owner_reference, item_name)
+        MetadataSourceWithReader::resolve_predefined_item_id(self, owner_reference, item_name)
     }
 
     fn information_register_master_dimensions(&self, register: &str) -> Result<Vec<String>> {
-        MetadataSourceContext::information_register_master_dimensions(self, register)
+        MetadataSourceWithReader::information_register_master_dimensions(self, register)
     }
 
     fn resolve_simple_metadata_uuid(
@@ -1517,7 +1633,7 @@ impl MetadataSource for MetadataSourceContext {
         folder: &str,
         prefix: &str,
     ) -> Result<String> {
-        MetadataSourceContext::resolve_simple_metadata_uuid(
+        MetadataSourceWithReader::resolve_simple_metadata_uuid(
             self,
             reference,
             expected_kind,
@@ -1527,19 +1643,19 @@ impl MetadataSource for MetadataSourceContext {
     }
 
     fn dcs_generated_type_id(&self, name: &str) -> Option<String> {
-        MetadataSourceContext::dcs_generated_type_id(self, name)
+        MetadataSourceWithReader::dcs_generated_type_id(self, name)
     }
 
     fn dcs_style_items(&self) -> &BTreeMap<String, String> {
-        MetadataSourceContext::dcs_style_items(self)
+        MetadataSourceWithReader::dcs_style_items(self)
     }
 
     fn moxel_object_refs(&self) -> Result<BTreeMap<String, String>> {
-        MetadataSourceContext::moxel_object_refs(self)
+        MetadataSourceWithReader::moxel_object_refs(self)
     }
 
     fn help_reference(&self, reference: &str) -> Result<HelpReference> {
-        MetadataSourceContext::help_reference(self, reference)
+        MetadataSourceWithReader::help_reference(self, reference)
     }
 
     fn interface_memo(&self) -> &Mutex<InterfaceResolutionMemo> {
@@ -1547,7 +1663,7 @@ impl MetadataSource for MetadataSourceContext {
     }
 }
 
-impl MetadataSourceContext {
+impl MetadataSourceWithReader<'_> {
     /// The uuid a readable help reference names, read from the source tree
     /// and memoised: an object, a nested subsystem, a form, a template, a
     /// recalculation, a command, a common picture or the configuration itself
@@ -2942,28 +3058,20 @@ pub fn pack_form_body_blob_from_module_text(
     base_blob: &[u8],
     module_text: &[u8],
 ) -> Result<PackedRawDeflatedBlob> {
-    pack_form_body_blob_from_form_xml(base_blob, &[], Some(module_text))
+    ibcmd_form_writer::replace_form_module(base_blob, module_text)
 }
 
-pub fn pack_form_body_blob_from_form_xml(
+#[cfg(test)]
+fn pack_form_body_blob_from_form_xml(
     base_blob: &[u8],
     form_xml: &[u8],
     module_text: Option<&[u8]>,
-) -> Result<PackedRawDeflatedBlob> {
-    pack_form_body_blob_from_form_xml_with_source(base_blob, form_xml, module_text, None)
-}
-
-pub fn pack_form_body_blob_from_form_xml_with_source(
-    base_blob: &[u8],
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&MetadataSourceContext>,
 ) -> Result<PackedRawDeflatedBlob> {
     pack_form_body_blob_from_form_xml_with_source_and_assets(
         base_blob,
         form_xml,
         module_text,
-        source,
+        None,
         None,
     )
 }
@@ -3937,7 +4045,7 @@ fn role_child_object_tag(tag: &str) -> Option<&'static str> {
     }
 }
 
-impl MetadataSourceContext {
+impl MetadataSourceWithReader<'_> {
     fn resolve_configuration_uuid(&self, reference: &str) -> Result<String> {
         let expected_name = reference
             .trim()
@@ -7229,7 +7337,7 @@ fn defined_type_name_from_reference(reference: &str) -> Result<&str> {
     }
 }
 
-impl ConfigurationObjects for MetadataSourceContext {
+impl ConfigurationObjects for MetadataSourceWithReader<'_> {
     fn object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
         self.configuration_object(key)
     }
@@ -7636,6 +7744,94 @@ pub fn xml_attr_value(event: &BytesStart<'_>, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{deflate_raw, inflate_raw};
+
+    #[test]
+    fn only_container_paths_read_by_the_writer_trigger_export() -> anyhow::Result<()> {
+        use std::{
+            path::Path,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+        #[derive(Debug, Default)]
+        struct Reader(AtomicUsize);
+        impl super::ContainerDescriptors for Reader {
+            fn read(&self, path: &Path) -> anyhow::Result<Option<Arc<Vec<u8>>>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("failed descriptor {}", path.display())
+            }
+        }
+        let reader = Reader::default();
+        let source =
+            super::MetadataSourceWithReader::from_container("overlay".into(), Default::default())
+                .with_container_descriptors(&reader);
+        source.check_descriptor_reads()?;
+        assert_eq!(reader.0.load(Ordering::Relaxed), 0);
+        assert!(source.configuration_object("Catalog.Probe").is_none());
+        assert_eq!(reader.0.load(Ordering::Relaxed), 1);
+        let reason = source.check_descriptor_reads().unwrap_err().to_string();
+        assert!(reason.contains("Probe.xml") && reason.contains("failed descriptor"));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_container_files_cannot_supply_metadata_inventories() {
+        use super::role_rights_writer::RoleRightsSource;
+        #[derive(Debug)]
+        struct Reader;
+        impl super::ContainerDescriptors for Reader {
+            fn read(&self, _: &std::path::Path) -> anyhow::Result<Option<std::sync::Arc<Vec<u8>>>> {
+                Ok(None)
+            }
+        }
+        let source = || {
+            super::MetadataSourceWithReader::from_container("overlay".into(), Default::default())
+                .with_container_descriptors(&Reader)
+        };
+        let styles = source();
+        assert!(styles.dcs_style_items().is_empty());
+        assert!(styles.check_descriptor_reads().is_err());
+        assert!(source().moxel_object_refs().is_err());
+        assert!(
+            source()
+                .check_style_color_id("10000000-0000-4000-8000-000000000001")
+                .is_err()
+        );
+        let roles = source();
+        assert!(
+            roles
+                .role_rights_source()
+                .metadata_object_uuid("Catalog.Probe")
+                .is_err()
+        );
+        assert!(roles.check_descriptor_reads().is_err());
+    }
+
+    #[test]
+    fn container_source_reads_items_and_styles_without_host_fallback() -> anyhow::Result<()> {
+        use std::{collections::HashMap, path::PathBuf, sync::Arc};
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let id = "10000000-0000-4000-8000-000000000001";
+        let style = format!(
+            r#"<MetaDataObject><StyleItem uuid="{id}"><Properties><Name>Accent</Name></Properties></StyleItem></MetaDataObject>"#
+        );
+        let picture = root.join("Items/Icon/Picture.png");
+        let files = HashMap::from([
+            (
+                root.join("StyleItems/Accent.xml"),
+                Arc::new(style.into_bytes()),
+            ),
+            (picture.clone(), Arc::new(vec![1, 2, 3])),
+        ]);
+        let source = super::MetadataSourceContext::from_container(root.clone(), files);
+        assert_eq!(source.dcs_style_items()[id], "Accent");
+        assert_eq!(source.moxel_object_refs()?[id], "StyleItem.Accent");
+        assert_eq!(source.resolve_style_item_uuid("StyleItem.Accent")?, id);
+        assert_eq!(source.read_source(&picture)?.into_vec(), [1, 2, 3]);
+        assert!(source.read_source(&root.join("Cargo.toml")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn adopted_register_inherits_only_an_omitted_write_mode_from_the_matched_owner() {

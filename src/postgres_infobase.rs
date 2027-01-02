@@ -42,6 +42,7 @@ pub(crate) fn import(
             read_rows(connection, "config")?,
             &source_root,
             source_version,
+            config.staging_platform,
             args,
         )?;
         let before = write_xml_stage(connection, &stage.rows)
@@ -538,6 +539,7 @@ mod xml_copy_tests {
             xml_version_given: true,
             file_infobase: None,
             file_platform: None,
+            staging_platform: None,
             postgres_snapshot: None,
             trust_server_certificate: false,
         };

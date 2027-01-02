@@ -3815,7 +3815,7 @@ pub(super) fn configuration_modes(
 /// Compatibility and script variant are in the common prefix of all
 /// measured revisions. Read the actual tuple from the root envelope without
 /// padding its tail or mistaking a nested value for the properties record.
-fn configuration_root_fields(text: &str) -> Option<Vec<&str>> {
+pub(super) fn configuration_root_fields(text: &str) -> Option<Vec<&str>> {
     use ibcmd_format_schema::configuration as cfg;
     use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
 

@@ -229,8 +229,9 @@ fn add_selected_service_rows(
     }
     let mut changed = delta.keys().cloned().collect::<Vec<_>>();
     let patched = if file_partial {
-        // A native file import stamps all three services even if the applied
-        // generation omitted them. Never synthesize a missing object stamp.
+        // Service stamps depend on import history, even on V79. Native
+        // partial import renews all three regardless of which were present.
+        // Only these physical rows can acquire a missing stamp.
         let services = ["root", "version", "versions"];
         changed.extend(services.map(str::to_owned));
         let patched = crate::module_blob::patch_versions_blob_bytes_allowing_additions(
@@ -329,10 +330,11 @@ fn plan_published(
         let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape_and_v79(
             &configuration,
         )?;
+        let storage = Some((shape, &configuration));
         return ibcmd_form_writer::with_container_settings(
             move || flags.clone(),
             false,
-            || plan_members(platform, file, source, published, names, Some(shape)),
+            || plan_members(platform, file, source, published, names, storage),
         );
     }
     plan_members(platform, file, source, published, names, None)
@@ -344,12 +346,12 @@ fn plan_members(
     source: &SelectedSource,
     published: BTreeMap<String, Arc<Vec<u8>>>,
     names: BTreeSet<String>,
-    shape: Option<partial::StoredShape>,
+    storage: Option<(partial::StoredShape, &crate::metadata_model::brace::Brace)>,
 ) -> Result<Stage> {
+    let shape = storage.map(|(shape, _)| shape);
     let partial = shape.is_some();
-    let active_version = ibcmd_restructure::configuration_service::parse_version_plain(
-        &ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?,
-    )?;
+    let version_bytes =
+        ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?;
     let active_versions =
         ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
             &ibcmd_restructure::configuration_service::inflate_complete_row(
@@ -376,13 +378,24 @@ fn plan_members(
         })
         .collect::<Result<Vec<_>>>()?;
     let owners = stored.resolve(&owner_names)?;
-    if let Some(shape) = shape {
-        for owner in &owners {
-            if matches!(owner.kind.as_str(), "Form" | "CommonForm") {
-                partial::measured_layout(&owner.kind, platform, shape, source.version)?;
-            }
-        }
-    }
+    let infer_templates = partial && platform.display() == partial::TEMPLATE_RELEASE;
+    let active_version = if let Some((shape, configuration)) = storage
+        && let Some(asset) = owners.iter().find(|owner| {
+            matches!(owner.kind.as_str(), "Form" | "CommonForm")
+                || (infer_templates
+                    && matches!(owner.kind.as_str(), "Template" | COMMON_TEMPLATE_KIND))
+        }) {
+        let profile = partial::check_form_layout(&asset.kind, platform, shape, source.version)?;
+        let facts =
+            crate::metadata_model::root::export::configuration_service_facts(configuration)?;
+        crate::metadata_model::root::validate_service_version_plain(
+            &version_bytes,
+            facts.compatibility,
+            profile.as_str(),
+        )?
+    } else {
+        ibcmd_restructure::configuration_service::parse_version_plain(&version_bytes)?
+    };
     let mut delta = BTreeMap::<String, Vec<u8>>::new();
     let selected = source
         .selection
@@ -564,6 +577,7 @@ fn plan_members(
                 );
             let profile = match platform.native_profile() {
                 _ if file_1150 => BootstrapProfile::Platform85,
+                None if infer_templates => BootstrapProfile::Platform83,
                 Some(MssqlNativePlatformProfile::Platform8_3_27_2214) => {
                     BootstrapProfile::Platform83
                 }

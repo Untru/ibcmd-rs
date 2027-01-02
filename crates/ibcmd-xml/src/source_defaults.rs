@@ -46,8 +46,8 @@ pub use adopted_form_titles::project_inherited_base_form_titles;
 pub use extension_readback::extension_readback_equal;
 pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{
-    managed_form_load_equal, partial_form_title_order_equal, project_form_bound_write_events,
-    project_form_structural_readback,
+    managed_form_load_equal, project_form_bound_write_events, project_form_structural_readback,
+    project_managed_form_load,
 };
 pub(crate) use table_bars::project_table_bars;
 pub use table_bars::{
@@ -423,6 +423,117 @@ fn compare(expected: &[u8], actual: &[u8], mode: Comparison) -> bool {
 /// Designer values. Explicit non-defaults and every unknown property remain.
 pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, Comparison::FormReadback)
+}
+
+/// Overlay read-back only. The exporter omits explicit scalar defaults.
+/// Consult the measured control and dialect only after writing. Never use
+/// these values to fill a missing property or to decide whether to write.
+pub fn overlay_form_readback_equal(expected: &[u8], actual: &[u8]) -> bool {
+    use ibcmd_schema::form_slots::Build;
+
+    fn project(source: &XmlElement, back: &XmlElement, build: Build, owner: bool) -> XmlElement {
+        let tag = source.name().raw();
+        let mut children = Vec::new();
+        for child in source.children() {
+            if let XmlNode::Element(e) = child {
+                let name = e.name().raw();
+                if owner
+                    && let Some(default) = build
+                        .property(tag, name)
+                        .and_then(|p| p.default_xml.as_deref())
+                    && scalar(source, name) == Some(default)
+                    && !elements(back).any(|field| field.name().raw() == name)
+                {
+                    continue;
+                }
+                if (owner && name == "ChildItems"
+                    || !owner && attr(e, "id").is_some() && attr(e, "name").is_some())
+                    && let Some(other) = counterpart(e, Some(back))
+                {
+                    children.push(XmlNode::Element(project(e, other, build, !owner)));
+                    continue;
+                }
+            }
+            children.push(child.clone());
+        }
+        source.with_children(children)
+    }
+
+    if form_source_input_equal(expected, actual) || managed_form_load_equal(expected, actual) {
+        return true;
+    }
+    let (Ok(source), Ok(back)) = (
+        XmlReader::from_slice(expected),
+        XmlReader::from_slice(actual),
+    ) else {
+        return false;
+    };
+    let root = source.root();
+    if root.name().raw() != "Form"
+        || namespace(root) != Some("http://v8.1c.ru/8.3/xcf/logform")
+        || attr(root, "xml:space").is_some()
+        || elements(root).any(|e| e.name().raw() == "BaseForm")
+    {
+        return false;
+    }
+    let build = match attr(root, "version") {
+        Some("2.20") => Build::V827,
+        Some("2.21") => Build::V851,
+        Some("2.22") => Build::V854,
+        _ => return false,
+    };
+    let mut projected = project(root, back.root(), build, true);
+    // The form exporter always writes an Attributes section. A form
+    // without declarations can omit the final empty section on input.
+    // The overlay writer also verifies identical fresh bodies for both
+    // spellings. Never accept a missing declaration or a duplicate block.
+    if !elements(root).any(|e| e.name().raw() == "Attributes")
+        && let Some(section) = elements(back.root()).last()
+        && section.name().raw() == "Attributes"
+        && section.attributes().is_empty()
+        && section.children().is_empty()
+    {
+        let mut children = projected.children().to_vec();
+        children.push(XmlNode::Element(section.clone()));
+        projected = projected.with_children(children);
+    }
+    documents_equal(&source.with_root(projected), &back)
+}
+
+#[test]
+fn overlay_readback_allows_only_the_empty_final_attribute_section() {
+    let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="Bar" id="-1"/></Form>"#;
+    let matches = |section: &str| {
+        let back = form.replace("</Form>", &format!("{section}</Form>"));
+        overlay_form_readback_equal(form.as_bytes(), back.as_bytes())
+    };
+    assert!(matches("<Attributes/>"));
+    assert!(!matches("<Attributes/><Attributes/>"));
+    assert!(!matches("<Attributes><Attribute/></Attributes>"));
+    assert!(!matches("<Attributes extra='1'/>"));
+}
+
+#[test]
+fn overlay_only_ignores_unique_explicit_defaults_on_the_measured_control() {
+    let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoTitle>true</AutoTitle><ChildItems><Table name="Grid" id="1"><ChangeRowOrder>true</ChangeRowOrder></Table></ChildItems></Form>"#;
+    let back = form
+        .replace("<AutoTitle>true</AutoTitle>", "")
+        .replace("<ChangeRowOrder>true</ChangeRowOrder>", "");
+    assert!(overlay_form_readback_equal(
+        form.as_bytes(),
+        back.as_bytes()
+    ));
+    for edit in [
+        form.replace("true", "false"),
+        form.replace("ChangeRowOrder", "Unknown"),
+        form.replace("</AutoTitle>", "</AutoTitle><AutoTitle>true</AutoTitle>"),
+        form.replace("<ChangeRowOrder>", r#"<ChangeRowOrder extra="1">"#),
+    ] {
+        assert!(!overlay_form_readback_equal(
+            edit.as_bytes(),
+            back.as_bytes()
+        ));
+    }
 }
 
 /// Compare a stored export to an edit before import. A newly explicit table

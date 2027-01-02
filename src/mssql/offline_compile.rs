@@ -123,7 +123,20 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_child_syncs =
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
+    let mut retained_layouts = std::collections::HashMap::new();
+    let mut changed = std::collections::HashSet::<&str>::new();
+    let mut target = None;
     let (main, mut register_descriptors, external_owner) = match context {
+        Some(crate::load::CompileContext::Main {
+            changed: paths,
+            platform,
+        }) => {
+            changed.extend(paths.iter().map(String::as_str));
+            target = platform.and_then(|p| {
+                ibcmd_format_schema::ProfileId::from_xml_version(p.xml_version().as_str())
+            });
+            (None, Default::default(), None)
+        }
         Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
         Some(crate::load::CompileContext::External(owner)) => {
             (None, Default::default(), Some(owner))
@@ -132,13 +145,33 @@ pub(crate) fn compile_source_rows_offline_with_base(
     };
     let mut register_ids = std::collections::BTreeSet::new();
     let mut in_base = |xml: &PathBuf| -> Result<bool> {
-        let fresh = fresh.contains(&relative(xml));
-        if fresh && !extension && main.is_none() {
-            return Ok(false);
-        }
+        let path = relative(xml);
+        let fresh = fresh.contains(&path);
         let bytes =
             fs::read(xml).with_context(|| format!("failed to read XML {}", xml.display()))?;
         let properties = parse_simple_metadata_xml_properties(&bytes)?;
+        // An owner rebuilt for a membership edit is still the same owner.
+        // Header-only edits and permutations take the in-place patch below.
+        if configuration
+            && external_owner.is_none()
+            && matches!(
+                properties.kind.as_str(),
+                ibcmd_schema::metadata_kind::ENUM_KIND | ibcmd_schema::metadata_kind::REPORT_KIND
+            )
+            && let Some(stored) = base_rows_for_structure.get(&properties.uuid)
+            && (fresh || changed.contains(path.as_str()) && !same_children(&bytes, stored))
+        {
+            let row = brace::parse_row_strict(stored.as_bytes())?;
+            if let Some(layout) =
+                ibcmd_metadata_model::metadata_model::RecordLayout::stored(&properties.kind, &row)?
+            {
+                retained_layouts.insert(xml.clone(), (layout, target));
+            }
+            return Ok(false);
+        }
+        if fresh && !extension && main.is_none() {
+            return Ok(false);
+        }
         let metadata = crate::metadata_model::xml::MetadataXml::parse(&bytes)?;
         let object = metadata.object()?;
         let adopted = is_adopted(object);
@@ -324,6 +357,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
                         &new_xmls,
                         main,
                         &register_descriptors,
+                        retained_layouts,
                     )
                 },
             )
@@ -437,10 +471,37 @@ fn collections_layout(node: &Brace) -> Option<(usize, usize)> {
     None
 }
 
+fn is_v4_header(fields: &[Brace]) -> bool {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+
+    let [
+        tag,
+        identity,
+        Brace::Str(_),
+        Brace::List(_),
+        Brace::Str(_),
+        ..,
+    ] = fields
+    else {
+        return false;
+    };
+    if tag.as_atom() != Some(MdHeaderRevision::V4.tag())
+        || !MdHeaderRevision::V4
+            .spec()
+            .is_some_and(|spec| fields.len() >= spec.fixed_arity())
+    {
+        return false;
+    }
+    matches!(identity.as_list(), Some([version, reserved, id])
+        if version.as_atom() == Some("1")
+            && reserved.as_atom() == Some("0")
+            && id.as_atom().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()))
+}
+
 /// A current metadata header may have an adoption tail of variable length.
 fn metadata_header_id(node: &Brace) -> Option<&str> {
     let fields = node.as_list()?;
-    if fields.first().and_then(Brace::as_atom) == Some("3")
+    if (fields.first().and_then(Brace::as_atom) == Some("3") || is_v4_header(fields))
         && fields.get(2).and_then(Brace::as_str).is_some()
         && let Some([revision, reserved, id]) = fields.get(1).and_then(Brace::as_list)
         && revision.as_atom() == Some("1")
@@ -660,7 +721,7 @@ fn patch_child_headers(
         let Some(items) = node.as_list_mut() else {
             return;
         };
-        if items.first().and_then(Brace::as_atom) == Some("3") {
+        if items.first().and_then(Brace::as_atom) == Some("3") || is_v4_header(items) {
             let uuid = items
                 .get(1)
                 .and_then(Brace::as_list)
@@ -729,18 +790,24 @@ mod child_header_tests {
         let xml = crate::metadata_model::xml::MetadataXml::parse(format!(
             "<MetaDataObject><DataProcessor><ChildObjects><Attribute uuid=\"{id}\"><Properties><Name>Field</Name><Synonym/><Comment>edited</Comment></Properties></Attribute></ChildObjects></DataProcessor></MetaDataObject>"
         ).as_bytes()).unwrap();
-        let row = format!("{{1,{{3,{{1,0,{id}}},\"Field\",{{0}},\"old\",7,8,9,10}}}}");
-        let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
-        let result = patch_child_headers(Some(&xml), &packed, false).unwrap();
-        let result = crate::metadata_model::brace::parse_row(
-            &crate::module_blob::inflate_raw(&result).unwrap(),
-        )
-        .unwrap();
-        let expected = row.replace("\"old\"", "\"edited\"");
-        assert_eq!(
-            result,
-            crate::metadata_model::brace::parse_row(expected.as_bytes()).unwrap()
-        );
+        for (version, tail) in [
+            ("3", "7,8,9,10"),
+            ("4", "0,0,00000000-0000-0000-0000-000000000000,0,0,3"),
+        ] {
+            let row = format!(r#"{{1,{{{version},{{1,0,{id}}},"Field",{{0}},"old",{tail}}}}}"#);
+            let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
+            let result = patch_child_headers(Some(&xml), &packed, false).unwrap();
+            let result = crate::metadata_model::brace::parse_row(
+                &crate::module_blob::inflate_raw(&result).unwrap(),
+            )
+            .unwrap();
+            let expected = row.replace("\"old\"", "\"edited\"");
+            assert_eq!(metadata_header_id(&result), Some(id));
+            assert_eq!(
+                result,
+                crate::metadata_model::brace::parse_row(expected.as_bytes()).unwrap()
+            );
+        }
     }
 
     #[test]
@@ -858,7 +925,7 @@ use ibcmd_form_writer::adopted_form;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn form_patch_checks_stored_roots_and_reuses_unresolved_storage() -> anyhow::Result<()> {
+    fn stored_import_checks_roots_and_rebuilds_uuid_storage_without_a_tree() -> anyhow::Result<()> {
         let root = crate::test_scratch::TestScratch::new("form-root-patch");
         let metadata = root.join("CommonForms/Item.xml");
         let form = root.join("CommonForms/Item/Ext/Form.xml");
@@ -922,15 +989,16 @@ mod tests {
                 expected.as_bytes()
             );
 
-            // The range writer can edit ReadOnly in isolation. Staging also
-            // needs a recognized root to exclude hidden handler bindings.
-            let updated = stage("2.21", base, source);
+            // A range edit needs only ReadOnly. Without verified staging a
+            // short root 59 that cannot be exported for comparison is a
+            // warning; hidden handlers still refuse the edit itself.
+            let staged = stage("2.21", base, source);
             if marker == "59" {
-                assert_eq!(updated?.as_slice(), expected.as_bytes());
+                assert_eq!(staged?.as_slice(), expected.as_bytes());
             } else {
-                let error = updated.unwrap_err();
                 assert!(
-                    error
+                    staged
+                        .unwrap_err()
                         .to_string()
                         .contains("cannot compile implicit handler slots")
                 );
@@ -948,8 +1016,8 @@ mod tests {
             );
         }
 
-        // The native writer needs a resolver even for a bare storage UUID.
-        // A range patch can retain that binding and change only ReadOnly.
+        // A bare storage UUID is a complete binding. Changing the UUID
+        // must change the stored reference even without a descriptor tree.
         let context = super::MetadataSourceContext::new(root.to_path_buf());
         let pack = |xml: &str| {
             crate::module_blob::pack_native_form_body_blob(
@@ -962,12 +1030,61 @@ mod tests {
         let original = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
             <SettingsStorage>bbbbbbbb-0000-4000-8000-000000000002</SettingsStorage>
             <ReadOnly>false</ReadOnly><AutoCommandBar name="Bar" id="-1"/></Form>"#;
-        let edited = original.replace("false", "true");
+        let edited = original
+            .replace("false", "true")
+            .replace("bbbbbbbb-", "cccccccc-");
         let base = pack(original)?;
         let expected = pack(&edited)?;
         assert_ne!(base.blob, expected.blob);
         let updated = stage("2.21", base.blob, &edited)?;
         assert_eq!(updated, crate::module_blob::inflate_raw(&expected.blob)?);
+        let plain = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+            <AutoCommandBar name="Bar" id="-1"/></Form>"#;
+        let base = pack(plain)?;
+        let export =
+            crate::mssql_dump::extract_form_body_xml_strict(&base.blob, &Default::default())
+                .unwrap();
+        let before = crate::module_blob::inflate_raw(&base.blob)?;
+        assert_eq!(stage("2.20", base.blob.clone(), &export)?, before);
+        let unbound = plain.replace(
+            "</Form>",
+            r#"<ChildItems><Button name="Run" id="1"><Type>UsualButton</Type>
+            <CommandName>Form.Command.Gone</CommandName><ExtendedTooltip name="Tip" id="2"/>
+            </Button></ChildItems></Form>"#,
+        );
+        let error = stage("2.20", base.blob.clone(), &unbound).unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("Form.Command.Gone"), "{reason}");
+        assert!(!reason.contains("cannot be patched"), "{reason}");
+
+        for (field, reason) in [
+            (
+                r#"<ChildItems><InputField name="Field" id="1"><DataPath>Gone</DataPath>
+            <ContextMenu name="Menu" id="2"/><ExtendedTooltip name="Tip" id="3"/>
+            </InputField></ChildItems>"#,
+                "Gone",
+            ),
+            ("<ReadOnly>maybe</ReadOnly>", "ReadOnly"),
+        ] {
+            let edit = plain.replace("</Form>", &format!("{field}</Form>"));
+            let error = stage("2.20", base.blob.clone(), &edit).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+
+        // A partial edit without services has no measured full writer.
+        let sparse = stage("2.20", base.blob, source)?;
+        let parsed = ibcmd_form_body::parse_form_body_plain(std::str::from_utf8(&sparse)?)?;
+        assert_eq!(parsed.module_text, "stored");
+        let sparse = crate::module_blob::deflate_raw(&sparse)?;
+        let exported =
+            crate::mssql_dump::extract_form_body_xml_strict(&sparse, &Default::default()).unwrap();
+        assert!(exported.contains("<ReadOnly>true</ReadOnly>"), "{exported}");
+        let module = form.with_extension("").join("Module.bsl");
+        std::fs::create_dir_all(module.parent().unwrap())?;
+        std::fs::write(&module, b"// new")?;
+        let modified = stage("2.20", sparse.clone(), &exported)?;
+        let expected = ibcmd_form_writer::replace_form_module(&sparse, b"// new")?;
+        assert_eq!(modified, crate::module_blob::inflate_raw(&expected.blob)?);
         Ok(())
     }
 

@@ -254,50 +254,6 @@ fn write_extension(form: &XmlElement) -> Result<Option<(WriteExtension, &XmlElem
     Ok(Some((extension, attribute)))
 }
 
-/// Partial import accepts a localized Title immediately after the catalog
-/// item scope. The writer emits Title first. Move just those two unique
-/// root properties and compare the entire document, including both values.
-pub fn partial_form_title_order_equal(expected: &[u8], actual: &[u8]) -> bool {
-    let (Ok(source), Ok(back)) = (
-        XmlReader::from_slice(expected),
-        XmlReader::from_slice(actual),
-    ) else {
-        return false;
-    };
-    let root = source.root();
-    if root.name().raw() != "Form"
-        || namespace(root) != Some(FORM_NS)
-        || !matches!(attr(root, "version"), Some("2.20" | "2.21"))
-        || attr(root, "xml:space").is_some()
-        || !declares(root, "v8", CORE_NS)
-        || super::scalar(root, "UseForFoldersAndItems") != Some("Items")
-        || unique_element(root, "UseForFoldersAndItems", |_| true).is_none()
-        || unique_element(root, "Title", |_| true).is_none()
-        || elements(root).any(|e| e.name().local() == "BaseForm")
-    {
-        return false;
-    }
-    let mut nodes =
-        root.children().iter().enumerate().filter(
-            |(_, node)| !matches!(node, XmlNode::Text(text) if text.value().trim().is_empty()),
-        );
-    let (Some((scope, XmlNode::Element(first))), Some((title, XmlNode::Element(second)))) =
-        (nodes.next(), nodes.next())
-    else {
-        return false;
-    };
-    if first.name().raw() != "UseForFoldersAndItems"
-        || second.name().raw() != "Title"
-        || !second.attributes().is_empty()
-        || !elements(second).any(|e| e.name().raw() == "v8:item")
-    {
-        return false;
-    }
-    let mut children = root.children().to_vec();
-    children.swap(scope, title);
-    super::documents_equal(&source.with_root(root.with_children(children)), &back)
-}
-
 fn project_catalog_item_scope(source: &XmlElement, native: &XmlElement) -> Option<XmlElement> {
     const PROPERTY: &str = "UseForFoldersAndItems";
     const DEFAULT: &str = "Items";
@@ -392,18 +348,32 @@ pub fn managed_form_load_equal(expected: &[u8], actual: &[u8]) -> bool {
     {
         return true;
     }
-    let root = bars.as_ref().unwrap_or(root);
+    load_form_defaults(expected, bars.as_ref().unwrap_or(root), back.root())
+        .is_some_and(|updated| super::documents_equal(&source.with_root(updated), &back))
+}
+
+/// Apply the same file-load defaults when explaining a partial mismatch.
+pub fn project_managed_form_load(expected: &[u8], actual: &[u8]) -> Option<Vec<u8>> {
+    let source = XmlReader::from_slice(expected).ok()?;
+    let back = XmlReader::from_slice(actual).ok()?;
+    let bars = super::project_table_bars(source.root());
+    let root = bars.as_ref().unwrap_or(source.root());
+    let projected = load_form_defaults(expected, root, back.root()).or(bars)?;
+    XmlWriter::to_vec(&source.with_root(projected), LexicalPolicy::Preserve).ok()
+}
+
+fn load_form_defaults(expected: &[u8], root: &XmlElement, back: &XmlElement) -> Option<XmlElement> {
     if root.name().raw() != "Form"
         || namespace(root) != Some(FORM_NS)
         || attr(root, "version") != Some("2.21")
         || attr(root, "xml:space").is_some()
         || elements(root).any(|e| e.name().raw() == "BaseForm")
     {
-        return false;
+        return None;
     }
     let mut projected = project_path(
         root,
-        back.root(),
+        back,
         &["ChildItems", "LabelDecoration", "Title"],
         &|title, native| {
             if !title.attributes().is_empty()
@@ -419,7 +389,7 @@ pub fn managed_form_load_equal(expected: &[u8], actual: &[u8]) -> bool {
         && declares(root, "xs", "http://www.w3.org/2001/XMLSchema")
         && let Some(updated) = project_path(
             projected.as_ref().unwrap_or(root),
-            back.root(),
+            back,
             &["Parameters", "Parameter", "Type"],
             &|ty, _| {
                 if elements(ty).count() != 1 || super::scalar(ty, "v8:Type") != Some("xs:string") {
@@ -445,7 +415,7 @@ pub fn managed_form_load_equal(expected: &[u8], actual: &[u8]) -> bool {
     }
     if let Some(updated) = project_path(
         projected.as_ref().unwrap_or(root),
-        back.root(),
+        back,
         &["ChildItems", "Table", "ChildItems", "InputField"],
         &|input, _| {
             let title = unique_element(input, "Title", |_| true)?;
@@ -500,7 +470,7 @@ pub fn managed_form_load_equal(expected: &[u8], actual: &[u8]) -> bool {
     {
         projected = Some(updated);
     }
-    projected.is_some_and(|updated| super::documents_equal(&source.with_root(updated), &back))
+    projected
 }
 
 /// Project the exact native readback spelling for a known form field. Every

@@ -7,18 +7,64 @@ use crate::stored_objects::StoredObject;
 
 pub(super) type StoredShape = (crate::metadata_model::root::ConfigurationShape, bool);
 
-/// The target determines both the descriptor revision and body layout,
-/// including on a carried V68 base. XML alone identifies only a release.
-pub(super) fn measured_layout(
-    kind: impl std::fmt::Display,
+/// Only the 2.20 template writer is enabled without an exact build.
+pub(super) const TEMPLATE_RELEASE: &str = "8.3.27";
+
+/// The registry exposes a release only when all its builds agree on the
+/// form layout, which also controls template colours and fonts.
+/// A carried V68 needs a measured target for the upgrade.
+pub(super) fn check_form_layout(
+    kind: &str,
+    platform: crate::platform::PlatformSpec,
+    shape: StoredShape,
+    version: InfobaseConfigSourceVersion,
+) -> Result<InfobaseConfigSourceVersion> {
+    use crate::metadata_model::root::ConfigurationShape::{V68, V76};
+    use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+
+    if platform.xml_version() == version {
+        match (shape, version) {
+            ((V68, false), V2_20) | ((V76, false), V2_21) | ((V76, true), V2_22) => {
+                return Ok(version);
+            }
+            ((V68, false), V2_21 | V2_22) => {
+                let build = if version == V2_21 {
+                    "8.5.1.1621"
+                } else {
+                    "8.5.4.2145"
+                };
+                ensure!(
+                    platform.is_exact_build(),
+                    "ambiguous partial {kind} target {platform}, stored shape {shape:?}, XML {}. Specify --platform={build} for the measured upgrade",
+                    version.as_str()
+                );
+                if platform.display() == build {
+                    return Ok(V2_20);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(anyhow!(
+        "no measured partial {kind} writer for {platform}, stored shape {shape:?}, XML {}",
+        version.as_str()
+    ))
+}
+
+pub(super) fn template_layout(
+    kind: TemplateKind,
     platform: crate::platform::PlatformSpec,
     shape: StoredShape,
     version: InfobaseConfigSourceVersion,
 ) -> Result<crate::platform::FormLayout> {
     use crate::metadata_model::root::ConfigurationShape::{V68, V76};
+    ensure!(
+        kind != TemplateKind::AddIn,
+        "no measured partial {kind} writer"
+    );
     let measured = matches!(
         (platform.display(), shape),
-        ("8.3.27.2214", (V68, false))
+        (TEMPLATE_RELEASE | "8.3.27.2214", (V68, false))
             | ("8.5.1.1621", (V68 | V76, false))
             | ("8.5.4.2145", (V68, false) | (V76, true))
     );
@@ -30,19 +76,6 @@ pub(super) fn measured_layout(
     Ok(platform.form_layout())
 }
 
-pub(super) fn template_layout(
-    kind: TemplateKind,
-    platform: crate::platform::PlatformSpec,
-    shape: StoredShape,
-    version: InfobaseConfigSourceVersion,
-) -> Result<crate::platform::FormLayout> {
-    ensure!(
-        kind != TemplateKind::AddIn,
-        "no measured partial {kind} writer"
-    );
-    measured_layout(kind, platform, shape, version)
-}
-
 pub(super) fn existing_scalar_route(
     platform: crate::platform::PlatformSpec,
     xml: &[u8],
@@ -52,7 +85,7 @@ pub(super) fn existing_scalar_route(
         TemplateKind::TextDocument | TemplateKind::BinaryData
     ) && matches!(
         platform.display(),
-        "8.3.27.2214" | "8.5.1.1150" | "8.5.1.1529"
+        TEMPLATE_RELEASE | "8.3.27.2214" | "8.5.1.1150" | "8.5.1.1529"
     ))
 }
 
@@ -171,32 +204,15 @@ pub(super) fn check_catalog_scalars(stored: &[u8], requested: &[u8]) -> Result<(
     Ok(())
 }
 
-/// Only previously exported appearance values can establish a literal
-/// reference. Titles and filter strings can contain identical text.
+/// A matching title or filter string grants no literal style exception.
 pub(super) fn previous_form_styles(previous: &[u8]) -> Result<BTreeSet<String>> {
-    use crate::metadata_model::xml::parse_element_tree;
-    let form = parse_element_tree(previous)?;
-    let mut styles = BTreeSet::new();
-    let mut stack = vec![(&form, false)];
-    while let Some((node, appearance)) = stack.pop() {
-        let appearance = appearance
-            || matches!(
-                node.name.as_str(),
-                "ConditionalAppearance" | "conditionalAppearance"
-            );
-        if appearance {
-            let value = match node.attr("type") {
-                Some("v8ui:Color") => Some(node.text.trim()),
-                Some("v8ui:Font") => node.attr("ref"),
-                _ => None,
-            };
-            if let Some(name) = value.and_then(|v| v.strip_prefix("style:")) {
-                styles.insert(name.to_owned());
-            }
-        }
-        stack.extend(node.children.iter().map(|child| (child, appearance)));
-    }
-    Ok(styles)
+    Ok(
+        ibcmd_xml::appearance_styles::references(std::str::from_utf8(previous)?)?
+            .into_iter()
+            .filter(ibcmd_xml::appearance_styles::Reference::is_style)
+            .map(|reference| reference.name)
+            .collect(),
+    )
 }
 
 pub(super) struct Assets<'a> {

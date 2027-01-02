@@ -103,11 +103,60 @@ fn nodes(nodes: &[XmlNode], structural: bool) -> Vec<&XmlNode> {
         .filter(|n| !structural || !matches!(n, XmlNode::Text(_)))
         .collect()
 }
+
+/// Normalize physical CRLF before parsing. A character reference such as
+/// &#13; must still be a distinct character after decoding.
+pub fn form_comparison_xml(xml: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if xml.contains(&b'\r')
+        && let Ok(text) = std::str::from_utf8(xml)
+    {
+        return std::borrow::Cow::Owned(text.replace("\r\n", "\n").into_bytes());
+    }
+    std::borrow::Cow::Borrowed(xml)
+}
+
+#[derive(Clone, Copy)]
+enum Order {
+    Document,
+    StoredForm,
+    PartialForm,
+}
+
+impl Order {
+    fn by_name(self, parent: &XmlElement, structural: bool) -> bool {
+        let tag = parent.name().local();
+        if matches!(self, Self::Document)
+            || !structural
+            || ibcmd_form_schema::is_form_collection(tag)
+        {
+            return false;
+        }
+        let properties = tag == "Form" || ibcmd_form_schema::is_property_container(tag);
+        // Only known property containers justify reordering a partial edit.
+        // Stored SQL patches retain their per-name indices for other XML.
+        if !properties && matches!(self, Self::PartialForm) {
+            return false;
+        }
+        // Repeated properties on a form or control are ambiguous. Sorting
+        // would hide a duplicate moving across a different property.
+        let mut seen = BTreeSet::new();
+        parent.children().iter().all(|node| match node {
+            XmlNode::Element(child) => !properties || seen.insert(child.name().local()),
+            XmlNode::Text(_) => true,
+            _ => false,
+        })
+    }
+}
+
 /// Compare an element's data while allowing attribute order, indentation and
 /// empty-element spelling. Used namespace bindings and scalar whitespace are
 /// data. A prefix used anywhere in either tree keeps all its declarations
 /// strict, including shadowed scopes; only entirely unused prefixes vanish.
 pub fn source_elements_equal(left: &XmlElement, right: &XmlElement) -> bool {
+    elements_equal(left, right, Order::Document)
+}
+
+fn elements_equal(left: &XmlElement, right: &XmlElement, order: Order) -> bool {
     let used = used_prefixes(left, right);
     let mut pending = vec![(left, right, false)];
     while let Some((left, right, inherited)) = pending.pop() {
@@ -116,10 +165,20 @@ pub fn source_elements_equal(left: &XmlElement, right: &XmlElement) -> bool {
         }
         let preserve = preserve_space(left, inherited);
         let structural = !preserve && indentation(left.children()) && indentation(right.children());
-        let a = nodes(left.children(), structural);
-        let b = nodes(right.children(), structural);
+        let mut a = nodes(left.children(), structural);
+        let mut b = nodes(right.children(), structural);
         if a.len() != b.len() {
             return false;
+        }
+        if a.len() > 1 && order.by_name(left, structural) && order.by_name(right, structural) {
+            // Match the ordinary index's local-name counters for unclassified
+            // children too. Stable sorting retains every occurrence in order.
+            for siblings in [&mut a, &mut b] {
+                siblings.sort_by_key(|&node| match node {
+                    XmlNode::Element(e) => e.name().local(),
+                    _ => unreachable!("only elements after skipping indentation"),
+                });
+            }
         }
         for (a, b) in a.into_iter().zip(b) {
             match (a, b) {
@@ -142,9 +201,32 @@ fn outside(nodes: &[XmlNode]) -> Vec<&XmlNode> {
         .collect()
 }
 pub(crate) fn documents_equal(left: &XmlDocument, right: &XmlDocument) -> bool {
+    compare_documents(left, right, Order::Document)
+}
+fn compare_documents(left: &XmlDocument, right: &XmlDocument, order: Order) -> bool {
     outside(left.before_root()) == outside(right.before_root())
         && outside(left.after_root()) == outside(right.after_root())
-        && source_elements_equal(left.root(), right.root())
+        && elements_equal(left.root(), right.root(), order)
+}
+/// Strict readback for a stored form patch. Compare single properties by
+/// name and retain the order of lists, repeated names and mixed content.
+pub fn stored_form_equal(left: &[u8], right: &[u8]) -> bool {
+    compare_form_xml(left, right, Order::StoredForm)
+}
+
+/// Partial imports also preserve sibling order outside known property containers.
+pub fn partial_form_equal(left: &[u8], right: &[u8]) -> bool {
+    compare_form_xml(left, right, Order::PartialForm)
+}
+
+fn compare_form_xml(left: &[u8], right: &[u8], order: Order) -> bool {
+    match (
+        XmlReader::from_slice(&form_comparison_xml(left)),
+        XmlReader::from_slice(&form_comparison_xml(right)),
+    ) {
+        (Ok(left), Ok(right)) => compare_documents(&left, &right, order),
+        _ => false,
+    }
 }
 /// Formatting equality for an XML metadata source. Invalid XML never matches.
 /// BOM and declaration spelling do not change its metadata; document-type and

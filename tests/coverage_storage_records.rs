@@ -935,7 +935,7 @@ fn native_empty_html_full_cf_overlay_keeps_the_complete_cdi_row_and_is_supported
 }
 
 #[test]
-fn native_root_85_scroll_overlay_preserves_the_complete_stored_body() {
+fn native_root_85_scroll_compatibility_patch_preserves_the_complete_stored_body() {
     let set = coverage_paths::root().join("coverage/8.5.1.1150/corpus-form-settings");
     let metadata =
         fs::read_to_string(set.join("native/CommonForms/CovVerticalScrollAlways.xml")).unwrap();
@@ -969,8 +969,14 @@ fn native_root_85_scroll_overlay_preserves_the_complete_stored_body() {
             "<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\"><VerticalScroll>{mode}</VerticalScroll></Form>"
         );
         let updated =
-            ibcmd_metadata_blob::pack_form_body_blob_from_form_xml(&packed, xml.as_bytes(), None)
-                .unwrap();
+            ibcmd_metadata_blob::pack_form_body_blob_from_form_xml_with_source_and_assets(
+                &packed,
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         let actual = ibcmd_form_writer::parse_form_body_blob(&updated.blob).unwrap();
         let mut expected = original.clone();
         expected

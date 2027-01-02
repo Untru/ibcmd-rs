@@ -79,7 +79,15 @@ is covered by `tests/extension_v85.rs` (the extensions under
 - **`Ext/HomePageWorkArea.xml`** equals the platform's file but for the
   `version` attribute (`2.21` for `2.20`: the platform's file is the 8.3.27
   dump).
-- **Record by record** against the platform's `input.cf`: the same 11 names;
+- **Extension compatibility.** The generator loaded XML 2.20 with
+  `ConfigurationExtensionCompatibilityMode` set to `Version8_3_27`
+  (`_onecdec/fixture_src/cfe_base/Configuration.xml`). The saved V76 row
+  holds 80327 in both fields 26 and 43. Export to XML 2.21 prints the
+  reader edition, `Version8_5_1`, for the extension mode. A fresh 8.5.1
+  import stores that explicit value as 80501 in field 43. The test checks
+  the entire rebuilt row with both declarations, keeping field 26 at 80327.
+- **Record by record** against the platform's `input.cf` with the original
+  extension declaration restored in the input XML: the same 11 names;
   9 inflated records byte-identical (`root`, `version`, the language, both
   forms' records and bodies, the home page and the client interface). Two
   differ, both explained:

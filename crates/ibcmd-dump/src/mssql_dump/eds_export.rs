@@ -264,6 +264,14 @@ impl EdsExport<'_> {
         self.context.names.absorb(names.clone());
     }
 
+    pub(super) fn overlay_version(&mut self, version: &str) {
+        version.clone_into(&mut self.context.version);
+    }
+
+    pub(super) fn descriptor_path(&self, id: &str) -> Option<PathBuf> {
+        path_from_full(self.descriptor_name(id)?)
+    }
+
     pub(super) fn reference_name(&self, uuid: &str) -> Option<&str> {
         self.eds_names.name(uuid)
     }
@@ -687,12 +695,13 @@ mod tests {
                 .name("22222222-2222-4222-8222-222222222222"),
             Some("Enum.State.EnumValue.Open")
         );
-        let decoded = export.render(id, &export.descriptors[id]).unwrap();
-        assert!(
-            String::from_utf8(decoded.xml)
-                .unwrap()
-                .contains("<v8:Type>cfg:CatalogRef.Demo</v8:Type>")
-        );
+        for version in ["2.21", "2.20"] {
+            export.overlay_version(version);
+            let decoded = export.render(id, &export.descriptors[id]).unwrap();
+            let xml = String::from_utf8(decoded.xml).unwrap();
+            assert!(xml.contains(&format!(r#"version="{version}""#)));
+            assert!(xml.contains("<v8:Type>cfg:CatalogRef.Demo</v8:Type>"));
+        }
     }
 
     #[test]

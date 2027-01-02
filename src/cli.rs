@@ -279,9 +279,8 @@ pub enum Commands {
     MssqlStageSourceCommonModuleObjects(MssqlStageSourceCommonModuleObjectsArgs),
     /// Stage all supported root XML objects and common modules found under a source tree.
     ///
-    /// Forms are compiled by the native form writer first; set
-    /// IBCMD_RS_NATIVE_FORM_WRITER=never for the older order, which keeps a
-    /// target's unchanged form row when the form has item assets.
+    /// The native form writer reports unsupported changes. A compatibility
+    /// patch for incomplete stored input emits a warning with the reason.
     MssqlStageSourceObjects(MssqlStageSourceObjectsArgs),
     /// Stage one exchange plan object from XML.
     MssqlStageExchangePlanObject(MssqlStageExchangePlanObjectArgs),
@@ -658,7 +657,13 @@ pub struct CfOverlayArgs {
     /// Patch CommandInterface using its base row when necessary (`STORAGE_KEY=FILE`); repeatable.
     #[arg(long = "command-interface", value_name = "KEY=FILE")]
     pub command_interfaces: Vec<String>,
-    /// Compile managed Form.xml against its existing native body row (`STORAGE_KEY=FILE`); repeatable.
+    /// Replace a complete managed Form.xml (UUID.0=FILE). Repeat for more forms.
+    /// Omitted properties revert to import defaults. Omitted controls are removed.
+    /// Unchanged XML keeps the original row. Change its module in a separate call.
+    /// Items come from the container. Files beside Form.xml are ignored.
+    /// --platform selects the layout for edits. Otherwise XML 2.21/2.22 writes
+    /// root 59. XML 2.20 writes 59 for a stored root 59 or an 8.5 Configuration
+    /// tuple and 50 otherwise. Check warnings for upgrades and resets.
     #[arg(long = "form-xml", value_name = "KEY=FILE")]
     pub form_xml: Vec<String>,
 }

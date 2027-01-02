@@ -2135,50 +2135,51 @@ mod layout_85 {
     }
 
     #[test]
-    fn overlay_preserves_unmentioned_form_data_or_refuses_the_edit() -> Result<()> {
+    fn replacement_resets_omitted_group_and_keeps_or_sets_module() -> Result<()> {
+        use ibcmd_form_writer::{FormModule, replace_form_body};
+
         for version in ["2.21", "2.22"] {
-            let source = form(version, "<Group>AutoScreenTypeSensitive</Group>", "");
-            let stored = pack_native_form_body_blob_for_patch(
-                source.as_bytes(),
-                Some(b"// stored module"),
-                None,
-                None,
-                None,
-            )?;
-            let header = FORM_HEADER.replace("2.20", version);
-            let xml = format!("{header}<ReadOnly>true</ReadOnly></Form>");
-            let overlay = |module: Option<&[u8]>| {
-                pack_form_body_blob_from_form_xml_through(
-                    &stored.blob,
-                    xml.as_bytes(),
-                    module,
+            let pack = |property: &str, module: &[u8]| {
+                pack_native_form_body_blob_for_patch(
+                    form(version, property, "").as_bytes(),
+                    Some(module),
+                    None,
                     None,
                     None,
                 )
             };
-            if version == "2.22" {
-                for module in [None, Some(b"// new".as_slice())] {
-                    let error = overlay(module).unwrap_err();
-                    assert!(error.to_string().contains("2.22 Form overlay"), "{error:#}");
-                }
-                continue;
+            let stored = pack(
+                "<Group>AutoScreenTypeSensitive</Group>",
+                b"// stored module",
+            )?;
+            let render = |blob: &[u8]| -> Result<Vec<u8>> {
+                let plain = String::from_utf8(ibcmd_module_blob::inflate_raw(blob)?)?;
+                let (_, modern) = readback(&plain)?;
+                Ok(modern
+                    .replace(r#"version="2.20""#, &format!(r#"version="{version}""#))
+                    .into_bytes())
+            };
+            let property = "<ReadOnly>true</ReadOnly>";
+            let fresh = pack(property, b"// stored module")?;
+            let xml = render(&fresh.blob)?;
+            assert_ne!(xml, render(&stored.blob)?);
+            for (module, expected) in [
+                (FormModule::Keep, fresh),
+                (FormModule::Set(b"// new"), pack(property, b"// new")?),
+            ] {
+                let result =
+                    replace_form_body(&stored.blob, &xml, module, None, None, false, render)?;
+                assert_eq!(
+                    parse_form_body_blob(&result.blob)?,
+                    parse_form_body_blob(&expected.blob)?
+                );
             }
-            let mut expected = parse_form_body_blob(&stored.blob)?;
-            let fields = ibcmd_form_body::record_text::scan_braced_fields(&expected.layout, 0)?;
-            assert_eq!(&expected.layout[fields[16].clone()], "0");
-            expected.layout.replace_range(fields[16].clone(), "1");
-            assert_eq!(parse_form_body_blob(&overlay(None)?.blob)?, expected);
-            expected.module_text = "// new".to_owned();
-            assert_eq!(
-                parse_form_body_blob(&overlay(Some(b"// new"))?.blob)?,
-                expected
-            );
         }
         Ok(())
     }
 
     #[test]
-    fn full_import_can_upgrade_a_legacy_group_but_overlay_cannot() -> Result<()> {
+    fn full_import_can_upgrade_a_legacy_group_but_a_range_patch_cannot() -> Result<()> {
         let base = form("2.20", "", "");
         let pack = |xml: &str, previous: Option<&[u8]>| {
             pack_native_form_body_blob_for_patch(xml.as_bytes(), None, None, None, previous)
@@ -2231,7 +2232,7 @@ mod layout_85 {
     }
 
     #[test]
-    fn overlay_keeps_the_native_85_table_when_editing_the_form() -> Result<()> {
+    fn compatibility_patch_guards_the_native_85_table() -> Result<()> {
         let properties = concat!(
             "<Representation>List</Representation><SkipOnInput>true</SkipOnInput>",
             "<CommandBarLocation>Top</CommandBarLocation><ChangeRowOrder>false</ChangeRowOrder>",

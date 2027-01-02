@@ -506,7 +506,7 @@ pub(crate) fn load_compiled(
     // File apply validates both generations for a changed common text
     // template. Reuse its exact descriptor bytes when only the body changed:
     // write_edit derives the version changes from the row keys.
-    if matches!(target, super::LoadTarget::File) && base_rows.contains_key("versions") {
+    if matches!(target, super::LoadTarget::File(_)) && base_rows.contains_key("versions") {
         let suffix = ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(
             ibcmd_restructure::service_cache::COMMON_TEMPLATE_KIND,
         )
@@ -529,14 +529,21 @@ pub(crate) fn load_compiled(
             }
         }
     }
-    let main = match target {
-        super::LoadTarget::File => None,
-        super::LoadTarget::Archive(main) => main,
+    let context = match target {
+        super::LoadTarget::File(platform) => super::CompileContext::Main {
+            changed: &diff.changed,
+            platform,
+        },
+        super::LoadTarget::Archive(None) => super::CompileContext::Main {
+            changed: &diff.changed,
+            platform: None,
+        },
+        super::LoadTarget::Archive(Some(main)) => super::CompileContext::Extension(main),
     };
-    let context = main.map(super::CompileContext::Extension);
     let extension = base_rows.contains_key("configinfo") && !base_rows.contains_key("root");
-    let mut edit = compile_edit(edited, base_rows, diff, keys, context, forms)?;
+    let mut edit = compile_edit(edited, base_rows, diff, keys, Some(context), forms)?;
     report.applied = applied_paths(diff, &edit.retained);
+    report.stored_forms = forms.take_staged_readback();
     report.warnings.extend(edit.warnings);
     for (owner, body, stored) in template_owners {
         if edit.rows.contains_key(body) && !is_dropped(&edit.dropped, owner) {

@@ -1,19 +1,27 @@
 //! A single packed Config row delta, using the CF overlay form writer.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
 };
 
+use crate::adapters::mssql_legacy::LEGACY_MSSQL_STORAGE_PROFILE_ID;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use flate2::{Compression, write::DeflateEncoder};
-use ibcmd_cf::payload::{PayloadDecodeError, PayloadEncoding, decode_payload};
+use ibcmd_cf::{
+    archive::decode_packed_archive,
+    payload::{PayloadDecodeError, PayloadDecoder, PayloadEncoding, decode_payload},
+};
+use ibcmd_core::artifact::StorageProfileId;
 use ibcmd_core::limits::{ResourceLimitError, ResourceLimits};
+use ibcmd_core::storage::{
+    CompressionKind, MultipartIdentity, OpaqueStorageMetadata, StorageEntry, StorageKey,
+    StorageName, StorageOrigin, StoragePayloads, StorageProvenance,
+};
 use ibcmd_form_schema::embedded_spreadsheet::FORM_NAMESPACE;
-use ibcmd_form_writer::validate_stored_form_xml_document;
-use ibcmd_metadata_blob::pack_form_body_blob_from_form_xml;
 use ibcmd_xml::{
     AttributeKind, XmlNode, XmlReader,
     source_tree::{SourceEntry, SourcePath, SourceTree, publish_new},
@@ -21,12 +29,15 @@ use ibcmd_xml::{
 
 #[derive(Debug, Subcommand)]
 pub enum RowsCommand {
-    /// Write one patched managed form row, preserving its stored native layout.
+    /// Rebuild a changed managed form from complete XML. Omitted properties reset to defaults.
     Overlay {
         /// Directory containing the original packed Config rows.
         #[arg(long)]
         rows_dir: PathBuf,
-        /// Existing managed form body and its edited Designer XML.
+        /// CF or CFE supplying metadata names, types and missing form pictures.
+        #[arg(long, value_name = "FILE")]
+        base_cf: Option<PathBuf>,
+        /// Existing managed form body and its complete Designer XML.
         #[arg(long, value_name = "UUID.0=FILE")]
         form_xml: String,
         /// New directory for the replacement row only.
@@ -99,7 +110,7 @@ fn check_form(xml: &[u8], version: &str) -> Result<()> {
             auto_title_seen = true;
         }
     }
-    validate_stored_form_xml_document(xml)
+    Ok(())
 }
 
 fn packed_row(dir: &Path, key: &str, filename: &str) -> Result<Vec<u8>> {
@@ -119,9 +130,89 @@ fn packed_row(dir: &Path, key: &str, filename: &str) -> Result<Vec<u8>> {
         .with_context(|| format!("cannot read original form row {filename}"))
 }
 
+// Preserve text, CDATA and character references when removing comments.
+fn without_comments(xml: Vec<u8>) -> Result<Vec<u8>> {
+    use quick_xml::{Reader, Writer, events::Event};
+    if !xml.windows(4).any(|part| part == b"<!--") {
+        return Ok(xml);
+    }
+    let mut reader = Reader::from_reader(xml.as_slice());
+    let mut writer = Writer::new(Vec::with_capacity(xml.len()));
+    loop {
+        match reader.read_event()? {
+            Event::Comment(_) => {}
+            Event::Eof => return Ok(writer.into_inner()),
+            event => writer.write_event(event)?,
+        }
+    }
+}
+
+fn entry(name: &str, packed: Vec<u8>, plain: Vec<u8>) -> Result<StorageEntry> {
+    Ok(StorageEntry::new(
+        StorageName::new(name)?,
+        StorageKey::new(name)?,
+        MultipartIdentity::single(),
+        OpaqueStorageMetadata::empty(),
+        StoragePayloads::new(packed, plain)?,
+        CompressionKind::raw_deflate(),
+        StorageOrigin::new(
+            StorageProfileId::parse(LEGACY_MSSQL_STORAGE_PROFILE_ID)?,
+            StorageProvenance::new("offline managed form overlay")?,
+        ),
+    )?)
+}
+
+fn rebuild(
+    selected: &StorageEntry,
+    xml: &[u8],
+    platform: crate::platform::PlatformSpec,
+    base: Option<&Path>,
+) -> Result<crate::mssql_dump::OverlayForms> {
+    use crate::mssql_dump::{is_overlay_form_reference, rebuild_overlay_form_row};
+
+    let Some(path) = base else {
+        return rebuild_overlay_form_row(selected, xml, platform, &[], &BTreeMap::new(), false)
+            .context("cannot rebuild standalone form. For external references or pictures supply --base-cf FILE");
+    };
+    let limits = super::cf::input_limits(path).map_err(anyhow::Error::msg)?;
+    let archive = decode_packed_archive(
+        fs::File::open(path)?,
+        limits,
+        StorageProfileId::parse(LEGACY_MSSQL_STORAGE_PROFILE_ID)?,
+    )
+    .context("cannot read --base-cf")?;
+    let mut decoder = PayloadDecoder::new(limits);
+    let mut entries = Vec::new();
+    let mut packed = BTreeMap::new();
+    let key = selected.logical_key().as_str();
+    for row in archive.entries() {
+        let name = row.name();
+        if is_overlay_form_reference(name)
+            || matches!(name, "root" | "version" | "configinfo")
+            || name == key
+        {
+            let plain = decoder
+                .decode(PayloadEncoding::RawDeflate, row.payload())
+                .with_context(|| format!("cannot decode --base-cf row {name}"))?;
+            entries.push(entry(name, row.payload().to_vec(), plain.into_bytes())?);
+        } else {
+            packed.insert(name, row.payload());
+        }
+    }
+    let has = |key: &str| entries.iter().any(|row| row.logical_key().as_str() == key);
+    let extension = has("configinfo") && !has("root") && !packed.contains_key("versions");
+    ensure!(
+        extension || (has("root") && has("version") && !has("configinfo")),
+        "expected a CF or CFE for --base-cf"
+    );
+    rebuild_overlay_form_row(selected, xml, platform, &entries, &packed, extension)
+        .context("cannot rebuild form with --base-cf")
+}
+
 pub fn run(command: RowsCommand) -> Result<()> {
     let RowsCommand::Overlay {
         rows_dir,
+        base_cf,
         form_xml,
         rows_out,
         platform,
@@ -141,6 +232,7 @@ pub fn run(command: RowsCommand) -> Result<()> {
     let original = packed_row(&rows_dir, key, &filename)?;
     let xml = fs::read(path).context("cannot read Form.xml")?;
     check_form(&xml, platform.xml_version().as_str())?;
+    let xml = without_comments(xml)?;
 
     let unpack = |bytes: &[u8]| {
         decode_payload(
@@ -151,20 +243,32 @@ pub fn run(command: RowsCommand) -> Result<()> {
     };
     let before = unpack(&original).context("invalid packed form row")?;
     let validate = |plain: &[u8]| -> Result<()> {
-        ibcmd_form_body::validate_overlay_body(std::str::from_utf8(plain)?)
+        let text = std::str::from_utf8(plain)?;
+        if base_cf.is_some() {
+            ibcmd_form_body::validate_overlay_envelope(text)
+        } else {
+            ibcmd_form_body::validate_overlay_body(text).context(
+                "cannot verify standalone form. For external references supply --base-cf FILE",
+            )
+        }
     };
     validate(before.bytes()).context("unsupported original managed form")?;
-    let patched = pack_form_body_blob_from_form_xml(&original, &xml, None)
-        .context("cannot patch the stored managed form")?;
-    let (after, store_blocks) = match unpack(&patched.blob) {
+    let selected = entry(key, original, before.bytes().to_vec())?;
+    let mut result = rebuild(&selected, &xml, platform, base_cf.as_deref())?;
+    let blob = result.rows.remove(key).context("missing rebuilt row")?;
+    let plain_bytes = result
+        .plain_sizes
+        .remove(key)
+        .context("missing rebuilt size")?;
+    let (after, store_blocks) = match unpack(&blob) {
         Ok(after) => (after, false),
         Err(PayloadDecodeError::Limit(ResourceLimitError::CompressionRatioExceeded { .. })) => {
             // Only the writer's own temporary stream can exceed the input ratio.
             // Bound it by the writer's exact length and the normal byte budget.
             let limits = ResourceLimits::default();
-            let size = u64::try_from(patched.plain_bytes)?;
-            let encoded = u64::try_from(patched.blob.len())?;
-            ensure!(encoded > 0, "empty patched stream");
+            let size = u64::try_from(plain_bytes)?;
+            let encoded = u64::try_from(blob.len())?;
+            ensure!(encoded > 0, "empty rebuilt stream");
             let internal = ResourceLimits::new(
                 limits.max_depth(),
                 limits.max_entries(),
@@ -172,19 +276,16 @@ pub fn run(command: RowsCommand) -> Result<()> {
                 size.min(limits.max_decoded_bytes()),
                 size.div_ceil(encoded),
             )?;
-            let plain = decode_payload(PayloadEncoding::RawDeflate, &patched.blob, internal)?;
-            ensure!(
-                plain.bytes().len() == patched.plain_bytes,
-                "patched size mismatch"
-            );
+            let plain = decode_payload(PayloadEncoding::RawDeflate, &blob, internal)?;
+            ensure!(plain.bytes().len() == plain_bytes, "rebuilt size mismatch");
             (plain, true)
         }
         Err(error) => return Err(error.into()),
     };
     let bytes = if before.bytes() == after.bytes() {
-        original
+        selected.packed_payload().to_vec()
     } else {
-        validate(after.bytes()).context("unsupported patched managed form")?;
+        validate(after.bytes()).context("unsupported rebuilt managed form")?;
         if store_blocks {
             let mut encoder = DeflateEncoder::new(Vec::new(), Compression::none());
             encoder.write_all(after.bytes())?;
@@ -195,10 +296,13 @@ pub fn run(command: RowsCommand) -> Result<()> {
             );
             stored
         } else {
-            patched.blob
+            blob
         }
     };
     let entry = SourceEntry::from_bytes(SourcePath::new(&filename)?, bytes)?;
     publish_new(&SourceTree::new(vec![entry])?, rows_out)?;
+    for warning in result.warnings {
+        eprintln!("warning: {warning}");
+    }
     Ok(())
 }

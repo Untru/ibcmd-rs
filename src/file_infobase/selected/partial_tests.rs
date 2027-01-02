@@ -32,7 +32,11 @@ fn fixture() -> Result<TestScratch> {
 type Rows = BTreeMap<String, Arc<Vec<u8>>>;
 
 fn compile(root: &Path) -> Result<Rows> {
-    let stage = crate::mssql::empty_stage::prepare_empty_stage(root, Some("2.20"))?;
+    compile_version(root, "2.20")
+}
+
+fn compile_version(root: &Path, version: &str) -> Result<Rows> {
+    let stage = crate::mssql::empty_stage::prepare_empty_stage(root, Some(version))?;
     let failures = stage.failures().collect::<Vec<_>>();
     assert!(failures.is_empty(), "{failures:#?}");
     Ok(stage
@@ -82,6 +86,176 @@ fn edit(root: &Path, path: &str, old: &str, new: &str) -> Result<()> {
     let data = fs::read_to_string(&file)?;
     assert!(data.contains(old));
     fs::write(file, data.replacen(old, new, 1))?;
+    Ok(())
+}
+
+// Exercise argument conversion and dialect detection independently of
+// any platform bindings in the machine's environment or settings.
+fn file_request(
+    db: &Path,
+    root: &Path,
+    paths: &[&str],
+    platform: Option<crate::platform::PlatformSpec>,
+) -> (ConnectionConfig, InfobaseConfigImportArgs) {
+    use crate::adapters::mssql_legacy::MssqlLegacyAdapter;
+    use crate::dropin::parse::{Common, ImportFilesRequest};
+
+    let args = crate::dropin::import_files_args(&ImportFilesRequest {
+        common: Common {
+            db_path: Some(db.to_path_buf()),
+            platform,
+            ..Common::default()
+        },
+        threads: None,
+        base_dir: root.to_path_buf(),
+        archive: None,
+        files: paths.iter().map(|s| s.to_string()).collect(),
+        partial: true,
+        verify: true,
+        no_check: false,
+    });
+    let config = ConnectionConfig {
+        dbms: "File".into(),
+        db_server: String::new(),
+        db_name: String::new(),
+        db_user: None,
+        db_pwd: None,
+        password_source: None,
+        native_config: None,
+        format: crate::cli::InfobaseConfigFormat::Xml,
+        legacy_adapter: MssqlLegacyAdapter::from_legacy_selector(
+            platform.map_or(InfobaseConfigSourceVersion::V2_20, |p| p.xml_version()),
+        ),
+        xml_version_given: platform.is_some(),
+        file_infobase: Some(db.join("1Cv8.1CD")),
+        file_platform: platform,
+        staging_platform: platform,
+        postgres_snapshot: None,
+        trust_server_certificate: false,
+    };
+    (config, args)
+}
+
+fn plan_file_import(
+    root: &Path,
+    paths: &[&str],
+    published: &Rows,
+    platform: Option<crate::platform::PlatformSpec>,
+) -> Result<Stage> {
+    use ibcmd_config_apply::snapshot::StoredTimestamp;
+    let (config, args) = file_request(root, root, paths, platform);
+    let active = published
+        .iter()
+        .map(|(name, bytes)| StoredRow {
+            name: name.clone(),
+            part: 0,
+            creation: StoredTimestamp::File([0; 7]),
+            modified: StoredTimestamp::File([0; 7]),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes: bytes.as_ref().clone(),
+        })
+        .collect::<Vec<_>>();
+    plan_stage(
+        &config,
+        &args,
+        &SelectedSource::open(&config, &args)?,
+        &active,
+    )
+}
+
+#[test]
+fn partial_form_without_a_platform_writes_the_same_descriptor_and_body() -> Result<()> {
+    for path in [FORM, MODULE] {
+        let root = fixture()?;
+        let before = compile(&root)?;
+        if path == FORM {
+            edit(&root, FORM, "Corpus list probe FE3", "Edited")?;
+        } else {
+            fs::write(root.join(MODULE), "\u{feff}// Changed module\r\n")?;
+        }
+        let expected = partial(&root, &[path], &before)?;
+        let inferred = plan_file_import(&root, &[path], &before, None)?;
+        assert_eq!(inferred.rows.len(), 5);
+        assert!(
+            inferred.rows.iter().any(|row| {
+                row.file_name.ends_with(".0") && row.binary != *before[&row.file_name]
+            })
+        );
+        for row in inferred.rows {
+            if row.file_name != "versions" {
+                assert_eq!(row.binary, expected[&row.file_name]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn with_service_stamps(rows: &Rows, mask: u8) -> Result<Rows> {
+    use crate::module_blob::{deflate_raw, inflate_raw};
+    use ibcmd_restructure::configuration_service::parse_native_database_versions_plain;
+    use std::fmt::Write as _;
+
+    let mut versions = parse_native_database_versions_plain(&inflate_raw(&rows["versions"])?)?;
+    for (bit, name) in ["root", "version", "versions"].into_iter().enumerate() {
+        if mask & (1 << bit) == 0 {
+            versions.entries.remove(name);
+        } else {
+            versions
+                .entries
+                .insert(name.into(), uuid::Uuid::new_v4().to_string());
+        }
+    }
+    let mut plain = format!(
+        "\u{feff}{{1,{},\"\",{}",
+        versions.entries.len() + 1,
+        versions.generation
+    );
+    for (name, stamp) in versions.entries {
+        write!(plain, ",\"{name}\",{stamp}")?;
+    }
+    plain.push('}');
+    let mut updated = rows.clone();
+    updated.insert("versions".into(), Arc::new(deflate_raw(plain.as_bytes())?));
+    Ok(updated)
+}
+
+#[test]
+fn partial_form_renews_all_service_stamps_and_checks_the_version_format() -> Result<()> {
+    use crate::module_blob::{deflate_raw, inflate_raw};
+    use ibcmd_restructure::configuration_service::parse_native_database_versions_plain;
+
+    let root = fixture()?;
+    let initial = compile(&root)?;
+    edit(&root, FORM, "Corpus list probe FE3", "Edited")?;
+    for mask in 0..8 {
+        let before = with_service_stamps(&initial, mask)?;
+        let old = parse_native_database_versions_plain(&inflate_raw(&before["versions"])?)?;
+        let stage = plan_file_import(&root, &[FORM], &before, None)?;
+        let row = stage
+            .rows
+            .iter()
+            .find(|row| row.file_name == "versions")
+            .context("missing staged versions")?;
+        let new = parse_native_database_versions_plain(&inflate_raw(&row.binary)?)?;
+        for name in ["root", "version", "versions"] {
+            assert!(!uuid::Uuid::parse_str(&new.entries[name])?.is_nil());
+            assert_ne!(old.entries.get(name), new.entries.get(name));
+        }
+    }
+    for name in ["root", "version", "versions"] {
+        let mut incomplete = with_service_stamps(&initial, 0)?;
+        incomplete.remove(name);
+        let error = partial(&root, &[FORM], &incomplete).unwrap_err();
+        assert!(error.to_string().contains(&format!("Config has no {name}")));
+    }
+    let mut before = initial;
+    before.insert(
+        "version".into(),
+        Arc::new(deflate_raw(b"{{217,0,{80327,0}}}")?),
+    );
+    let error = partial(&root, &[FORM], &before).unwrap_err();
+    assert!(error.to_string().contains("version format"), "{error:#}");
     Ok(())
 }
 
@@ -265,6 +439,7 @@ fn selected_template_is_typed_by_the_retained_child() -> Result<()> {
     let key = format!("{id}.0");
     let rows = partial(&root, &[body], &before)?;
     assert_eq!(rows.len(), 5);
+    check_inferred_template(&root, body, &before, &rows)?;
     assert_eq!(rows[id], *before[id]);
     assert_eq!(
         crate::module_blob::inflate_raw(&rows[&key])?,
@@ -807,11 +982,62 @@ fn sparse_list_uses_published_fields_and_configuration() -> Result<()> {
 }
 
 #[test]
+fn partial_title_edit_preserves_physical_styles_in_form_and_list_readback() -> Result<()> {
+    let root = fixture()?;
+    let path = "Catalogs/FilterProbe/Forms/ListForm/Ext/Form.xml";
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let before = compile(&root)?;
+    let files = partial::export_before(&before, version)?;
+    let layout = std::str::from_utf8(&files[path])?;
+    let physical = "0:12345678-9abc-4def-8012-3456789abcde";
+    let colors = layout.replace("web:Red", physical);
+    let fonts = layout.replace("ЦветТекста", "Шрифт").replace(
+        r#"xsi:type="v8ui:Color">web:Red</dcscor:value>"#,
+        &format!(r#"xsi:type="v8ui:Font" ref="{physical}" kind="StyleItem"/>"#),
+    );
+    for xml in [colors, fonts] {
+        assert_eq!(xml.matches(physical).count(), 2);
+        let mut effective = before.clone();
+        let edited = xml.replace("Filter probe", "Edited title");
+        for input in [xml, edited] {
+            fs::write(root.join(path), input)?;
+            let delta = partial(&root, &[path], &effective)?;
+            assert_eq!(delta.len(), 5);
+            for (name, bytes) in delta {
+                effective.insert(name, Arc::new(bytes));
+            }
+        }
+        let after = partial::export_before(&effective, version)?;
+        let edited = std::str::from_utf8(&after[path])?;
+        assert!(edited.contains("Edited title"));
+        let (list, form) = edited
+            .split_once("<ConditionalAppearance>")
+            .context("missing form appearance")?;
+        let (_, list) = list
+            .split_once("<dcsset:conditionalAppearance>")
+            .context("missing list appearance")?;
+        for section in [list, form] {
+            assert_eq!(section.matches(physical).count(), 1);
+        }
+        fs::write(root.join(path), edited.replace(physical, "0:Missing"))?;
+        assert!(partial(&root, &[path], &effective).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
     let root = fixture()?;
     let published = compile(&root)?;
     let version = InfobaseConfigSourceVersion::V2_20;
-    let files = partial::export_before(&published, version)?;
+    let mut files = partial::export_before(&published, version)?;
+    let style = include_bytes!(
+        "../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-area-style-item-uuid/seed/StyleItems-CorpusAccent.xml"
+    );
+    files.insert(
+        "StyleItems/CorpusAccent.xml".into(),
+        Arc::new(style.to_vec()),
+    );
     let held = Arc::new(HeldSourceRoot::open_compiler_operation(&root)?);
     let source = SelectedSource {
         selection: select_native_file(held.canonical_root(), &[FORM.to_owned()], true)?,
@@ -834,10 +1060,110 @@ fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
     let pack = |xml: &str, context: &crate::module_blob::MetadataSourceContext| {
         crate::module_blob::pack_native_form_body_blob(xml.as_bytes(), None, Some(context), None)
     };
+    let physical = "0:12345678-9abc-4def-8012-3456789abcde";
+    let colors = layout.replace("web:Red", physical);
+    let fonts = layout.replace(
+        r#"xsi:type="v8ui:Color">web:Red</dcscor:value>"#,
+        &format!(r#"xsi:type="v8ui:Font" ref="{physical}"/>"#),
+    );
+    for xml in [&colors, &fonts] {
+        assert_eq!(xml.matches(physical).count(), 2);
+        assert!(partial::previous_form_styles(xml.as_bytes())?.is_empty());
+        let body = String::from_utf8(crate::module_blob::inflate_raw(&pack(xml, &context)?.blob)?)?;
+        let settings = body
+            .split("{#base64:")
+            .filter_map(|part| ibcmd_1c_text::decode_base64_mime(part.split_once('}')?.0))
+            .filter_map(|bytes| String::from_utf8(bytes).ok())
+            .find(|text| text.contains("<conditionalAppearance>"))
+            .context("missing form settings")?;
+        let value = xml.lines().rfind(|line| line.contains(physical)).unwrap();
+        assert!(settings.contains(value.trim()), "{settings}");
+    }
     let standard = layout.replace("web:Red", "style:NegativeTextColor");
     pack(&standard, &context)?;
     let (list, form) = standard.split_once("<ConditionalAppearance>").unwrap();
+    let alias = |xml: &str| {
+        xml.replace("xmlns:style=", "xmlns:d5p1=")
+            .replace("style:", "d5p1:")
+    };
+    assert_eq!(
+        pack(&alias(&standard), &context)?.blob,
+        pack(&standard, &context)?.blob
+    );
+    let collision = alias(&standard).replacen(
+        r#"<dcscor:value xsi:type="v8ui:Color">d5p1:NegativeTextColor"#,
+        r#"<dcscor:value xmlns:style="http://v8.1c.ru/8.1/data/ui/colors/web" xsi:type="v8ui:Color">d5p1:Missing"#,
+        1,
+    );
+    let error = pack(&collision, &context).unwrap_err();
+    assert!(format!("{error:#}").contains("d5p1:Missing"), "{error:#}");
+    let literal = standard.replace(">A</dcsset:right>", ">style:JustText</dcsset:right>");
+    assert!(literal.contains("style:JustText"));
+    assert!(!partial::previous_form_styles(literal.as_bytes())?.contains("JustText"));
+    assert_ne!(
+        pack(&literal, &context)?.blob,
+        pack(&standard, &context)?.blob
+    );
+    let operand = |value: &str| {
+        let right = r#"<dcsset:right xsi:type="xs:string">A</dcsset:right>"#;
+        assert!(form.contains(right));
+        format!(
+            "{list}<ConditionalAppearance>{}",
+            form.replace(right, value)
+        )
+    };
+    let named = operand(r#"<dcsset:right xsi:type="v8ui:Color">style:CorpusAccent</dcsset:right>"#);
+    let stored = named.replace(
+        "style:CorpusAccent",
+        "0:4a9d8536-ff59-4a90-a1cf-646d241dc53c",
+    );
+    assert_eq!(
+        pack(&alias(&named), &context)?.blob,
+        pack(&stored, &context)?.blob
+    );
+    let shadowed = form.replace(
+        r#"<dcscor:value xsi:type="v8ui:Color">style:NegativeTextColor"#,
+        r#"<dcscor:value xmlns:style="http://v8.1c.ru/8.1/data/ui/colors/web" xsi:type="v8ui:Color">style:Red"#,
+    );
+    let shadowed = format!("{list}<ConditionalAppearance>{shadowed}");
+    assert!(shadowed.contains("style:Red"));
+    assert!(!partial::previous_form_styles(shadowed.as_bytes())?.contains("Red"));
+    pack(&shadowed, &context)?;
     for (missing, xml) in [
+        ("FilterColor", named.replace("CorpusAccent", "FilterColor")),
+        (
+            "FilterFont",
+            alias(&operand(
+                r#"<dcsset:right xsi:type="v8ui:Font" ref="style:FilterFont"/>"#,
+            )),
+        ),
+        (
+            "ListColor",
+            operand(
+                r#"<dcsset:right xsi:type="v8:ValueListType"><v8:value xsi:type="v8ui:Color">style:ListColor</v8:value></dcsset:right>"#,
+            ),
+        ),
+        (
+            "AliasedList",
+            alias(&standard.replacen("NegativeTextColor", "AliasedList", 1)),
+        ),
+        (
+            "AliasedForm",
+            alias(&format!(
+                "{list}<ConditionalAppearance>{}",
+                form.replace("NegativeTextColor", "AliasedForm")
+            )),
+        ),
+        (
+            "AliasedFont",
+            alias(&format!(
+                "{list}<ConditionalAppearance>{}",
+                form.replace(
+                    r#"xsi:type="v8ui:Color">style:NegativeTextColor</dcscor:value>"#,
+                    r#"xsi:type="v8ui:Font" ref="style:AliasedFont"/>"#,
+                )
+            )),
+        ),
         (
             "MissingList",
             standard.replacen("NegativeTextColor", "MissingList", 1),
@@ -938,12 +1264,28 @@ fn partial_list_reads_common_fields_from_the_same_snapshot_as_the_catalog() -> R
 #[test]
 fn partial_form_rejects_unmeasured_build_shape_and_dialect_before_staging() -> Result<()> {
     use crate::metadata_model::root::ConfigurationShape::{V68, V76};
-    use InfobaseConfigSourceVersion::{V2_20, V2_21};
+    use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
     let root = fixture()?;
     let before = compile(&root)?;
+    let id = ibcmd_restructure::configuration_service::parse_root_plain(
+        &crate::module_blob::inflate_raw(&before["root"])?,
+    )?
+    .configuration_uuid;
+    let descriptor =
+        crate::metadata_model::brace::parse_row(&crate::module_blob::inflate_raw(&before[&id])?)?;
+    for (build, shape, version) in [
+        ("8.3.27", (V68, false), V2_20),
+        ("8.5.1", (V76, false), V2_21),
+        ("8.5.4", (V76, true), V2_22),
+    ] {
+        let platform = crate::platform::for_xml_version(version)?;
+        assert_eq!(platform.display(), build);
+        partial::check_form_layout("Form", platform, shape, version)?;
+    }
     for (build, shape, version) in [
         ("8.3.27", (V76, false), V2_20),
         ("8.5.1", (V68, false), V2_21),
+        ("8.5.4", (V68, false), V2_22),
         ("8.5.1.1529", (V68, false), V2_21),
         ("8.5.1.1150", (V68, false), V2_21),
         ("8.3.27.2214", (V76, false), V2_20),
@@ -967,19 +1309,213 @@ fn partial_form_rejects_unmeasured_build_shape_and_dialect_before_staging() -> R
             &source,
             before.clone(),
             before.keys().cloned().collect(),
-            Some(shape),
+            Some((shape, &descriptor)),
         )
         .err()
         .context("accepted an unmeasured form layout")?;
         let message = format!("{error:#}");
-        for detail in [
-            "Form",
-            build,
-            &format!("{shape:?}"),
-            version.as_str(),
-            "--platform",
-        ] {
+        assert_eq!(
+            message.contains("--platform"),
+            matches!(build, "8.5.1" | "8.5.4")
+        );
+        for detail in ["Form", build, &format!("{shape:?}"), version.as_str()] {
             assert!(message.contains(detail), "{message}");
+        }
+    }
+    Ok(())
+}
+
+const COMMON: &str = "CommonForms/Probe.xml";
+const LAYOUT: &str = "CommonForms/Probe/Ext/Form.xml";
+const SCRIPT: &str = "CommonForms/Probe/Ext/Form/Module.bsl";
+
+fn with_common_form() -> Result<TestScratch> {
+    let root = fixture()?;
+    edit(
+        &root,
+        "Configuration.xml",
+        "<Catalog>CorpusList</Catalog>",
+        "<CommonForm>Probe</CommonForm><Catalog>CorpusList</Catalog>",
+    )?;
+    let form = fs::read_to_string(root.join(DESCRIPTOR))?;
+    let id = crate::module_blob::parse_simple_metadata_xml_properties(form.as_bytes())?.uuid;
+    let common = form
+        .replace(&id, "96db8546-b22c-41b6-b882-11334acd4771")
+        .replace("<Form uuid=", "<CommonForm uuid=")
+        .replace("</Form>", "</CommonForm>")
+        .replace("ListForm", "Probe")
+        .replace("</Properties>", "<UseStandardCommands>true</UseStandardCommands><ExtendedPresentation/><Explanation/></Properties>");
+    fs::create_dir_all(root.join(SCRIPT).parent().unwrap())?;
+    fs::write(root.join(COMMON), common)?;
+    let list = fs::read_to_string(root.join(FORM))?;
+    let (header, _) = list
+        .split_once("<ChildItems>")
+        .context("missing list controls")?;
+    fs::write(root.join(LAYOUT), format!("{header}</Form>"))?;
+    fs::write(
+        root.join(SCRIPT),
+        "\u{feff}// Retain this common form module\r\n",
+    )?;
+    Ok(root)
+}
+
+#[test]
+fn fresh_85_profiles_write_identical_form_rows_without_a_build() -> Result<()> {
+    let seed = with_common_form()?;
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let target = crate::platform::parse(build)?;
+        let version = target.xml_version();
+        let fresh = TestScratch::new("fresh-common-form");
+        // A fresh tree with only a language and a form. Omitted opening
+        // mode and group select the modern layout even at 80327.
+        for path in [
+            "Configuration.xml",
+            "Languages/Русский.xml",
+            COMMON,
+            LAYOUT,
+            SCRIPT,
+        ] {
+            let xml = fs::read_to_string(seed.join(path))?
+                .replace(
+                    "version=\"2.20\"",
+                    &format!("version=\"{}\"", version.as_str()),
+                )
+                .replace("<Catalog>CorpusList</Catalog>", "")
+                .replace("<Catalog>FilterProbe</Catalog>", "")
+                .replace("<Report>FilterProbeReport</Report>", "")
+                .replace("TaxiEnableVersion8_2", "Taxi");
+            fs::create_dir_all(fresh.join(path).parent().unwrap())?;
+            fs::write(fresh.join(path), xml)?;
+        }
+        let before = compile_version(&fresh, version.as_str())?;
+        let files = partial::export_before(&before, version)?;
+        let sparse = TestScratch::new("fresh-common-edit");
+        for path in [COMMON, LAYOUT] {
+            fs::create_dir_all(sparse.join(path).parent().unwrap())?;
+            fs::write(sparse.join(path), files[path].as_slice())?;
+        }
+        edit(&sparse, LAYOUT, "Corpus list probe FE3", "Edited on 8.5")?;
+        let payload = |rows: &Rows, platform| -> Result<_> {
+            let stage = plan_file_import(&sparse, &[LAYOUT], rows, platform)?;
+            assert_eq!(stage.rows.len(), 5);
+            Ok(stage
+                .rows
+                .into_iter()
+                .filter(|row| row.file_name != "versions")
+                .map(|row| (row.file_name, row.binary))
+                .collect::<BTreeMap<_, _>>())
+        };
+        let exact = payload(&before, Some(target))?;
+        let id = crate::module_blob::parse_simple_metadata_xml_properties(&files[COMMON])?.uuid;
+        assert_eq!(exact[&id], *before[&id]);
+        let body = format!("{id}.0");
+        assert_ne!(exact[&body], *before[&body]);
+        assert_eq!(payload(&before, None)?, exact);
+        // A second full import and apply omits even V79's initial stamps.
+        let reapplied = with_service_stamps(&before, 0)?;
+        assert_eq!(payload(&reapplied, Some(target))?, exact);
+        assert_eq!(payload(&reapplied, None)?, exact);
+    }
+    Ok(())
+}
+
+#[test]
+fn carried_v68_stages_both_form_kinds_in_the_target_layout() -> Result<()> {
+    use crate::metadata_model::{DescriptorContext, compile_descriptor};
+    use crate::module_blob::{
+        inflate_raw, parse_form_body_blob, parse_simple_metadata_xml_properties,
+    };
+    use ibcmd_form_body::layout_8_5_1::{has_valid_form_body_8_5_1_trailer, is_form_body_8_5_1};
+    use ibcmd_restructure::configuration_service::parse_native_database_versions_plain;
+
+    let root = with_common_form()?;
+    let before = compile(&root)?;
+    let entries = before
+        .iter()
+        .map(|(name, blob)| (name.clone(), blob.as_ref().clone()))
+        .collect();
+    let mut active = crate::file_infobase::stage_rows(&entries, &[])?;
+    active.retain(|row| row.file_name != "deleted");
+
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let target = crate::platform::parse(build)?;
+        let version = target.xml_version();
+        let files = partial::export_before(&before, version)?;
+        let sparse = TestScratch::new("carried-form-input");
+        for path in [DESCRIPTOR, COMMON, FORM, LAYOUT] {
+            fs::create_dir_all(sparse.join(path).parent().unwrap())?;
+            fs::write(sparse.join(path), files[path].as_slice())?;
+        }
+        for layout in [FORM, LAYOUT] {
+            edit(&sparse, layout, "Corpus list probe FE3", "Edited on 8.5")?;
+        }
+
+        // Keep a classic physical schema. Only the synthetic active Config
+        // and its sparse ConfigSave are used, never apply this generation.
+        let db = TestScratch::new("carried-form-db");
+        let seed =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/tiny.1CD.gz");
+        std::io::copy(
+            &mut flate2::read::GzDecoder::new(fs::File::open(seed)?),
+            &mut fs::File::create(db.join("1Cv8.1CD"))?,
+        )?;
+        ibcmd_filedb::open_for_write(&db)?.replace("CONFIG", &active)?;
+        let run = |platform| {
+            let (config, args) = file_request(&db, &sparse, &[FORM, LAYOUT], platform);
+            super::import(&config, &args)
+        };
+        let error = run(None).err().context("ambiguous V68 upgrade succeeded")?;
+        assert!(
+            format!("{error:#}").contains(&format!("--platform={build}")),
+            "{error:#}"
+        );
+        assert!(
+            ibcmd_filedb::FileDb::open(&db)?
+                .config_rows("CONFIGSAVE")?
+                .is_empty()
+        );
+        run(Some(target))?;
+        let mut physical = ibcmd_filedb::FileDb::open(&db)?;
+        let mut delta = Rows::new();
+        for row in physical.config_rows("CONFIGSAVE")? {
+            assert_eq!(row.part_no, 0);
+            assert!(delta.insert(row.file_name, Arc::new(row.binary)).is_none());
+        }
+        assert_eq!(delta.len(), 7);
+        for name in ["root", "version"] {
+            assert_eq!(delta[name], before[name]);
+        }
+        let original = parse_native_database_versions_plain(&inflate_raw(&before["versions"])?)?;
+        let changed = parse_native_database_versions_plain(&inflate_raw(&delta["versions"])?)?;
+        assert_ne!(changed.generation, original.generation);
+        for name in delta.keys() {
+            assert_ne!(changed.entries[name], original.entries[name], "{name}");
+        }
+
+        // Compile the complete target descriptors independently of the
+        // partial writer's in-place BasicForm upgrade, including each wrapper.
+        let context = DescriptorContext::new(&sparse, version.as_str())?;
+        let mut effective = before.clone();
+        effective.extend(delta.clone());
+        let after = partial::export_before(&effective, version)?;
+        for (path, layout, module) in [(DESCRIPTOR, FORM, MODULE), (COMMON, LAYOUT, SCRIPT)] {
+            let props = parse_simple_metadata_xml_properties(&files[path])?;
+            let expected =
+                compile_descriptor(&props.kind, &sparse.join(path), &files[path], &context)?;
+            assert_ne!(inflate_raw(&before[&props.uuid])?, expected);
+            assert_eq!(inflate_raw(&delta[&props.uuid])?, expected);
+            let key = format!("{}.0", props.uuid);
+            let old = parse_form_body_blob(&before[&key])?;
+            let new = parse_form_body_blob(&delta[&key])?;
+            assert!(!is_form_body_8_5_1(&old));
+            assert!(is_form_body_8_5_1(&new) && has_valid_form_body_8_5_1_trailer(&new));
+            assert!(!old.module_text.is_empty());
+            assert_eq!(new.module_text, old.module_text);
+            assert_eq!(after[module], files[module]);
+            assert!(ibcmd_xml::equal_ignoring_source_formatting(
+                &after[layout],
+                &fs::read(sparse.join(layout))?
+            ));
         }
     }
     Ok(())
@@ -1125,11 +1661,86 @@ fn sparse_report_form_initializes_the_same_hidden_state_as_a_complete_tree() -> 
 
 const SCHEMA: &str = "Reports/FilterProbeReport/Templates/MainSchema/Ext/Template.xml";
 
+fn check_inferred_template(
+    root: &Path,
+    body: &str,
+    before: &Rows,
+    expected: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let inferred = plan_file_import(root, &[body], before, None)?;
+    assert_eq!(inferred.rows.len(), 5);
+    for row in inferred.rows {
+        if row.file_name != "versions" {
+            assert_eq!(row.binary, expected[&row.file_name]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inferred_template_layout_checks_the_stored_service_records() -> Result<()> {
+    let root = fixture()?;
+    let mut before = compile(&root)?;
+    edit(&root, SCHEMA, "web:Red", "web:Blue")?;
+    let expected = partial(&root, &[SCHEMA], &before)?;
+    check_inferred_template(&root, SCHEMA, &before, &expected)?;
+    before.insert(
+        "version".into(),
+        Arc::new(crate::module_blob::deflate_raw(b"{{217,0,{80327,0}}}")?),
+    );
+    let error = plan_file_import(&root, &[SCHEMA], &before, None)
+        .err()
+        .context("accepted a mismatched template storage format")?;
+    assert!(error.to_string().contains("version format"), "{error:#}");
+    Ok(())
+}
+
+const SHARED_TEMPLATE: &str = "CommonTemplates/Shared.xml";
+const SHARED_ID: &str = "80366ff3-9f21-40c0-baca-ae1fb560bef0";
+
+fn add_common_template(root: &Path, kind: &str) -> Result<()> {
+    let sample =
+        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
+    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
+    edit(
+        root,
+        "Configuration.xml",
+        "</ChildObjects>",
+        "<CommonTemplate>Shared</CommonTemplate></ChildObjects>",
+    )?;
+    fs::create_dir_all(root.join("CommonTemplates/Shared/Ext"))?;
+    fs::write(
+        root.join(SHARED_TEMPLATE),
+        sample
+            .replace(&old, SHARED_ID)
+            .replace("MainSchema", "Shared")
+            .replace("DataCompositionSchema", kind)
+            .replace("<Template ", "<CommonTemplate ")
+            .replace("</Template>", "</CommonTemplate>"),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn inferred_common_text_template_keeps_the_scalar_reimport_contract() -> Result<()> {
+    let root = fixture()?;
+    add_common_template(&root, "TextDocument")?;
+    let body = "CommonTemplates/Shared/Ext/Template.txt";
+    fs::write(root.join(body), "\u{feff}before\r\n")?;
+    let before = compile(&root)?;
+    let unchanged = plan_file_import(&root, &[body], &before, None)?;
+    assert!(unchanged.rows.is_empty());
+    edit(&root, body, "before", "after")?;
+    let expected = partial(&root, &[body], &before)?;
+    check_inferred_template(&root, body, &before, &expected)
+}
+
 #[test]
 fn partial_templates_require_measured_kind_target_and_stored_shape() -> Result<()> {
     use crate::compiler::bodies::template::TemplateKind::*;
     use crate::metadata_model::root::ConfigurationShape::{V68, V76};
     for (build, shape) in [
+        ("8.3.27", (V68, false)),
         ("8.3.27.2214", (V68, false)),
         ("8.5.1.1621", (V68, false)),
         ("8.5.1.1621", (V76, false)),
@@ -1155,6 +1766,14 @@ fn partial_templates_require_measured_kind_target_and_stored_shape() -> Result<(
         let error =
             partial::template_layout(AddIn, target, shape, target.xml_version()).unwrap_err();
         assert!(error.to_string().contains("AddIn"));
+    }
+    let release = crate::platform::for_xml_version(InfobaseConfigSourceVersion::V2_20)?;
+    for (shape, dialect) in [
+        ((V76, false), InfobaseConfigSourceVersion::V2_20),
+        ((V76, true), InfobaseConfigSourceVersion::V2_20),
+        ((V68, false), InfobaseConfigSourceVersion::V2_21),
+    ] {
+        assert!(partial::template_layout(TextDocument, release, shape, dialect).is_err());
     }
     let target = crate::platform::parse("8.5.1.1621")?;
     let error = partial::template_layout(
@@ -1229,34 +1848,18 @@ fn graphical_template_uses_the_target_layout_despite_a_stale_configuration() -> 
 #[test]
 fn partial_common_schema_rebuilds_the_stored_role_on_both_85_targets() -> Result<()> {
     let root = fixture()?;
-    let descriptor = "CommonTemplates/Shared.xml";
+    add_common_template(&root, "DataCompositionSchema")?;
     let body = "CommonTemplates/Shared/Ext/Template.xml";
-    let id = "80366ff3-9f21-40c0-baca-ae1fb560bef0";
-    let sample =
-        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
-    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
-    edit(
-        &root,
-        "Configuration.xml",
-        "</ChildObjects>",
-        "<CommonTemplate>Shared</CommonTemplate></ChildObjects>",
-    )?;
-    fs::create_dir_all(root.join(body).parent().unwrap())?;
-    fs::write(
-        root.join(descriptor),
-        sample
-            .replace(&old, id)
-            .replace("MainSchema", "Shared")
-            .replace("<Template ", "<CommonTemplate ")
-            .replace("</Template>", "</CommonTemplate>"),
-    )?;
     fs::copy(root.join(SCHEMA), root.join(body))?;
     let before = compile(&root)?;
-    let key = format!("{id}.0");
+    edit(&root, body, "web:Red", "web:Blue")?;
+    let expected = partial(&root, &[body], &before)?;
+    check_inferred_template(&root, body, &before, &expected)?;
+    let key = format!("{SHARED_ID}.0");
     for build in ["8.5.1.1621", "8.5.4.2145"] {
         let target = crate::platform::parse(build)?;
         let files = partial::export_before(&before, target.xml_version())?;
-        for path in [descriptor, body] {
+        for path in [SHARED_TEMPLATE, body] {
             fs::write(root.join(path), files[path].as_slice())?;
         }
         edit(&root, body, "web:Red", "web:Blue")?;

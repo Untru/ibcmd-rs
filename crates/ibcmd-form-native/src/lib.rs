@@ -6026,6 +6026,12 @@ pub struct ConfigurationObject {
 /// so an object is parsed once per run however many paths name it.
 pub trait ConfigurationObjects {
     fn object(&self, key: &str) -> Option<Arc<ConfigurationObject>>;
+
+    /// A required owner, with alternatives in lookup order. Probes for a
+    /// common attribute remain optional.
+    fn owner(&self, keys: &[String]) -> Option<Arc<ConfigurationObject>> {
+        keys.iter().find_map(|key| self.object(key))
+    }
 }
 
 /// A `<Columns><Column>` or one column of an `<AdditionalColumns>` block.
@@ -6320,7 +6326,7 @@ fn data_path_context_expanding(
     if let [only] = types
         && let Some(name) = only.trim().strip_prefix("cfg:DefinedType.")
         && let Some(object) =
-            configuration.and_then(|source| source.object(&format!("DefinedType.{name}")))
+            configuration.and_then(|source| source.owner(&[format!("DefinedType.{name}")]))
         && !object.types.is_empty()
     {
         return data_path_context_for_types(&object.types);
@@ -6367,7 +6373,7 @@ fn walk_data_path_context<'a>(
         let next = match &context {
             DataPathContext::Meta { keys, section } => {
                 let source = configuration?;
-                let object = keys.iter().find_map(|key| source.object(key))?;
+                let object = source.owner(keys)?;
                 let fields = section
                     .as_deref()
                     .and_then(|section| object.sections.get(section))
@@ -6662,16 +6668,15 @@ fn resolve_data_path_tokens<'a>(
                         context = DataPathContext::Dcs(data_path_dcs_members(name));
                     }
                     DataPathContext::Constants => {
-                        let object = configuration?.object(&format!("Constant.{name}"))?;
+                        let object = configuration?.owner(&[format!("Constant.{name}")])?;
                         emitted.push(format!("{{0,{}}}", object.uuid));
                         context = DataPathContext::Stop;
                     }
                     DataPathContext::Registers => {
-                        let source = configuration?;
-                        let (key, object) = DATA_PATH_REGISTER_FAMILIES
-                            .iter()
-                            .map(|family| format!("{family}.{name}"))
-                            .find_map(|key| source.object(&key).map(|object| (key, object)))?;
+                        let keys =
+                            DATA_PATH_REGISTER_FAMILIES.map(|family| format!("{family}.{name}"));
+                        let object = configuration?.owner(&keys)?;
+                        let key = format!("{}.{name}", object.class);
                         emitted.push(format!("{{0,{}}}", object.uuid));
                         context = DataPathContext::Meta {
                             keys: vec![key],
@@ -6680,7 +6685,7 @@ fn resolve_data_path_tokens<'a>(
                     }
                     DataPathContext::Meta { keys, section } => {
                         let source = configuration?;
-                        let object = keys.iter().find_map(|key| source.object(key))?;
+                        let object = source.owner(&keys)?;
                         let (segment, next) = resolve_metadata_data_path_part(
                             source, &object, &keys, &section, name, extra,
                         )

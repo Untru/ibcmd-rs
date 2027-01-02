@@ -496,71 +496,15 @@ pub(crate) fn handler_slot_defaults(blob: &[u8]) -> Option<bool> {
 
 /// Return whether all slots are default. Never infer a slot from a failed parse.
 fn visit_bindings(blob: &[u8], mut visit: impl FnMut(&str, &str, &'static str)) -> Option<bool> {
-    use ibcmd_1c_text::{
-        register_brace_jumps, scan_1c_braced_value, split_1c_braced_fields as fields,
-    };
-    use ibcmd_form_schema::{
-        FormBodyEnvelopeSchema, FormBodyFieldRole, FormCommandActionCallType, FormCommandSchema,
-        FormEventCollectionSchema, form_body_section_records,
-    };
     let bytes = ibcmd_restructure::configuration_service::inflate_complete_row(blob).ok()?;
-    let plain = std::str::from_utf8(&bytes)
-        .ok()?
-        .trim_start_matches('\u{feff}')
-        .trim();
-    let _jumps = register_brace_jumps([plain]);
-    if scan_1c_braced_value(plain, 0)? != plain.len() {
-        return None;
-    }
-    let envelope = fields(plain, 0)?;
-    let schema = FormBodyEnvelopeSchema::from_raw(envelope.first()?, envelope.len())?;
-    let section = |role| {
-        let index = schema.roles().iter().position(|&r| r == role)?;
-        envelope.get(index).copied()
-    };
-    let mut defaults = true;
-    let mut binding = |owner: &str, handler: &str, code: &str, first: bool| {
-        let mode = FormCommandActionCallType::from_slot_code(code.trim())?;
-        defaults &= first && mode == FormCommandActionCallType::Before;
-        if handler.trim() != r#""""# {
-            visit(owner.trim(), handler.trim(), mode.xml_name());
-        }
-        Some(())
-    };
-    let commands = fields(section(FormBodyFieldRole::Commands)?, 0)?;
-    let span = form_body_section_records(FormBodyFieldRole::Commands, &commands)?;
-    for command in &commands[span] {
-        let record = fields(command, 0)?;
-        for (index, (handler, code)) in FormCommandSchema::initial_bindings(&record)?.enumerate() {
-            binding(
-                record[FormCommandSchema::NAME_SLOT],
-                handler,
-                code,
-                index == 0,
-            )?;
-        }
-    }
-    let root = fields(section(FormBodyFieldRole::Layout)?, 0)?;
-    schema.root_kind(root.first()?)?;
-    let mut layouts = vec![root];
-    while let Some(members) = layouts.pop() {
-        if let Some(events) =
-            FormEventCollectionSchema::stored(&members, ibcmd_form_body::CALL_TYPES.len())
-        {
-            for slot in events.bindings() {
-                binding(
-                    members[slot.event],
-                    members[slot.handler],
-                    members[slot.code],
-                    slot.first,
-                )?;
+    ibcmd_form_body::visit_form_handler_slots(
+        std::str::from_utf8(&bytes).ok()?,
+        |owner, handler, mode| {
+            if handler != r#""""# {
+                visit(owner, handler, mode);
             }
-        }
-        for member in members.into_iter().filter(|s| s.starts_with('{')) {
-            layouts.push(fields(member, 0)?);
-        }
-    }
-    Some(defaults)
+        },
+    )
 }
 
 /// Count by command name or event identifier and handler. A single handler
@@ -612,9 +556,16 @@ pub(super) fn slot_warning(path: &str, stored: &[u8], compiled: Option<&[u8]>) -
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormWarningKind {
+    Retained,
+    Compatibility,
+    Reset,
+}
+
 struct FormWarning {
     message: String,
-    retained: bool,
+    kind: FormWarningKind,
 }
 
 /// Evidence from the export comparison, scoped to one compilation attempt.
@@ -623,6 +574,8 @@ pub(crate) struct FormImports {
     root: std::path::PathBuf,
     matching: HashMap<String, (String, bool)>,
     warnings: std::sync::Mutex<BTreeMap<String, FormWarning>>,
+    // Verified SQL and file loads compare the complete export with names.
+    pub(crate) staged_readback: Option<std::sync::Mutex<BTreeMap<String, String>>>,
 }
 
 impl FormImports {
@@ -631,6 +584,7 @@ impl FormImports {
             root: root.into(),
             matching: HashMap::new(),
             warnings: Default::default(),
+            staged_readback: None,
         }
     }
 
@@ -692,12 +646,29 @@ impl FormImports {
                     path,
                     FormWarning {
                         message,
-                        retained: true,
+                        kind: FormWarningKind::Retained,
                     },
                 );
                 Ok(blob)
             }
         }
+    }
+
+    pub(super) fn record_compatibility(&self, path: &Path, detail: &str) {
+        let path = super::source_relative_path(&self.root, path);
+        if let Some(paths) = &self.staged_readback {
+            paths
+                .lock()
+                .unwrap()
+                .insert(path.clone(), detail.to_owned());
+        }
+        self.warnings.lock().unwrap().insert(
+            path.clone(),
+            FormWarning {
+                message: format!("{path}: {detail}"),
+                kind: FormWarningKind::Compatibility,
+            },
+        );
     }
 
     pub(crate) fn record_reset(&self, path: &str, stored: &[u8], compiled: &[u8]) {
@@ -709,7 +680,7 @@ impl FormImports {
                 path.to_owned(),
                 FormWarning {
                     message,
-                    retained: false,
+                    kind: FormWarningKind::Reset,
                 },
             );
         }
@@ -720,9 +691,16 @@ impl FormImports {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, warning)| warning.retained)
+            .filter(|(_, warning)| warning.kind == FormWarningKind::Retained)
             .map(|(path, _)| path.clone())
             .collect()
+    }
+
+    pub(crate) fn take_staged_readback(&self) -> BTreeMap<String, String> {
+        self.staged_readback
+            .as_ref()
+            .map(|paths| std::mem::take(&mut *paths.lock().unwrap()))
+            .unwrap_or_default()
     }
 
     pub(crate) fn warnings_for(&self, include: impl Fn(&str) -> bool) -> Vec<String> {

@@ -133,6 +133,25 @@ ROLLBACK. A native-style uncounted versions tail is accepted and preserved;
 malformed inventory, nil generation or an unmodeled signed root is refused.
 These are protocol/physical tests, not a live PostgreSQL parity run.
 See [the exact local evidence](selected-portable-evidence-20261206.md).
+
+### Partial form and template imports in file infobases (#1646)
+
+For managed forms, `import files --partial` can infer the layout without
+`--platform` when the stored configuration and selected XML agree.
+Templates allow this only on 8.3.27. In both cases the planner checks
+the service records against the stored configuration.
+
+| Stored root and XML | Native form edit measured on | Other builds accepted for this form layout | Template import without a build |
+|---|---|---|---|
+| V68 and 2.20 | 8.3.27.2214 | 8.3.27.1989, 8.3.27.2342 | Yes |
+| V76 and 2.21 | 8.5.1.1621 | 8.5.1.1150, 8.5.1.1529 | No |
+| V79 and 2.22 | 8.5.4.2145 | 8.5.4.2072 | No |
+
+For a form upgrade from V68 to 8.5, specify `--platform=8.5.1.1621`
+for XML 2.21 or `--platform=8.5.4.2145` for XML 2.22. The form layout
+does not establish which template kinds a particular build accepts.
+See the [native measurements and scope](../../openspec/changes/portable-selected-import-files/evidence/partial-20270102.md).
+
 ## SQL twins, 2026-11-24
 
 The public CLI on master `54b796f6` failed to import a changed common form

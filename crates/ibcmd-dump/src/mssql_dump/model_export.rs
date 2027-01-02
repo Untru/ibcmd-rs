@@ -535,6 +535,12 @@ impl ModelPlan {
         }
     }
 
+    pub(super) fn stored_text(&self, id: &str) -> Option<&str> {
+        self.inputs
+            .get(id)
+            .map(|input| input.raw.trim_start_matches('\u{feff}'))
+    }
+
     pub(super) fn has_root(&self) -> bool {
         self.root.is_some()
     }
@@ -945,7 +951,195 @@ fn subsystem_owner_name(kind: &str, tree: &Brace, id: &str) -> Option<String> {
         .then_some(names.full_name)
 }
 
+fn bind_extension_names(index: &mut NameIndex, ext: &extension::ExtensionContext) {
+    index.set_raw_unresolved_refs(true);
+    for uuid in ext.inherited_tabular_line_lengths() {
+        index.insert_inherited_tabular_line_length(uuid);
+    }
+    if let Some(base) = ext.base_indexes() {
+        for key in base.object_refs.keys() {
+            if let Some((_, candidate)) = metadata_owner_value_reference_key_parts(key) {
+                index.insert_base_known_id(candidate);
+            } else {
+                index.insert_base_known_id(key);
+            }
+        }
+        for key in base.type_index.keys() {
+            index.insert_base_known_id(key);
+        }
+        let mut base_enum_owners = std::collections::HashSet::new();
+        for (type_id, type_name) in &base.type_index {
+            if let Some(owner) = parse_generated_metadata_reference_owner(type_name) {
+                let owner_ref = owner.owner_reference();
+                index.insert_base_design_time_owner(type_id, &owner_ref);
+                if owner.kind() == GeneratedMetadataReferenceOwnerKind::Enum {
+                    index.insert_base_enum_owner(type_id, &owner_ref);
+                    base_enum_owners.insert(owner_ref);
+                }
+            }
+        }
+        for (key, value) in &base.object_refs {
+            if let Some((owner, value_uuid)) = metadata_owner_value_reference_key_parts(key) {
+                if value.starts_with(owner) {
+                    index.insert_base_enum_value(value_uuid, owner, value);
+                }
+            } else {
+                index.insert_base_design_time_owner(key, value);
+                if let Some(owner) = base_enum_owners.iter().find(|owner| {
+                    value.starts_with(owner.as_str())
+                        && value.as_bytes().get(owner.len()) == Some(&b'.')
+                }) {
+                    index.insert_base_enum_value(key, owner, value);
+                }
+            }
+        }
+    }
+}
+
 impl ModelExport {
+    /// Form replacement already has the forward export indexes. Reuse
+    /// their bindings and the plan's ownership edges without decoding
+    /// every descriptor's properties or producing any XML.
+    pub(super) fn for_overlay(
+        plan: ModelPlan,
+        texts: &[MetadataTextRow],
+        references: &BTreeMap<String, String>,
+        ordered_aliases: &BTreeMap<String, Vec<String>>,
+        types: &BTreeMap<String, String>,
+        extension: Option<&extension::ExtensionContext>,
+    ) -> Self {
+        let mut names = NameIndex::default();
+        let mut source_directories = HashMap::new();
+        let mut reference_positions = HashMap::new();
+        let mut headers = HashMap::new();
+        // Form type lookup deliberately omits some categories (for
+        // example EnumManager). Descriptor values can reference them.
+        let partial_types = ibcmd_format_schema::generated_types::OWNERS
+            .iter()
+            .filter(|owner| owner.types.iter().any(|ty| !owner.indexes(ty.category)))
+            .map(|owner| owner.kind.xml_name())
+            .collect::<BTreeSet<_>>();
+        for (position, row) in texts.iter().enumerate() {
+            let id = &row.file_name;
+            let Some(kind) = plan.kind_of(id) else {
+                continue;
+            };
+            names.note_object(id);
+            if PreparedDescriptor::checked(kind) {
+                reference_positions.insert(id.clone(), position);
+            }
+            if let Some(header) = &row.header
+                && header.uuid == *id
+                && ibcmd_1c_text::is_source_path_segment(&header.name)
+            {
+                headers.insert(id.as_str(), header.name.as_str());
+                let defines_pattern = matches!(
+                    kind,
+                    ibcmd_schema::metadata_kind::DEFINED_TYPE_KIND
+                        | ibcmd_schema::metadata_kind::CHART_OF_CHARACTERISTIC_TYPES_KIND
+                );
+                if (defines_pattern || partial_types.contains(kind))
+                    && let Ok(tree) = metadata::descriptor_tree(&row.text, plan.inputs.get(id))
+                    && let Ok(identity) = object_names(kind, &tree)
+                    && identity.uuid == *id
+                {
+                    if defines_pattern {
+                        names.add(&identity);
+                    }
+                    for ty in identity.types {
+                        if !types.contains_key(&ty.type_id) {
+                            names.insert_type(&ty.type_id, &ty.name);
+                        }
+                    }
+                }
+                if plan.kinds.contains_key(id)
+                    && let Some(folder) = kind_folder(kind)
+                {
+                    names.insert_name(id, &format!("{kind}.{}", header.name));
+                    source_directories.insert(id.clone(), PathBuf::from(folder).join(&header.name));
+                }
+            }
+        }
+        if let Some(root) = &plan.root {
+            names.insert_name(root, "Configuration");
+        }
+        // Names may contain dots. Traverse owners in declaration order,
+        // without splitting a display name to recover a source path.
+        for (owner, kind, id) in &plan.owned {
+            if let (Some(parent), Some(folder), Some(name), Some(full)) = (
+                source_directories.get(owner),
+                kind_folder(kind),
+                headers.get(id.as_str()),
+                names.name(owner),
+            ) {
+                let path = parent.join(folder).join(name);
+                let qualified = format!("{full}.{kind}.{name}");
+                source_directories.insert(id.clone(), path);
+                names.insert_name(id, &qualified);
+            }
+        }
+        // The forward map can keep the last copy. Match NameIndex::add
+        // before filling gaps from that map, including the primary name.
+        for (id, paths) in ordered_aliases {
+            for path in paths {
+                names.add_named_child(path, id);
+            }
+        }
+        for (key, value) in references {
+            if let Some((owner, id)) = metadata_owner_value_reference_key_parts(key) {
+                if let Some(item) = value.strip_prefix(owner).and_then(|s| s.strip_prefix('.')) {
+                    names.insert_predefined(owner, id, item);
+                }
+            } else {
+                names.insert_name(key, value);
+            }
+        }
+        for (id, name) in types {
+            names.insert_type(id, name.strip_prefix("cfg:").unwrap_or(name));
+        }
+        if let Some(ext) = extension {
+            bind_extension_names(&mut names, ext);
+        }
+        Self {
+            context: ExportContext {
+                names,
+                version: plan.version.clone(),
+                compat: plan.compat,
+            },
+            plan,
+            source_directories,
+            extension: extension.is_some(),
+            report: Default::default(),
+            reference_positions,
+            prepared_rows: HashMap::new(),
+            absent_default_style: false,
+            #[cfg(test)]
+            rows_reusing_headers: Default::default(),
+        }
+    }
+
+    /// Only the descriptor decoder depends on this spelling. The
+    /// ownership graph and names are shared by all forms in the batch.
+    pub(super) fn overlay_version(&mut self, version: InfobaseConfigSourceVersion) {
+        if self.plan.version == version.as_str() {
+            return;
+        }
+        let mode = self
+            .plan
+            .root
+            .as_deref()
+            .and_then(|id| self.plan.stored_text(id))
+            .and_then(|text| configuration_modes(text, version)?.own);
+        let [major, minor, patch] =
+            ibcmd_platform_spec::platform::of_xml_dialect(version.as_str()).release();
+        self.context.compat = mode
+            .as_deref()
+            .and_then(Compat::parse)
+            .unwrap_or(Compat(major, minor, patch));
+        self.plan.version = version.as_str().to_owned();
+        self.context.version.clone_from(&self.plan.version);
+    }
+
     /// The name index and the decoders' context for one export.
     pub(super) fn build(
         mut plan: ModelPlan,
@@ -1398,49 +1592,7 @@ impl ModelExport {
             }
         }
         if let Some(ext) = extension_context {
-            index.set_raw_unresolved_refs(true);
-            for uuid in ext.inherited_tabular_line_lengths() {
-                index.insert_inherited_tabular_line_length(uuid);
-            }
-            if let Some(base) = ext.base_indexes() {
-                for key in base.object_refs.keys() {
-                    if let Some((_, candidate)) = metadata_owner_value_reference_key_parts(key) {
-                        index.insert_base_known_id(candidate);
-                    } else {
-                        index.insert_base_known_id(key);
-                    }
-                }
-                for key in base.type_index.keys() {
-                    index.insert_base_known_id(key);
-                }
-                let mut base_enum_owners = std::collections::HashSet::new();
-                for (type_id, type_name) in &base.type_index {
-                    if let Some(owner) = parse_generated_metadata_reference_owner(type_name) {
-                        let owner_ref = owner.owner_reference();
-                        index.insert_base_design_time_owner(type_id, &owner_ref);
-                        if owner.kind() == GeneratedMetadataReferenceOwnerKind::Enum {
-                            index.insert_base_enum_owner(type_id, &owner_ref);
-                            base_enum_owners.insert(owner_ref);
-                        }
-                    }
-                }
-                for (key, value) in &base.object_refs {
-                    if let Some((owner, value_uuid)) = metadata_owner_value_reference_key_parts(key)
-                    {
-                        if value.starts_with(owner) {
-                            index.insert_base_enum_value(value_uuid, owner, value);
-                        }
-                    } else {
-                        index.insert_base_design_time_owner(key, value);
-                        if let Some(owner) = base_enum_owners.iter().find(|owner| {
-                            value.starts_with(owner.as_str())
-                                && value.as_bytes().get(owner.len()) == Some(&b'.')
-                        }) {
-                            index.insert_base_enum_value(key, owner, value);
-                        }
-                    }
-                }
-            }
+            bind_extension_names(&mut index, ext);
         }
 
         // Header-only recovery can skip an absent collection. Only the
@@ -1776,9 +1928,14 @@ impl ModelExport {
                 result => result,
             };
         }
-        let raw = raw_row_bytes(stored)?;
+        let input = self
+            .plan
+            .inputs
+            .get(file_name)
+            .filter(|input| input.matches(stored));
+        let raw = raw_for_model(input, stored)?;
         decode_raw_or_upgraded(&raw, file_name, |text, upgraded| {
-            let tree = parse_row(text)?;
+            let tree = model_tree(input, text, upgraded)?;
             op(&tree, upgraded)
         })
     }
@@ -2451,6 +2608,52 @@ mod tests {
                 Some(xml)
             );
         }
+    }
+
+    #[test]
+    fn overlay_indexes_headers_without_exporting_descriptor_values() -> Result<()> {
+        let rows = [("Reader", 1, 0), ("Broken", 2, 1)].map(|(name, end, terminal)| {
+            let id = format!("11111111-1111-4111-8111-11111111111{end}");
+            let header = owner_header(&id, name);
+            let text = format!("{{1,{{6,{header},1,0,0}},{terminal}}}");
+            descriptor_row(id, &parse_row(text.as_bytes()).unwrap())
+        });
+        let (audit, inputs) = audit_for_model(&rows, true);
+        let plan = ModelPlan::from_inputs(
+            &rows,
+            &audit.rows,
+            InfobaseConfigSourceVersion::V2_20,
+            true,
+            inputs,
+        );
+        let model = ModelExport::for_overlay(
+            plan,
+            &audit.rows,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+        );
+        assert!(model.prepared_rows.is_empty());
+        assert_eq!(model.names().name(&rows[1].file_name), Some("Role.Broken"));
+        assert_eq!(
+            model
+                .plan
+                .descriptor_decodes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let valid = model
+            .export_row(&audit.rows[0], &rows[0].binary_bytes()?)
+            .context("role")??;
+        assert_eq!(valid.relative_path, Path::new("Roles/Reader.xml"));
+        assert!(
+            model
+                .export_row(&audit.rows[1], &rows[1].binary_bytes()?)
+                .context("role")?
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

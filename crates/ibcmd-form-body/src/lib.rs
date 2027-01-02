@@ -88,8 +88,9 @@ pub use declarations::{
     MetadataTableStandardAttributes,
 };
 pub use form_extension::{
-    CALL_TYPES, FormAdoption, FormBaseForm, FormEventBinding, adopted_base_record_slot,
-    adoption_event_name, adoption_without_base_form, parse_form_event_block,
+    CALL_TYPES, FormAdoption, FormBaseForm, FormEventBinding, FormHandlerBindings,
+    adopted_base_record_slot, adoption_event_name, adoption_without_base_form,
+    form_handler_bindings, parse_form_event_block, visit_form_handler_slots,
 };
 pub use form_layout::FormLayout;
 pub use form_ref_index::FormObjectRefIndex;
@@ -98,5 +99,5 @@ pub use indexes::{
     InformationRegisterFieldReferenceIndex, InformationRegisterMasterDimensionIndex,
     MetadataCommandReference,
 };
-pub use strict::{source_checkbox_placeholder, validate_overlay_body};
+pub use strict::{source_checkbox_placeholder, validate_overlay_body, validate_overlay_envelope};
 pub use timing::MssqlDumpTimingReport;

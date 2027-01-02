@@ -120,6 +120,13 @@ pub struct FormBodyContainer {
 }
 
 impl FormBodyContainer {
+    /// Read the stored marker before any export-only layout conversion.
+    pub fn root_revision(plain: &str) -> Result<&str> {
+        let container = Self::parse(plain)?;
+        declared_root_revision(plain, Some(&container.layout_range))
+            .context("missing managed form root revision")
+    }
+
     /// Validate unchanged initial storage without making the derived offsets
     /// of an older layout available to callers as writable source offsets.
     pub fn validate_retained(

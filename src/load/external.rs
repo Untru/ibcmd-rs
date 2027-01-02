@@ -97,6 +97,7 @@ pub(super) fn load_external(
     }
     let mut internal = TreeDiff::default();
     let mut internal_forms = crate::mssql::FormImports::new(&scratch.0);
+    internal_forms.staged_readback = forms.staged_readback.is_some().then(Default::default);
     for (paths, into) in [
         (&diff.changed, &mut internal.changed),
         (&diff.added, &mut internal.added),
@@ -152,6 +153,16 @@ pub(super) fn load_external(
         &internal_forms,
     )?;
     let prefix = format!("{folder}/");
+    report.stored_forms = internal_forms
+        .take_staged_readback()
+        .into_iter()
+        .map(|(path, reason)| {
+            (
+                path.strip_prefix(&prefix).unwrap_or(&path).to_owned(),
+                reason,
+            )
+        })
+        .collect();
     for warning in edit.warnings {
         report
             .warnings

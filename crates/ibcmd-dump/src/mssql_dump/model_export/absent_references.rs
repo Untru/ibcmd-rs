@@ -1616,6 +1616,125 @@ fn enum_list_requires_each_indexed_name_to_match_its_owner_and_value() -> Result
 }
 
 #[test]
+fn overlay_and_full_names_resolve_the_same_copied_values() -> Result<()> {
+    const COPY: &str = "80000000-0000-4000-8000-000000000008";
+    let ext = extension::ExtensionContext::default().with_base_provider(Some(std::sync::Arc::new(
+        || {
+            Some(extension::ResolvedIndexes {
+                type_index: BTreeMap::from([(TYPE.into(), "cfg:EnumRef.Base".into())]),
+                object_refs: BTreeMap::from([(COMMON.into(), "Enum.Base.EnumValue.Blue".into())]),
+                ..Default::default()
+            })
+        },
+    )));
+    const DEFINED: &str = "90000000-0000-4000-8000-000000000009";
+    const STRING: &str = "90000000-0000-4000-8000-000000000010";
+    for (version, profile) in DIALECTS {
+        let xml = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="{}">
+            <DefinedType uuid="{DEFINED}"><InternalInfo>
+            <xr:GeneratedType name="DefinedType.Label" category="DefinedType"><xr:TypeId>{STRING}</xr:TypeId><xr:ValueId>90000000-0000-4000-8000-000000000011</xr:ValueId></xr:GeneratedType>
+            </InternalInfo><Properties><Name>Label</Name><Synonym/><Comment/><Type><v8:Type>xs:string</v8:Type></Type></Properties></DefinedType></MetaDataObject>"#,
+            version.as_str()
+        );
+        let defined = compile_descriptor(
+            "DefinedType",
+            Path::new("DefinedTypes/Label.xml"),
+            xml.as_bytes(),
+            &DescriptorContext::standalone(version.as_str()),
+        )?;
+        let (first, targets) = value_owner(profile, Kind::Enum)?;
+        let (second, states) = named_value_owner(profile, Kind::Enum, COPY, "States", "Ready")?;
+        for (ty, value, expected, extension) in [
+            (first.as_str(), LIVE, "Enum.Targets.EnumValue.Open", None),
+            (second.as_str(), LIVE, "Enum.States.EnumValue.Ready", None),
+            (TYPE, COMMON, "Enum.Base.EnumValue.Blue", Some(&ext)),
+        ] {
+            let rows = [
+                configuration(
+                    version,
+                    &[
+                        ("DefinedType", "Label", DEFINED),
+                        ("Enum", "Targets", OTHER),
+                        ("Enum", "States", COPY),
+                        ("Catalog", "Items", CATALOG),
+                    ],
+                )?,
+                descriptor_row(DEFINED.into(), &parse_row(&defined)?),
+                descriptor_row(OTHER.into(), &targets),
+                descriptor_row(COPY.into(), &states),
+                catalog(profile, ty, value)?,
+            ];
+            let mut body = predefined_body(version, GONE)?;
+            body.file_name = format!("{CATALOG}.1c");
+            let bodies = [body];
+            let (audit, inputs) = audit_for_model(&rows, true);
+            let texts = &audit.rows;
+            assert_eq!(texts.len(), rows.len());
+            let refs = build_metadata_object_reference_indexes_with_inputs(texts, &inputs);
+            let types = build_metadata_type_index_from_texts(texts);
+            let owners = build_body_owner_source_index_from_texts(texts, &BTreeMap::new());
+            let mut references = refs.references;
+            references.extend(build_form_predefined_item_reference_index(
+                &bodies,
+                &owners,
+                &types,
+                &references,
+            ));
+            let plan = ModelPlan::from_inputs(&rows, texts, version, true, inputs);
+            let light = ModelExport::for_overlay(
+                plan,
+                texts,
+                &references,
+                &refs.ordered_aliases,
+                &types,
+                extension,
+            );
+            let (_, inputs) = audit_for_model(&rows, true);
+            let plan = ModelPlan::from_inputs(&rows, texts, version, true, inputs);
+            let full = ModelExport::build(plan, &rows, texts, &bodies, None, None, extension)?;
+            let (a, b) = (light.names(), full.names());
+            assert_eq!(b.name(LIVE), Some("Enum.Targets.EnumValue.Open"));
+            assert!(b.type_has_string(STRING));
+            assert!(a.type_has_string(STRING));
+            assert_eq!(a.sizes(), b.sizes());
+            assert_eq!(a.name_pass_diagnostic(), b.name_pass_diagnostic());
+            assert_eq!(a.raw_unresolved_refs(), b.raw_unresolved_refs());
+            for (id, name) in b.name_entries() {
+                assert_eq!(a.name(id), Some(name));
+                assert_eq!(a.known_object(id), b.known_object(id));
+                assert_eq!(a.absent_object(id), b.absent_object(id));
+                assert_eq!(a.command_name(id), b.command_name(id));
+            }
+            for (id, name) in b.type_entries() {
+                assert_eq!(a.type_name(id), Some(name));
+                assert_eq!(a.type_has_string(id), b.type_has_string(id));
+                assert_eq!(a.absent_type(id), b.absent_type(id));
+            }
+            assert_eq!(b.predefined_in("Catalog.Items", GONE), Some("Open"));
+            for id in [GONE, "70000000-0000-4000-8000-000000000004", LIVE] {
+                assert_eq!(a.predefined(id), b.predefined(id));
+                for owner in ["Catalog.Items", "Enum.Targets", "Enum.States"] {
+                    assert_eq!(a.predefined_in(owner, id), b.predefined_in(owner, id));
+                }
+            }
+            for text in texts {
+                let row = rows.iter().find(|r| r.file_name == text.file_name).unwrap();
+                let stored = row.binary_bytes()?;
+                let actual = light.export_row(text, &stored).transpose()?;
+                let reference = full.export_row(text, &stored).transpose()?;
+                if text.file_name == CATALOG {
+                    let xml = std::str::from_utf8(&reference.as_ref().unwrap().xml)?;
+                    assert!(xml.contains(&format!(">{expected}</FillValue>")), "{xml}");
+                }
+                assert_eq!(actual.map(|r| r.xml), reference.map(|r| r.xml));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_enum_value_id_resolves_under_each_owner() -> Result<()> {
     const COPY: &str = "80000000-0000-4000-8000-000000000008";
     for (version, profile) in DIALECTS {

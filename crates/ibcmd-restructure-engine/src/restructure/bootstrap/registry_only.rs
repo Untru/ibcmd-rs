@@ -619,7 +619,18 @@ pub(super) fn verify(
                 )
             })
             .transpose()?;
-        if external_graph.is_none() {
+        if candidate.kind == REPORT_KIND {
+            ensure!(
+                ibcmd_metadata_model::metadata_model::matches_report_writer_layout(
+                    &candidate.tree,
+                    &candidate.path,
+                    &candidate.xml,
+                    &compiler,
+                )?,
+                "registry-only {} has an unrepresented stored descriptor field or layout",
+                candidate.kind
+            );
+        } else if external_graph.is_none() {
             let encoded =
                 compile_descriptor(&candidate.kind, &candidate.path, &candidate.xml, &compiler)
                     .with_context(|| {
@@ -635,13 +646,6 @@ pub(super) fn verify(
                 ibcmd_metadata_model::metadata_model::objects::matches_native_task_projection(
                     &candidate.tree,
                     &rebuilt,
-                )?
-            } else if candidate.kind == REPORT_KIND && rebuilt != candidate.tree {
-                ibcmd_metadata_model::metadata_model::matches_report_writer_layout(
-                    &candidate.tree,
-                    &candidate.path,
-                    &candidate.xml,
-                    &compiler,
                 )?
             } else {
                 rebuilt == candidate.tree

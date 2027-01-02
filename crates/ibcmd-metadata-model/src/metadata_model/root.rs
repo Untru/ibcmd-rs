@@ -37,7 +37,7 @@ use ibcmd_restructure::configuration_service::CompatibilityMode;
 
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     match object.kind {
-        "Configuration" => configuration(object, context),
+        ibcmd_schema::metadata_kind::CONFIGURATION_KIND => configuration(object, context, false),
         _ => Err(not_yet(object)),
     }
 }
@@ -308,7 +308,11 @@ fn v79_tail_from_xml(p: &Element, extension: bool, compatibility: u32) -> Result
     )
 }
 
-fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
+pub(super) fn configuration(
+    object: &ObjectXml<'_>,
+    context: &DescriptorContext,
+    fresh: bool,
+) -> Result<Brace> {
     let properties = object.properties()?;
     let compatibility = compatibility_of(properties, &context.version)?;
     let shape = configuration_shape(object, context)?;
@@ -365,7 +369,8 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
         let identity = brace_list![Brace::num(1), Brace::num(0), Brace::uuid(contained_id)];
         let body = match section.wrapper {
             Wrapper::Properties => {
-                let tuple = properties_tuple(object, context, shape, compatibility, contained_id)?;
+                let tuple =
+                    properties_tuple(object, context, shape, compatibility, contained_id, fresh)?;
                 let mut items = vec![Brace::num(1), tuple, count];
                 items.extend(slots);
                 Brace::List(items)
@@ -532,6 +537,41 @@ pub const VERSION_8_1_PACKED: u32 = CompatibilityMode::ORDINARY_ONLY.packed();
 fn pack_version(text: &str, dialect: &str) -> Option<u32> {
     let profile = ProfileId::from_xml_version(dialect)?;
     CompatibilityMode::from_xml_for(text, profile).map(CompatibilityMode::packed)
+}
+
+fn measured_extension_mode(profile: ProfileId, declared: &str) -> Option<u32> {
+    let mode = pack_version(declared, profile.xml_version())?;
+    match (profile, mode) {
+        (ProfileId::V8_5_1 | ProfileId::V8_5_4, 80327 | 80501) | (ProfileId::V8_5_4, 80504) => {
+            Some(mode)
+        }
+        _ => None,
+    }
+}
+
+/// Warn only for an explicit declaration outside the measured V76/V79
+/// combinations. An absent property has no independently measured default.
+pub fn fresh_extension_mode_warning(
+    xml: &[u8],
+    context: &DescriptorContext,
+) -> Result<Option<String>> {
+    use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
+    if context.index.compatibility_mode.as_deref()
+        != Some(ConfigurationRecordLayout::ELEVATED_CONFIGURATION_MODE)
+        || !super::common::stores_layout_8_5_1(context)
+    {
+        return Ok(None);
+    }
+    let document = MetadataXml::parse(xml)?;
+    let properties = document
+        .object()?
+        .child("Properties")
+        .context("missing Configuration properties")?;
+    let declared = text_of(properties, cfg::F_CONFIG_EXT_COMPAT_MODE.0);
+    let profile = super::profile_for_version(&context.version)?;
+    Ok((!declared.is_empty() && measured_extension_mode(profile, declared).is_none()).then(|| {
+        format!("ConfigurationExtensionCompatibilityMode {declared:?} is unsupported for {profile:?}. The stored extension mode follows CompatibilityMode.")
+    }))
 }
 
 fn text_of<'a>(properties: &'a Element, name: &str) -> &'a str {
@@ -708,6 +748,7 @@ fn properties_tuple(
     shape: ConfigurationShape,
     compatibility: u32,
     module_group: &str,
+    fresh: bool,
 ) -> Result<Brace> {
     let canonical = source_properties(object.properties()?, &context.version)?;
     let p = canonical.as_ref();
@@ -850,6 +891,13 @@ fn properties_tuple(
         .context("extension compatibility must be VersionX_Y_Z")?
     } else if needs_current_root(p, compatibility) {
         context.platform().compatibility_packed()
+    } else if fresh && shape == ConfigurationShape::V76 {
+        // Fresh 76/79 roots in Version8_3_27 mode retain the declared
+        // extension mode. Even 8.5.4 can store 8.5.1 and re-export 8.5.4.
+        // No independent default was measured. Missing, empty and
+        // unrecognized values retain the previous main-mode fallback.
+        let declared = text_of(p, cfg::F_CONFIG_EXT_COMPAT_MODE.0);
+        measured_extension_mode(schema.profile, declared).unwrap_or(compatibility)
     } else {
         compatibility
     };
@@ -1922,13 +1970,14 @@ mod tests {
                     path: std::path::Path::new("unused.xml"),
                 };
                 let expected = if dialect == "2.22" { current } else { old };
-                let tuple = properties_tuple(&changed, &context, shape, expected.parse()?, module)?;
+                let tuple =
+                    properties_tuple(&changed, &context, shape, expected.parse()?, module, false)?;
                 for field in [cfg::F_COMPATIBILITY_MODE, cfg::F_CONFIG_EXT_COMPAT_MODE] {
                     let slot = cfg::property_slot(field).unwrap();
                     assert_eq!(tuple.as_list().unwrap()[slot].as_atom(), Some(expected));
                 }
             }
-            let row = properties_tuple(&object, &context, shape, 80327, module)?;
+            let row = properties_tuple(&object, &context, shape, 80327, module, false)?;
             let fields = row.as_list().unwrap();
             assert_eq!(fields.len(), arity);
             assert_eq!(fields[0].as_atom(), Some(tag));
@@ -2088,6 +2137,7 @@ mod tests {
                 shape,
                 80327,
                 "20000000-0000-4000-8000-000000000001",
+                false,
             )
         };
         let old_defaults = "<AuxiliaryReportForm/><ClientApplicationWindowsOpenVariant>OpenDataInDialogs</ClientApplicationWindowsOpenVariant><Version85InterfaceMigrationMode>DontUse</Version85InterfaceMigrationMode><Caption/><ShortCaption/>";
