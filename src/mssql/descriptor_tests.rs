@@ -139,10 +139,12 @@ fn retained_color_uses_the_mode_or_named_platform_and_reports_loss() -> Result<(
     let old = base_free_cf::base_free_entries(&root, V2_20)?;
     let configuration = root.join("Configuration.xml");
     let xml = fs::read_to_string(&configuration)?.replace("2.20", "2.21");
-    for path in ["Languages/Русский.xml", REPORT_XML] {
-        let path = root.join(path);
-        fs::write(&path, fs::read_to_string(&path)?.replace("2.20", "2.21"))?;
-    }
+    let language = root.join("Languages/Русский.xml");
+    fs::write(
+        &language,
+        fs::read_to_string(&language)?.replace("2.20", "2.21"),
+    )?;
+    fs::write(root.join(REPORT_XML), descriptor_source::report("2.21"))?;
     fs::write(
         root.join(ENUM_XML),
         status("2.21", "<Color>#123456</Color>"),
@@ -235,8 +237,10 @@ fn retained_standard_attributes_follow_version_8324() -> Result<()> {
         <FillChecking>DontCheck</FillChecking>{}</Properties><ChildObjects/></TabularSection>"#,
         attributes.replace("\"Ref\"", "\"LineNumber\"")
     );
-    let report = fs::read_to_string(root.join(REPORT_XML))?
-        .replace("</ChildObjects>", &format!("{section}</ChildObjects>"));
+    let report = fs::read_to_string(root.join(REPORT_XML))?.replace(
+        "<ChildObjects/>",
+        &format!("<ChildObjects>{section}</ChildObjects>"),
+    );
     let files = [(
         configuration.clone(),
         std::sync::Arc::new(fs::read(configuration)?),

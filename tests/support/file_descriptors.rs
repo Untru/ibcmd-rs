@@ -45,20 +45,7 @@ fn source(root: &Path, version: &str, mode: &str, color: &str) {
         );
     write("Configuration.xml", configuration.as_bytes());
     write(ENUM_PATH, status(version, color).as_bytes());
-    let mut report = descriptor_source::report(version);
-    if version != "2.20" {
-        report = report.replace(
-            "<DefaultVariantForm/>",
-            "<DefaultVariantForm/><AuxiliaryVariantForm/>",
-        );
-    }
-    if version == "2.22" {
-        report = report.replace(
-            "</MainDataCompositionSchema>",
-            "</MainDataCompositionSchema><MainAnalyticsSystemSchema/>",
-        );
-    }
-    write(REPORT_PATH, report.as_bytes());
+    write(REPORT_PATH, descriptor_source::report(version).as_bytes());
 }
 
 fn create(db: &Path, platform: &str) {

@@ -32,11 +32,6 @@ pub fn status(version: &str, color: &str) -> String {
     )
 }
 
-pub fn report(version: &str) -> String {
-    include_str!(
-        "../fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/seed/Reports/FilterProbeReport.xml"
-    )
-    .replace("version=\"2.20\"", &format!("version=\"{version}\""))
-    .replace("Report.FilterProbeReport.Template.MainSchema", "")
-    .replace("<Template>MainSchema</Template>", "")
-}
+#[path = "descriptor_report.rs"]
+mod descriptor_report;
+pub use descriptor_report::report;
