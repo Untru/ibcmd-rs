@@ -5268,6 +5268,52 @@ fn directly_bound_record_set(item: &FormXmlChildItem, attributes: &[FormXmlAttri
         })
 }
 
+fn composer_path<'a>(path: &'a str, attributes: &[FormXmlAttribute]) -> Option<&'a str> {
+    use ibcmd_schema::{
+        GeneratedMetadataOwnerFamily as Family, GeneratedMetadataOwnerRole as Role,
+    };
+
+    let (name, path) = path.split_once('.')?;
+    let mut matches = attributes.iter().filter(|attr| attr.name == name);
+    let attr = matches.next()?;
+    let [ty] = attr.types.as_slice() else {
+        return None;
+    };
+    if matches.next().is_some() || !attr.type_sets.is_empty() {
+        return None;
+    }
+    if ty == FormRootPropertyBagSchema::SETTINGS_COMPOSER_TYPE {
+        return Some(path);
+    }
+    let owner = ibcmd_schema::parse_generated_metadata_owner(ty)?;
+    if owner.role() == Role::Object && owner.family() == Family::Report {
+        return path.strip_prefix("SettingsComposer.");
+    }
+    None
+}
+
+fn empty_table_restrictions(
+    path: &str,
+    items: &BTreeMap<String, NativeItemTarget>,
+    attributes: &[FormXmlAttribute],
+) -> Option<(&'static str, String)> {
+    use ibcmd_form_schema::FormTableUseRestrictions as Restrictions;
+
+    let restrictions = if let Some(path) = path.strip_prefix("Items.") {
+        let (name, field) = path.split_once(".CurrentData.")?;
+        let parent = items.get(name)?;
+        if parent.tag != FormTableSchema::XML_TAG {
+            return None;
+        }
+        let owner = composer_path(parent.data_path.as_deref()?, attributes)?;
+        Restrictions::for_current_row(owner, field)?
+    } else {
+        Restrictions::for_composer(composer_path(path, attributes)?)?
+    };
+    let (key, kind, xml) = restrictions.empty_document();
+    Some((key, dynamic_list::document_field(kind, &xml)))
+}
+
 /// The keyed property bag of a `{55,…}` table record.
 ///
 /// Measured over all 10 738 tables of ERP УХ that split: every key that is not
@@ -5521,7 +5567,14 @@ fn native_table_property_bag(
                 }
                 None => false,
             };
-            if !omit_picture {
+            if table_defaults == Some(true)
+                && bag.is_empty()
+                && item.row_picture_data_path.is_none()
+                && let Some(path) = item.data_path.as_deref()
+                && let Some(restrictions) = empty_table_restrictions(path, items, attributes)
+            {
+                bag.push(restrictions);
+            } else if !omit_picture {
                 bag.push((
                     TableBagKey::PicturePathString.key(),
                     r#"{"S",""}"#.to_owned(),
@@ -29529,6 +29582,69 @@ mod tests {
         ]);
 
         assert!(form_item_asset_test_owners(&text).is_empty());
+    }
+
+    #[test]
+    fn active_composer_tables_store_their_own_empty_restrictions() -> anyhow::Result<()> {
+        let head = FORM_XML_HEAD.replace(
+            "version=",
+            "xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" version=",
+        );
+        for (path, key, root, size) in [
+            (
+                "Data.Settings.Filter.FilterAvailableFields",
+                "0",
+                "AvailableFieldUseRestrictions",
+                234,
+            ),
+            (
+                "Data.Settings.DataParameters",
+                "1",
+                "AvailableParameterUseRestrictions",
+                238,
+            ),
+            (
+                "Items.Parent.CurrentData.ItemOutputParameters",
+                "1",
+                "AvailableParameterUseRestrictions",
+                238,
+            ),
+        ] {
+            let xml = format!(
+                r#"{head}<ChildItems><Table name="View" id="1">
+                <DataPath>{path}</DataPath>
+                <Events><Event name="OnActivateRow">Click</Event></Events>
+                </Table></ChildItems><Attributes><Attribute name="Data" id="2">
+                <Type><v8:Type>dcsset:SettingsComposer</v8:Type></Type></Attribute></Attributes></Form>"#
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let item = &props.child_items[0];
+            let target = |id: &str, path: &str| super::NativeItemTarget {
+                tag: item.tag.clone(),
+                id: id.into(),
+                fresh_table_defaults: Some(true),
+                dynamic_list: false,
+                main_table_kind: None,
+                data_path: Some(path.into()),
+            };
+            let mut items = std::collections::BTreeMap::from([
+                (item.name.clone(), target("1", path)),
+                ("Parent".into(), target("3", "Data.Settings")),
+            ]);
+            let bag = super::native_table_property_bag(item, &items, &props.attributes)?;
+            assert_eq!(bag.len(), 1);
+            assert_eq!(bag[0].0, key);
+            let payload = bag[0].1.split_once("#base64:").unwrap().1;
+            let data = super::decode_base64_mime(payload.trim_end_matches('}')).unwrap();
+            assert_eq!(data.len(), size);
+            assert!(String::from_utf8(data)?.contains(root));
+            items.get_mut(&item.name).unwrap().fresh_table_defaults = Some(false);
+            assert!(super::native_table_property_bag(item, &items, &props.attributes)?.is_empty());
+            let patch =
+                super::native_table_property_bag(item, &Default::default(), &props.attributes)?;
+            assert_eq!(patch, [("19", r#"{"S",""}"#.to_owned())]);
+        }
+        Ok(())
     }
 
     #[test]

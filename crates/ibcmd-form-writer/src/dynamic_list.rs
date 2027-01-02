@@ -2225,7 +2225,7 @@ pub(crate) fn catalog_query_fields(xml: &str, name: &str) -> Option<BTreeSet<Str
     Some(fields)
 }
 
-fn document_field(kind: &str, document: &str) -> String {
+pub(super) fn document_field(kind: &str, document: &str) -> String {
     let mut payload = vec![0xEF, 0xBB, 0xBF];
     payload.extend_from_slice(document.as_bytes());
     let token = if kind == KIND_APPEARANCE {

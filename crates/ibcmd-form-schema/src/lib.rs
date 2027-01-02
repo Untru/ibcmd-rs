@@ -11421,6 +11421,62 @@ impl FormTableRootPropertyBagKey {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum FormTableUseRestrictions {
+    Fields,
+    Parameters,
+}
+
+impl FormTableUseRestrictions {
+    /// Relative to the settings composer, including a report's composer.
+    pub fn for_composer(path: &str) -> Option<Self> {
+        match path {
+            "Settings.Filter.FilterAvailableFields"
+            | "Settings.Order.OrderAvailableFields"
+            | "Settings.Selection.SelectionAvailableFields"
+            | "FixedSettings.Selection.SelectionAvailableFields" => Some(Self::Fields),
+            "Settings.DataParameters"
+            | "Settings.OutputParameters"
+            | "Settings.ConditionalAppearance[0].Appearance" => Some(Self::Parameters),
+            _ => None,
+        }
+    }
+
+    pub fn for_current_row(parent: &str, path: &str) -> Option<Self> {
+        if parent != "Settings" {
+            return None;
+        }
+        match path {
+            "ItemSelection.SelectionAvailableFields"
+            | "ItemGroupFields.GroupFieldsAvailableFields" => Some(Self::Fields),
+            "ItemOutputParameters" => Some(Self::Parameters),
+            _ => None,
+        }
+    }
+
+    /// Stored property key, document type UUID and empty settings XML.
+    pub fn empty_document(self) -> (&'static str, &'static str, String) {
+        let (key, kind, root) = match self {
+            Self::Fields => (
+                "0",
+                "54ea12c9-d306-418f-93c0-586cb80d41a5",
+                "AvailableFieldUseRestrictions",
+            ),
+            Self::Parameters => (
+                "1",
+                "f33178f9-6060-48d3-bcd4-3f8682618c3f",
+                "AvailableParameterUseRestrictions",
+            ),
+        };
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+             <{root} xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
+             xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"
+        );
+        (key, kind, xml)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum FormTablePropertyBagKey {
     AutoRefresh,
     AutoRefreshPeriod,
