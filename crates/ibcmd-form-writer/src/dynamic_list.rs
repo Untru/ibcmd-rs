@@ -1684,7 +1684,7 @@ pub(crate) mod available {
         }
         let mut projected = BTreeSet::new();
         for (owner, field, result) in query.plain_path_occurrences() {
-            if schema::presentation_token(field) {
+            if schema::presentation_field(field) {
                 fields.remove(result);
                 continue;
             }

@@ -145,6 +145,14 @@ fn explicit_list_fields_localize_implicit_results_and_unselected_keys() {
     let xml = "<MetaDataObject><Catalog><Properties><Name>Probe</Name>\
                <Hierarchical>false</Hierarchical><Owners/></Properties></Catalog></MetaDataObject>";
     let query = parse(text).unwrap();
+    for expression in [
+        "ПРЕДСТАВЛЕНИЕ(T.Код)",
+        "ПРЕДСТАВЛЕНИЕССЫЛКИ(T.Ссылка)",
+        "T.ПредставлениеСсылки",
+    ] {
+        let other = parse(&text.replace("T.Представление", expression)).unwrap();
+        assert!(projection(&other, "Catalog.Probe", xml, &Declarations::default()).is_none());
+    }
     let select = |decl: &Declarations| projection(&query, "Catalog.Probe", xml, decl).unwrap();
     assert_eq!(
         select(&Declarations::default()),

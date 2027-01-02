@@ -12910,6 +12910,13 @@ pub mod automatic_list {
         )
     }
 
+    pub fn presentation_field(token: &str) -> bool {
+        matches!(
+            token.to_uppercase().as_str(),
+            "ПРЕДСТАВЛЕНИЕ" | "PRESENTATION"
+        )
+    }
+
     pub fn table_member(kind: &str) -> bool {
         matches!(
             kind,

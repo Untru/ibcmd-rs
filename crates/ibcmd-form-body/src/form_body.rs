@@ -10401,9 +10401,10 @@ fn parse_form_dynamic_list_query_selection_projected(
                 && !selection.aliases.contains(name)
                 && (explicit || numeric || plain)
                 && (!presentation
-                    || matches!(expression, [_, dot, field]
-                        if FormQueryLexeme::classify(dot).is_member_separator()
-                            && automatic_list::presentation_token(field)))
+                    || matches!(expression, [owner, dot, field]
+                        if is_1c_query_ident(owner)
+                            && FormQueryLexeme::classify(dot).is_member_separator()
+                            && automatic_list::presentation_field(field)))
             {
                 if !explicit && !numeric {
                     implicit.insert(name.clone());
