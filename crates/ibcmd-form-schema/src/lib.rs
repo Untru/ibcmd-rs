@@ -65,6 +65,7 @@ pub const FORM_EVENT_CALL_TYPE_ATTRIBUTE: &str = "callType";
 pub const FORM_BASE_ELEMENT: &str = "BaseForm";
 pub const FORM_VERSION_ATTRIBUTE: &str = "version";
 pub const FORM_ITEM_FILE_ELEMENT: &str = "Abs";
+pub const FORM_ITEMS_PATH_PREFIX: &str = "Items.";
 
 pub const FORM_LOCALIZED_ITEM: &str = "item";
 

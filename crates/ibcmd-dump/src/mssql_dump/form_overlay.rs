@@ -745,7 +745,7 @@ fn adopted_form(name: &str) -> bool {
 
 fn failure_context(name: &str) -> String {
     if adopted_form(name) {
-        format!("adopted form {name}: main configuration declarations are unavailable")
+        format!("cannot replace adopted form {name}")
     } else {
         format!("cannot replace form {name}")
     }

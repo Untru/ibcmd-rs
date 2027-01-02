@@ -55,7 +55,7 @@ fn overlay(input: &Path, out: &Path, xml: &Path, key: &str, platform: &str) -> O
         .unwrap()
 }
 
-fn rejected(output: Output, out: &Path, reason: &str) {
+fn rejected(output: Output, out: &Path, reason: &str) -> String {
     let message = format!(
         "{} {}",
         String::from_utf8_lossy(&output.stdout),
@@ -63,6 +63,7 @@ fn rejected(output: Output, out: &Path, reason: &str) {
     );
     assert!(!output.status.success() && !out.exists(), "{message}");
     assert!(message.contains(reason), "{message}");
+    message
 }
 
 fn tree(root: &Path, version: &str, mode: &str) {
@@ -403,11 +404,25 @@ fn adopted_snapshot_comes_from_the_replacement_xml() {
     assert_ne!(xml, missing);
     fs::write(src.join(&path), missing).unwrap();
     let refused = dir.join("missing.cfe");
-    rejected(
+    let reason = rejected(
         overlay(&base, &refused, &src.join(&path), &key, "8.3.27"),
         &refused,
         "main configuration",
     );
+    assert!(reason.contains("Flag"), "{reason}");
+
+    let mismatched = format!(
+        "{outer}<BaseForm {}",
+        snapshot.replacen(r#"version="2.20""#, r#"version="2.21""#, 1)
+    );
+    assert_ne!(xml, mismatched);
+    fs::write(src.join(&path), mismatched).unwrap();
+    let reason = rejected(
+        overlay(&base, &refused, &src.join(&path), &key, "8.3.27"),
+        &refused,
+        "BaseForm dialect",
+    );
+    assert!(!reason.contains("main configuration"), "{reason}");
 }
 
 #[test]

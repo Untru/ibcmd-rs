@@ -158,7 +158,24 @@ pub fn replace_form_body_for_target(
             items,
             None,
             target.adopted,
-        )?;
+        )
+        .map_err(|error| {
+            // Only the 8.3 writer accepts external declarations. A missing
+            // local binding can also be a typo, so keep the original reason.
+            if target.adopted
+                && promoted.is_none()
+                && !writes_8_5_layout(input)
+                && let Some(missing) = error.downcast_ref::<MissingFormDeclaration>()
+            {
+                let message = format!(
+                    "unresolved declaration {} (inherited bindings require the main configuration)",
+                    missing.path
+                );
+                error.context(message)
+            } else {
+                error
+            }
+        })?;
         if promoted.is_some() {
             use ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1;
             anyhow::ensure!(
