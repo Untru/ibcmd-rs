@@ -800,6 +800,56 @@ fn partial_list_reads_common_fields_from_the_same_snapshot_as_the_catalog() -> R
 }
 
 #[test]
+fn partial_form_rejects_unmeasured_build_shape_and_dialect_before_staging() -> Result<()> {
+    use crate::metadata_model::root::ConfigurationShape::{V68, V76};
+    use InfobaseConfigSourceVersion::{V2_20, V2_21};
+    let root = fixture()?;
+    let before = compile(&root)?;
+    for (build, shape, version) in [
+        ("8.3.27", (V76, false), V2_20),
+        ("8.5.1", (V68, false), V2_21),
+        ("8.5.1.1529", (V68, false), V2_21),
+        ("8.5.1.1150", (V68, false), V2_21),
+        ("8.3.27.2214", (V76, false), V2_20),
+        ("8.5.1.1621", (V76, false), V2_20),
+        ("8.5.1.1621", (V76, true), V2_21),
+    ] {
+        let files = partial::export_before(&before, version)?;
+        let sparse = TestScratch::new("partial-layout-rejection");
+        fs::create_dir_all(sparse.join(FORM).parent().unwrap())?;
+        fs::write(sparse.join(FORM), files[FORM].as_slice())?;
+        let held = Arc::new(HeldSourceRoot::open_compiler_operation(&sparse)?);
+        let source = SelectedSource {
+            selection: select_native_file(held.canonical_root(), &[FORM.to_owned()], true)?,
+            held,
+            version,
+            partial: true,
+        };
+        let error = plan_members(
+            crate::platform::parse(build)?,
+            true,
+            &source,
+            before.clone(),
+            before.keys().cloned().collect(),
+            Some(shape),
+        )
+        .err()
+        .context("accepted an unmeasured form layout")?;
+        let message = format!("{error:#}");
+        for detail in [
+            "Form",
+            build,
+            &format!("{shape:?}"),
+            version.as_str(),
+            "--platform",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_85_form_preserves_module_and_resolves_its_owner_without_descriptors() -> Result<()> {
     let root = fixture()?;
     let before = compile(&root)?;

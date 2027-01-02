@@ -28,7 +28,7 @@ fn payload<'a>(kind: &str, row: &'a Brace) -> Result<&'a Brace> {
     }
 }
 
-fn common_form_fields(row: &Brace) -> Result<CommonFormWrapper<'_, Brace>> {
+pub(super) fn common_form_fields(row: &Brace) -> Result<CommonFormWrapper<'_, Brace>> {
     payload(COMMON_FORM_KIND, row)?
         .as_list()
         .and_then(|fields| common_form_wrapper(fields, Brace::as_atom))

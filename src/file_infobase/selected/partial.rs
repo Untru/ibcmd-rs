@@ -7,10 +7,10 @@ use crate::stored_objects::StoredObject;
 
 pub(super) type StoredShape = (crate::metadata_model::root::ConfigurationShape, bool);
 
-/// Partial import rewrites even a carried V68 template in the target
-/// layout. Do not infer the wire layout from the source's namespaces.
-pub(super) fn template_layout(
-    kind: TemplateKind,
+/// The target determines both the descriptor revision and body layout,
+/// including on a carried V68 base. XML alone identifies only a release.
+pub(super) fn measured_layout(
+    kind: impl std::fmt::Display,
     platform: crate::platform::PlatformSpec,
     shape: StoredShape,
     version: InfobaseConfigSourceVersion,
@@ -23,11 +23,24 @@ pub(super) fn template_layout(
             | ("8.5.4.2145", (V68, false) | (V76, true))
     );
     ensure!(
-        measured && platform.xml_version() == version && kind != TemplateKind::AddIn,
-        "no measured partial {kind} writer for {platform}, stored shape {shape:?}, XML {}",
+        measured && platform.xml_version() == version,
+        "no measured partial {kind} writer for {platform}, stored shape {shape:?}, XML {}. Specify an exact matching build with --platform",
         version.as_str()
     );
     Ok(platform.form_layout())
+}
+
+pub(super) fn template_layout(
+    kind: TemplateKind,
+    platform: crate::platform::PlatformSpec,
+    shape: StoredShape,
+    version: InfobaseConfigSourceVersion,
+) -> Result<crate::platform::FormLayout> {
+    ensure!(
+        kind != TemplateKind::AddIn,
+        "no measured partial {kind} writer"
+    );
+    measured_layout(kind, platform, shape, version)
 }
 
 pub(super) fn existing_scalar_route(

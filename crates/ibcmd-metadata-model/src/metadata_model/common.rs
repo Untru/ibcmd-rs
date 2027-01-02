@@ -491,7 +491,9 @@ pub fn restamp_owned_descriptor(
 ) -> Result<()> {
     use ibcmd_format_schema::metadata_kind::form_wrapper_for_dialect;
     use ibcmd_ir::db_object_codec::{decode_form_descriptor_row, encode_form_record};
-    use ibcmd_schema::metadata_kind::{COMMON_TEMPLATE_KIND, FORM_KIND, TEMPLATE_KIND};
+    use ibcmd_schema::metadata_kind::{
+        COMMON_FORM_KIND, COMMON_TEMPLATE_KIND, FORM_KIND, TEMPLATE_KIND,
+    };
 
     fn fields(row: &mut Brace) -> Result<&mut [Brace]> {
         Ok(row
@@ -526,11 +528,19 @@ pub fn restamp_owned_descriptor(
                 *row = modern;
             }
         }
-        FORM_KIND if target >= ProfileId::V8_5_1 => {
+        FORM_KIND | COMMON_FORM_KIND if target >= ProfileId::V8_5_1 => {
+            if kind == COMMON_FORM_KIND {
+                forms_export::common_form_fields(row)?;
+            }
             let [_, body, _] = fields(row)? else {
                 anyhow::bail!("invalid owned form envelope");
             };
-            let record =
+            let record = if kind == COMMON_FORM_KIND {
+                let [_, record, _, _, _] = fields(body)? else {
+                    anyhow::bail!("invalid common form wrapper");
+                };
+                record
+            } else {
                 match form_wrapper_for_dialect(folder, version).context("unknown form owner")? {
                     FormWrapper::Bare => body,
                     FormWrapper::Versioned => {
@@ -548,7 +558,8 @@ pub fn restamp_owned_descriptor(
                         };
                         record
                     }
-                };
+                }
+            };
             let form = ObjectKind::FormDescriptor;
             let object = decode_form_descriptor_row(record, form, target)?;
             let modern = encode_form_record(&object, target)?;
@@ -706,6 +717,33 @@ mod tests {
     use ibcmd_format_schema::DESIGN_TIME_REFERENCE_CLASS_ID as DESIGN_TIME_REFERENCE;
 
     const NIL: &str = "00000000-0000-0000-0000-000000000000";
+
+    #[test]
+    fn carried_common_form_upgrades_only_the_basic_form_record() -> Result<()> {
+        let xml = r#"<MetaDataObject version="2.20"><CommonForm uuid="11111111-1111-4111-8111-111111111112">
+            <Properties><Name>Example</Name><FormType>Managed</FormType><IncludeHelpInContents>false</IncludeHelpInContents>
+            <UsePurposes/><UseStandardCommands>true</UseStandardCommands><ExtendedPresentation/><Explanation/></Properties>
+            </CommonForm></MetaDataObject>"#;
+        let bytes = compile_descriptor(
+            "CommonForm",
+            Path::new("CommonForms/Example.xml"),
+            xml.as_bytes(),
+            &DescriptorContext::standalone("2.20"),
+        )?;
+        let original = ibcmd_restructure::brace::parse_row(&bytes)?;
+        for (version, revision) in [("2.21", "14"), ("2.22", "15")] {
+            let mut row = original.clone();
+            restamp_owned_descriptor("CommonForm", "CommonForms", &mut row, version)?;
+            assert_eq!(row.at(&[1, 1, 0]).and_then(Brace::as_atom), Some(revision));
+            for slot in [0, 2, 3, 4] {
+                assert_eq!(row.at(&[1, slot]), original.at(&[1, slot]));
+            }
+            let upgraded = row.clone();
+            restamp_owned_descriptor("CommonForm", "CommonForms", &mut row, version)?;
+            assert_eq!(row, upgraded);
+        }
+        Ok(())
+    }
 
     #[test]
     fn form_and_template_comments_distinguish_physical_crlf_from_explicit_cr() -> Result<()> {

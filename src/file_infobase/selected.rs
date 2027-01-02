@@ -273,7 +273,10 @@ fn plan_stage(
     source: &SelectedSource,
     active: &[StoredRow],
 ) -> Result<Stage> {
-    let platform = match args.platform {
+    // A File target can also be bound in database settings or the environment.
+    // These declarations survive independently of the selected XML dialect.
+    let bound = config.file_platform.filter(|_| source.partial);
+    let platform = match args.platform.or(bound) {
         Some(platform) => platform,
         None => match config.legacy_adapter.version_axes().platform_build() {
             Some(build) => crate::platform::parse(&build.to_string())?,
@@ -373,6 +376,13 @@ fn plan_members(
         })
         .collect::<Result<Vec<_>>>()?;
     let owners = stored.resolve(&owner_names)?;
+    if let Some(shape) = shape {
+        for owner in &owners {
+            if matches!(owner.kind.as_str(), "Form" | "CommonForm") {
+                partial::measured_layout(&owner.kind, platform, shape, source.version)?;
+            }
+        }
+    }
     let mut delta = BTreeMap::<String, Vec<u8>>::new();
     let selected = source
         .selection
@@ -521,7 +531,7 @@ fn plan_members(
                 assets.external(&owner)?;
             }
             if shape.0 == crate::metadata_model::root::ConfigurationShape::V68
-                && (matches!(kind.as_str(), "Form" | "Template") || common_body)
+                && (matches!(kind.as_str(), "Form" | "CommonForm" | "Template") || common_body)
                 && matches!(platform.display(), "8.5.1.1621" | "8.5.4.2145")
             {
                 let blob = owner_delta.get_mut(&id).context("missing staged owner")?;
