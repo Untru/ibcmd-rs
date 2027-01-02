@@ -7,6 +7,58 @@ use ibcmd_metadata_blob::MetadataSourceContext;
 use ibcmd_metadata_model::metadata_model::root::ConfigurationShape;
 use std::sync::Mutex;
 
+use ibcmd_xml::{XmlElement, XmlNode, XmlReader};
+
+fn children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+    element.children().iter().filter_map(|node| match node {
+        XmlNode::Element(child) => Some(child),
+        _ => None,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Evidence {
+    diagnostics: Vec<FormSourceAssetDiagnostic>,
+    pub(super) base_diagnostics: Vec<FormSourceAssetDiagnostic>,
+}
+
+impl Evidence {
+    fn check_diagnostics(&self, stored: &Self, xml: &[u8]) -> Result<()> {
+        if self.diagnostics.is_empty() && self.base_diagnostics.is_empty() {
+            return Ok(());
+        }
+        let document = XmlReader::from_slice(xml)?;
+        let mut tags = BTreeSet::new();
+        let mut pending = vec![document.root()];
+        while let Some(element) = pending.pop() {
+            tags.insert(element.name().local());
+            pending.extend(children(element));
+        }
+        for (owner, current, previous) in [
+            ("Form", &self.diagnostics, &stored.diagnostics),
+            ("BaseForm", &self.base_diagnostics, &stored.base_diagnostics),
+        ] {
+            let mut remaining = previous.iter().collect::<Vec<_>>();
+            for diagnostic in current {
+                let found = remaining.iter().position(|&old| old == diagnostic);
+                if tags.contains(diagnostic.property) || found.is_none() {
+                    bail!(
+                        "{}: {owner} {} id={} property {}",
+                        diagnostic.code,
+                        diagnostic.form_item_tag,
+                        diagnostic.form_item_id,
+                        diagnostic.property
+                    );
+                }
+                if let Some(index) = found {
+                    remaining.swap_remove(index);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 type Files = HashMap<PathBuf, Arc<Vec<u8>>>;
 
 #[derive(Default)]
@@ -211,7 +263,7 @@ impl Batch<'_> {
         let mut edited = false;
         for (&name, &xml) in &self.requests {
             let stored = self.entry(name)?.packed_payload();
-            let path = render(context, name, stored, &self.files)
+            let (path, evidence) = render(context, name, stored, &self.files)
                 .with_context(|| failure_context(name))?;
             let original = self
                 .files
@@ -221,9 +273,13 @@ impl Batch<'_> {
                 .get(&path)
                 .cloned()
                 .context("missing exported Form.xml")?;
-            edited |= original.as_slice() != xml
-                && !ibcmd_xml::equal_ignoring_source_formatting(&original, xml);
-            originals.insert(name, (path, original));
+            if original.as_slice() != xml
+                && !ibcmd_xml::equal_ignoring_source_formatting(&original, xml)
+            {
+                evidence.check_diagnostics(&evidence, xml)?;
+                edited = true;
+            }
+            originals.insert(name, (path, original, evidence));
         }
         // Only changed forms need the inverse name lookup. Share one
         // preloaded tree across all changed rows and their Items directories.
@@ -246,7 +302,8 @@ impl Batch<'_> {
             self.files.take()?,
         );
         for (&name, &xml) in &self.requests {
-            let (path, original) = originals.remove(name).context("missing stored Form.xml")?;
+            let (path, original, stored) =
+                originals.remove(name).context("missing stored Form.xml")?;
             let items = path.with_extension("").join("Items");
             let adopted = adopted_form(name);
             let mut before = Some(original);
@@ -261,7 +318,8 @@ impl Batch<'_> {
                     if let Some(original) = before.take() {
                         return Ok(original.as_ref().clone());
                     }
-                    let path = render(context, name, blob, &self.files)?;
+                    let (path, rebuilt) = render(context, name, blob, &self.files)?;
+                    rebuilt.check_diagnostics(&stored, xml)?;
                     self.files
                         .take()?
                         .remove(&path)
@@ -281,14 +339,27 @@ fn render(
     name: &str,
     bytes: &[u8],
     files: &MemoryFiles,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Evidence)> {
     let asset = context
         .source_assets
         .get(name)
         .filter(|asset| matches!(asset.kind, SourceAssetKind::Form { .. }))
         .with_context(|| format!("no managed form descriptor for {name}"))?;
-    match write_source_asset(context, name, asset, bytes, None, &mut Default::default())? {
-        WrittenSourceAsset::Emitted { primary_path, .. } => {
+    let mut evidence = Evidence::default();
+    match source_assets::write_source_asset_inner(
+        context,
+        name,
+        asset,
+        bytes,
+        None,
+        &mut Default::default(),
+        Some(&mut evidence),
+    )? {
+        WrittenSourceAsset::Emitted {
+            primary_path,
+            diagnostics,
+        } => {
+            evidence.diagnostics = diagnostics;
             let path = context.output_dir.join(primary_path);
             // Match the standalone extension export's completion of service
             // items and its deferred check of adopted event bindings.
@@ -304,7 +375,7 @@ fn render(
                     *xml = Arc::new(upgraded.into_bytes());
                 }
             }
-            Ok(path)
+            Ok((path, evidence))
         }
         _ => bail!("cannot export Form.xml for {name}"),
     }
@@ -322,5 +393,41 @@ fn failure_context(name: &str) -> String {
         format!("adopted form {name}: main configuration declarations are unavailable")
     } else {
         format!("cannot replace form {name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omitted_properties_are_checked_against_the_request_and_the_same_owner() -> Result<()> {
+        let omitted = FormSourceAssetDiagnostic {
+            code: "source_asset.form.available_types.opaque_omitted",
+            classification: "opaque_property_omitted",
+            parse_error_class: None,
+            property: "AvailableTypes",
+            property_profile: "input_field_extended_options",
+            property_slot: 0,
+            form_item_id: "17".into(),
+            form_item_tag: "InputField",
+            raw_length: 1,
+            raw_sha256: "a".into(),
+        };
+        let mut stored = Evidence::default();
+        stored.base_diagnostics.push(omitted.clone());
+        let plain = b"<Form><BaseForm/></Form>";
+        stored.check_diagnostics(&stored, plain)?;
+        let requested = br#"<Form><BaseForm><InputField id="17"><AvailableTypes/></InputField></BaseForm></Form>"#;
+        let error = stored.check_diagnostics(&stored, requested).unwrap_err();
+        assert!(error.to_string().contains("BaseForm"));
+        assert!(error.to_string().contains("AvailableTypes"));
+        assert!(error.to_string().contains("17"));
+
+        let mut rebuilt = Evidence::default();
+        rebuilt.diagnostics.push(omitted);
+        let error = rebuilt.check_diagnostics(&stored, plain).unwrap_err();
+        assert!(error.to_string().contains("available_types.opaque_omitted"));
+        Ok(())
     }
 }

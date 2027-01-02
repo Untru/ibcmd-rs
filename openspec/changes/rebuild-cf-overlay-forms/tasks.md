@@ -4,3 +4,7 @@
 - [ ] 2. Compare edited rows with bootstrap and re-export their XML (#1646).
 - [ ] 3. Check metadata, Items, adoption and dialect refusals (#1646).
 - [ ] 4. Measure one edit and verify all unchanged rows on both platforms (#1646).
+
+- [ ] 5. Verify diagnostics and per-owner file bytes on read-back (#1646).
+- [ ] 6. Check root 59 from XML 2.20, literal newlines and reset warnings (#1646).
+- [ ] 7. Verify descriptor failures, ownership and batch updates (#1646).

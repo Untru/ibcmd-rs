@@ -2666,7 +2666,15 @@ pub(super) fn write_source_asset(
     parsed_form_body: Option<&ParsedFormBodyBlob>,
     timings: &mut MssqlDumpTimingReport,
 ) -> Result<WrittenSourceAsset> {
-    match write_source_asset_inner(context, file_name, asset, bytes, parsed_form_body, timings) {
+    match write_source_asset_inner(
+        context,
+        file_name,
+        asset,
+        bytes,
+        parsed_form_body,
+        timings,
+        None,
+    ) {
         Ok(written) => Ok(written),
         Err(error) => {
             // A classified refusal is reportable: the diagnostic export records
@@ -2697,13 +2705,14 @@ pub(super) fn write_source_asset(
     }
 }
 
-fn write_source_asset_inner(
+pub(super) fn write_source_asset_inner(
     context: &DumpRowContext<'_>,
     file_name: &str,
     asset: &SourceAsset,
     bytes: &[u8],
     parsed_form_body: Option<&ParsedFormBodyBlob>,
     timings: &mut MssqlDumpTimingReport,
+    overlay: Option<&mut super::form_overlay::Evidence>,
 ) -> Result<WrittenSourceAsset> {
     let output_dir = context.output_dir;
     let mut diagnostics = Vec::new();
@@ -2921,6 +2930,7 @@ fn write_source_asset_inner(
                 context.source_version,
                 context.object_refs,
                 adopted_header.is_some(),
+                overlay,
             )
             .with_context(|| {
                 format!(

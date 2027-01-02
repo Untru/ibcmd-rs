@@ -94,6 +94,7 @@ pub(super) fn form_adoption(
     source_version: InfobaseConfigSourceVersion,
     object_refs: &BTreeMap<String, String>,
     adopted: bool,
+    overlay: Option<&mut super::form_overlay::Evidence>,
 ) -> Result<Option<FormAdoption>> {
     let Some(base) = adopted_base_form(body) else {
         return if adopted {
@@ -131,7 +132,12 @@ pub(super) fn form_adoption(
             (true, None) => super::form::upgrade_legacy_form(&xml, source_version),
         },
     )? {
-        Some(DetailedFormBodyExtraction::Emitted { xml, .. }) => xml,
+        Some(DetailedFormBodyExtraction::Emitted { xml, diagnostics }) => {
+            if let Some(overlay) = overlay {
+                overlay.base_diagnostics = diagnostics;
+            }
+            xml
+        }
         Some(DetailedFormBodyExtraction::Rejected { error, diagnostics }) => {
             let classes = diagnostics
                 .iter()
