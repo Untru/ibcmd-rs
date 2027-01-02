@@ -896,7 +896,16 @@ pub(super) fn import(
         .context("no file infobase")?;
     let mut session = ibcmd_filedb::open_for_write(db)?;
     session.validate_table_layouts(&["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"])?;
-    let snapshot = ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)?;
+    let eds = source
+        .selection
+        .files()
+        .iter()
+        .find_map(|path| file_eds_table_root(path).map(|owner| (path, owner)));
+    let snapshot = if source.partial && eds.is_none() {
+        ibcmd_config_apply::snapshot::file::read_for_partial_stage(&mut session)?
+    } else {
+        ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)?
+    };
     let warning = super::stage_warning(snapshot.storage, config.file_platform)?;
     if !snapshot.configuration.staged.is_empty() {
         return Err(FilesRefused::existing_stage(i64::try_from(
@@ -904,11 +913,6 @@ pub(super) fn import(
         )?)
         .into());
     }
-    let eds = source
-        .selection
-        .files()
-        .iter()
-        .find_map(|path| file_eds_table_root(path).map(|owner| (path, owner)));
     let stage = if let Some((path, owner)) = eds {
         let (stage, build) = plan_eds_table_stage(config, args, &source, &snapshot, path, owner)?;
         if !stage.rows.is_empty() {
