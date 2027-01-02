@@ -90,7 +90,10 @@ No input-only rule selects the winning chart on 8.3.27. Fresh XML 2.20
 imports retain each chart's own translations and report
 `chart_section_synonym_conflict` once when explicit section synonyms
 differ after normalization. This warning identifies a native parity risk.
-It does not relax verification or change the stored rows.
+It does not relax verification or change the stored rows. Differences in
+section comments, tooltips or fill checks alone do not trigger the warning.
+The two-chart control showed these properties moving with the synonym.
+It did not isolate their behavior when both synonyms were identical.
 
 The change covers CF bootstrap and import into an empty file infobase.
 Existing-target patches, other metadata families, spreadsheet bodies and
