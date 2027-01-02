@@ -15,8 +15,8 @@ use ibcmd_core::storage::{
     StoragePatchTarget, StorageProvenance,
 };
 use ibcmd_format_schema::extension_properties::{
-    allows_uncontrolled_property, control_for_xml, is_form_element, is_manual_check_property,
-    meaning_for_state,
+    Meaning, allows_uncontrolled_property, checked_block, checked_common_form_link,
+    control_for_xml, is_form_element, is_manual_check_property, meaning_for_state,
 };
 use ibcmd_format_schema::md_object::{
     ActionOnConfigurationExtensionChangeError, ActionOnConfigurationObjectMissing,
@@ -745,12 +745,13 @@ fn collect_headers(
                         "Extended" => 3,
                         "Notify"
                             if (e.name == "EventSubscription" && name == "Source")
-                                || (ibcmd_schema::extension_extended_object_notify_supported(&e.name)
-                                    && name == "ExtendedConfigurationObject")
-                                || matches!(
-                                    meaning_for_state(&e.name, id, 4),
-                                    Some(ibcmd_format_schema::extension_properties::Meaning::PropertyWithState(_))
-                                ) =>
+                                || (ibcmd_schema::extension_extended_object_notify_supported(
+                                    &e.name,
+                                ) && name == "ExtendedConfigurationObject")
+                                || meaning_for_state(&e.name, id, 4).is_some_and(|meaning| {
+                                    matches!(meaning, Meaning::PropertyWithState(_))
+                                        || checked_block(&e.name, meaning)
+                                }) =>
                         {
                             4
                         }
@@ -769,26 +770,31 @@ fn collect_headers(
                                     e.name
                                 );
                             }
-                            if !meaning_for_state(&e.name, id, 2)
-                                .is_some_and(is_manual_check_property)
+                            let meaning = meaning_for_state(&e.name, id, 2);
+                            let block = meaning.is_some_and(|m| checked_block(&e.name, m));
+                            if !(block
+                                || meaning.is_some_and(is_manual_check_property)
+                                || meaning.is_some_and(|m| checked_common_form_link(&e.name, m)))
                             {
                                 bail!(
                                     "adopted {} {uuid}: unsupported CheckedManual property {name}",
                                     e.name
                                 );
                             }
-                            let prop = p.child(name).with_context(|| {
-                                format!(
+                            let prop = p.child(name);
+                            if !block && prop.is_none() {
+                                bail!(
                                     "adopted {} {uuid}: CheckedManual property {name} has no XML value",
                                     e.name
-                                )
-                            })?;
+                                );
+                            }
                             if !manual_checks.iter().any(|known: &String| known == id) {
                                 manual_checks.push(id.to_owned());
                             }
-                            if prop.child("ExtendValue").is_some()
-                                && prop.child("CheckValue").is_none()
-                            {
+                            if prop.is_some_and(|prop| {
+                                prop.child("ExtendValue").is_some()
+                                    && prop.child("CheckValue").is_none()
+                            }) {
                                 3
                             } else {
                                 2
@@ -2287,6 +2293,73 @@ mod tests {
         );
         let value = &header[header.len() - 4];
         assert_eq!(value.at(&[2, 1, 0]).and_then(Brace::as_str), Some("B"));
+        Ok(())
+    }
+
+    #[test]
+    fn common_form_input_checks_cover_both_the_block_and_the_link() -> Result<()> {
+        let id = "e3000000-0000-4000-8000-0000000000a2";
+        for (version, state, code) in [("2.21", "Notify", 4), ("2.22", "CheckedManual", 2)] {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><CommonForm uuid="{id}">
+                <InternalInfo>
+                <xr:PropertyState><xr:Property>Form</xr:Property><xr:State>{state}</xr:State></xr:PropertyState>
+                <xr:PropertyState><xr:Property>ExtendedConfigurationObject</xr:Property><xr:State>{state}</xr:State></xr:PropertyState>
+                </InternalInfo>
+                <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>X</Name><Comment/>
+                <ExtendedConfigurationObject>e3000000-0000-4000-8000-0000000000b2</ExtendedConfigurationObject>
+                </Properties></CommonForm></MetaDataObject>"#
+            );
+            let doc = MetadataXml::parse(xml.as_bytes())?;
+            let ctx = DescriptorContext::standalone(version);
+            let mut headers = BTreeMap::new();
+            collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+            let tail = &headers[id].1;
+            let form = Brace::uuid(property_control("CommonForm", "Form")?.0);
+            let link =
+                Brace::uuid(property_control("CommonForm", "ExtendedConfigurationObject")?.0);
+            assert_eq!(
+                &tail[2..6],
+                &[
+                    form.clone(),
+                    Brace::num(code),
+                    link.clone(),
+                    Brace::num(code)
+                ]
+            );
+            if state == "CheckedManual" {
+                assert!(tail.ends_with(&[Brace::num(2), form, link, Brace::num(3)]));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn module_checks_have_no_scalar_value_and_are_class_scoped() -> Result<()> {
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let id = "e3000000-0000-4000-8000-0000000000a1";
+        let read = |kind: &str, version: &str, state: &str| -> Result<Vec<Brace>> {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><{kind} uuid="{id}">
+                <InternalInfo><xr:PropertyState><xr:Property>ManagerModule</xr:Property><xr:State>{state}</xr:State></xr:PropertyState></InternalInfo>
+                <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>X</Name><Comment/></Properties>
+                </{kind}></MetaDataObject>"#
+            );
+            let doc = MetadataXml::parse(xml.as_bytes())?;
+            let ctx = DescriptorContext::standalone(version);
+            let mut headers = BTreeMap::new();
+            collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+            Ok(headers.remove(id).unwrap().1)
+        };
+        let guid = Brace::uuid(guid_for("Report", "ManagerModule").unwrap());
+        let notify = read("Report", "2.20", "Notify")?;
+        assert_eq!(&notify[2..4], &[guid.clone(), Brace::num(4)]);
+        let manual = read("Report", "2.22", "CheckedManual")?;
+        assert_eq!(&manual[2..4], &[guid.clone(), Brace::num(2)]);
+        assert!(manual.ends_with(&[Brace::num(1), guid, Brace::num(3)]));
+        assert!(read("Report", "2.21", "CheckedManual").is_err());
+        assert!(read("Enum", "2.22", "Notify").is_err());
+        assert!(read("Enum", "2.22", "CheckedManual").is_err());
         Ok(())
     }
 

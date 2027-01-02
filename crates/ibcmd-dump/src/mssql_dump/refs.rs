@@ -3251,7 +3251,8 @@ pub(super) fn extension_common_forms(
                 && let Some(header) = extension.adopted(&id)
                 && header.extended_object.is_some()
                 && header.properties.iter().any(|(key, state)| {
-                    key.eq_ignore_ascii_case(guid) && *state == super::extension::STATE_EXTENDED
+                    key.eq_ignore_ascii_case(guid)
+                        && header.common_form_block(key, *state).is_some()
                 })
             {
                 forms.insert(id);

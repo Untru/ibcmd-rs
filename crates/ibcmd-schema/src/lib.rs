@@ -5957,11 +5957,17 @@ pub const EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY: &str = "5e3c8a23-7453-4785-a33
 pub const EXTENSION_DEFAULT_STYLE_PROPERTY: &str = "ac8f7099-e6c4-4a11-aa97-26105d03cfbc";
 pub const EXTENSION_EXTENDED_OBJECT_PROPERTY: &str = "9595ddd6-e72c-47ad-a156-672db811628c";
 
-/// Adopted children with a measured ExtendedConfigurationObject notification.
+/// Adopted objects with a measured ExtendedConfigurationObject notification.
 pub fn extension_extended_object_notify_supported(kind: &str) -> bool {
     matches!(
         kind,
-        "Attribute" | "TabularSection" | "Form" | "Dimension" | "Resource" | "EnumValue"
+        "Attribute"
+            | "TabularSection"
+            | "Form"
+            | "CommonForm"
+            | "Dimension"
+            | "Resource"
+            | "EnumValue"
     )
 }
 

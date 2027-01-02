@@ -20123,15 +20123,28 @@ fn bodyless_adopted_common_form_needs_the_extension_root_declaration() {
         ),
     )
     .unwrap();
-    let context = extension::ExtensionContext::new([extension::AdoptedHeader {
-        uuid: id.into(),
-        properties: vec![("32e087ab-1491-49b6-aba7-43571b41ac2b".into(), 3)],
-        extended_object: Some("46eb3ee3-126d-5735-bafb-663e4e9ee2b4".into()),
-        ..Default::default()
-    }])
-    .with_root_header(Some(root_header));
+    let block = "32e087ab-1491-49b6-aba7-43571b41ac2b";
+    let context_for = |state, manual: bool| {
+        extension::ExtensionContext::new([extension::AdoptedHeader {
+            uuid: id.into(),
+            properties: vec![(block.into(), state)],
+            manual_check_properties: if manual {
+                vec![block.into()]
+            } else {
+                Vec::new()
+            },
+            extended_object: Some("46eb3ee3-126d-5735-bafb-663e4e9ee2b4".into()),
+            ..Default::default()
+        }])
+        .with_root_header(Some(root_header.clone()))
+    };
+    let context = context_for(3, false);
     let rows = [root, form];
     let files = BTreeSet::from([id.to_owned()]);
+    for (state, manual, declared) in [(4, false, true), (2, true, true), (2, false, false)] {
+        let forms = extension_common_forms(&rows, &files, &context_for(state, manual));
+        assert_eq!(forms.contains(id), declared);
+    }
     let declared = extension_common_forms(&rows, &files, &context);
     assert!(declared.contains(id));
     assert!(build_form_owner_resolution_diagnostics_from_texts(&rows, Some(&declared)).is_empty());

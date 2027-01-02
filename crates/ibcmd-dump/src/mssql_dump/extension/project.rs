@@ -20,8 +20,10 @@ use anyhow::{Result, anyhow, bail};
 use ibcmd_format_schema::extension_properties::{
     CHECKED_MANUAL_STATE, EXTENDED_OBJECT_PREDECESSOR,
     action_on_configuration_extension_change_error_xml_line,
-    action_on_configuration_object_missing_xml_line, is_form_element, is_manual_check_property,
-    is_template_type_element, is_xml_2_22_document, meaning_for_state,
+    action_on_configuration_object_missing_xml_line, checked_block, checked_common_form_link,
+    checked_default_form, common_form_body, is_check_state, is_form_element,
+    is_manual_check_property, is_template_type_element, is_xml_2_22_document, meaning_for_state,
+    state_order_key,
 };
 
 use super::properties::{
@@ -267,6 +269,13 @@ impl Projector<'_> {
                     header.uuid
                 )
             })?;
+            if let Meaning::Block(name) = meaning
+                && common_form_body(&element, name)
+                && let Some(label) = header.common_form_block(guid, *state)
+            {
+                states.push((name, label));
+                continue;
+            }
             if *state == STATE_NOTIFY {
                 match meaning {
                     Meaning::Property("Source") if element == "EventSubscription" => {
@@ -274,6 +283,9 @@ impl Projector<'_> {
                     }
                     Meaning::PropertyWithState(name) => {
                         printed.insert(name);
+                        states.push((name, "Notify"));
+                    }
+                    Meaning::Block(name) if checked_block(&element, meaning) => {
                         states.push((name, "Notify"));
                     }
                     Meaning::ExtendedObject
@@ -290,7 +302,16 @@ impl Projector<'_> {
                 continue;
             }
             match meaning {
-                Meaning::ExtendedObject => extended_object = true,
+                Meaning::ExtendedObject => {
+                    extended_object = true;
+                    if self.xml_2_22
+                        && checked_common_form_link(&element, meaning)
+                        && *state == STATE_RECORDED
+                        && header.checks_manually(guid)
+                    {
+                        states.push(("ExtendedConfigurationObject", CHECKED_MANUAL_STATE));
+                    }
+                }
                 Meaning::Property(name) | Meaning::PropertyWithState(name) => {
                     printed.insert(name);
                     if self.xml_2_22 && header.checks_manually(guid) && *state == STATE_RECORDED {
@@ -313,7 +334,13 @@ impl Projector<'_> {
                     }
                 }
                 Meaning::Block(name) => {
-                    if *state == STATE_EXTENDED {
+                    if self.xml_2_22
+                        && *state == STATE_RECORDED
+                        && header.checks_manually(guid)
+                        && checked_block(&element, meaning)
+                    {
+                        states.push((name, CHECKED_MANUAL_STATE));
+                    } else if *state == STATE_EXTENDED {
                         states.push((name, "Extended"));
                     }
                 }
@@ -378,27 +405,11 @@ impl Projector<'_> {
                 states.push((name, state));
             }
         }
-        // The modules and forms in the platform's order, then the multi-state
-        // properties, whatever the order of the header list.
-        let (mut blocks, multi_states): (Vec<_>, Vec<_>) = states
-            .into_iter()
-            .partition(|(_, state)| *state == "Extended");
-        blocks.sort_by_key(|(name, _)| {
-            ibcmd_format_schema::extension_properties::extended_state_rank(name)
-        });
-        let mut states = blocks;
-        states.extend(multi_states);
-        // Notifications and V4 manual checks follow Designer property order.
-        // ExtendedConfigurationObject is inserted after Comment below, so it
-        // has no line of its own in the ordinary converter's input.
-        if states.len() > 1
-            && ((self.xml_2_22 && !header.manual_check_properties.is_empty())
-                || header
-                    .properties
-                    .iter()
-                    .any(|(_, state)| *state == STATE_NOTIFY))
-        {
-            let mut order = BTreeMap::new();
+        // Checked values follow the direct Designer properties. Predefined
+        // precedes the first default form. Modules have no value element and
+        // keep their schema order even when they themselves carry checks.
+        let mut order = BTreeMap::new();
+        if states.len() > 1 && states.iter().any(|(_, state)| is_check_state(state)) {
             let mut index = properties.1 + 1;
             while index < properties.2 {
                 let tag = tag_name(self.lines[index]);
@@ -411,9 +422,24 @@ impl Projector<'_> {
                         index,
                     );
                 }
+                if checked_default_form(&element, tag) {
+                    let first_form = *order.entry("Predefined").or_insert(index);
+                    order.insert(tag, first_form);
+                }
                 index = self.element_end(index)? + 1;
             }
-            states.sort_by_key(|(name, _)| order.get(*name).copied().unwrap_or(usize::MAX));
+        }
+        states.sort_by_key(|(name, state)| {
+            let position = order.get(*name).copied().unwrap_or(usize::MAX);
+            (position, state_order_key(&element, name, state))
+        });
+
+        // Validate the V4 manual list against the stored checks first.
+        // Designer always renders the controlled CommonForm body as Extended.
+        for (name, state) in &mut states {
+            if common_form_body(&element, name) {
+                *state = "Extended";
+            }
         }
 
         output.push(open.to_owned());
@@ -1075,7 +1101,7 @@ mod tests {
                 )
                 .unwrap();
                 let empty = controlled.ends_with("/>");
-                if empty {
+                if empty || kind == "InformationRegister" {
                     assert_eq!(extended, projected);
                 } else {
                     assert!(extended.contains(&format!("<xr:Property>{property}</xr:Property>")));
@@ -1250,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn adopted_register_exports_selected_forms_after_manager_module() {
+    fn adopted_register_keeps_selected_values_but_only_the_manager_state() {
         const ID: &str = "81390000-0000-4000-8000-000000000002";
         let xml = format!(
             "<MetaDataObject>\r\n\t<InformationRegister uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Example</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<DefaultRecordForm>InformationRegister.Example.Form.Record</DefaultRecordForm>\r\n\t\t\t<DefaultListForm>InformationRegister.Example.Form.Rows</DefaultListForm>\r\n\t\t</Properties>\r\n\t</InformationRegister>\r\n</MetaDataObject>"
@@ -1265,16 +1291,9 @@ mod tests {
             ],
         );
         let projected = project_object_xml(&xml, &context(adopted)).unwrap();
-        let manager = projected
-            .find("<xr:Property>ManagerModule</xr:Property>")
-            .unwrap();
-        let record = projected
-            .find("<xr:Property>DefaultRecordForm</xr:Property>")
-            .unwrap();
-        let list = projected
-            .find("<xr:Property>DefaultListForm</xr:Property>")
-            .unwrap();
-        assert!(manager < record && record < list);
+        assert!(projected.contains("<xr:Property>ManagerModule</xr:Property>"));
+        assert!(!projected.contains("<xr:Property>DefaultRecordForm</xr:Property>"));
+        assert!(!projected.contains("<xr:Property>DefaultListForm</xr:Property>"));
         assert!(projected.contains(
             "<DefaultRecordForm>InformationRegister.Example.Form.Record</DefaultRecordForm>"
         ));
@@ -1813,6 +1832,144 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(names, expected, "{kind} {version}");
                 assert!(out.contains("<xr:State>Notify</xr:State>"));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_extended_forms_have_values_without_state_entries() {
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let id = "e3000000-0000-4000-8000-000000000002";
+        for (kind, name) in [
+            ("Catalog", "DefaultChoiceForm"),
+            ("Document", "DefaultObjectForm"),
+            ("InformationRegister", "DefaultRecordForm"),
+            ("ExchangePlan", "DefaultListForm"),
+        ] {
+            let guid = guid_for(kind, name).unwrap();
+            let xml = format!(
+                "<MetaDataObject version=\"2.20\">\r\n\t<{kind} uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>X</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<{name}/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+            );
+            let adopted = header(id, &[EXTENDED_OBJECT, (guid, STATE_EXTENDED)]);
+            let out = project_object_xml(&xml, &context(adopted)).unwrap();
+            assert!(out.contains(&format!("<{name}/>")));
+            assert!(!out.contains("<xr:PropertyState>"));
+        }
+    }
+
+    #[test]
+    fn adopted_checks_put_predefined_before_default_forms_then_modules() {
+        use ibcmd_format_schema::extension_properties::{guid_allows_notify, guid_for};
+        let id = "e3000000-0000-4000-8000-000000000002";
+        for (kind, forms) in [
+            (
+                "Catalog",
+                &[
+                    "DefaultObjectForm",
+                    "DefaultFolderForm",
+                    "DefaultListForm",
+                    "DefaultChoiceForm",
+                    "DefaultFolderChoiceForm",
+                ][..],
+            ),
+            (
+                "Document",
+                &["DefaultObjectForm", "DefaultListForm", "DefaultChoiceForm"],
+            ),
+            (
+                "Report",
+                &["DefaultForm", "DefaultSettingsForm", "DefaultVariantForm"],
+            ),
+        ] {
+            let values = forms
+                .iter()
+                .map(|name| format!("\r\n\t\t\t<{name}/>"))
+                .collect::<String>();
+            let mut expected = Vec::new();
+            if kind == "Catalog" {
+                expected.push("Predefined");
+            }
+            expected.extend_from_slice(forms);
+            expected.extend(["ObjectModule", "ManagerModule"]);
+            for (version, state, modules) in [
+                ("2.20", STATE_NOTIFY, STATE_EXTENDED),
+                ("2.20", STATE_NOTIFY, STATE_NOTIFY),
+                ("2.21", STATE_NOTIFY, STATE_NOTIFY),
+                ("2.22", STATE_NOTIFY, STATE_NOTIFY),
+                ("2.22", STATE_RECORDED, STATE_RECORDED),
+            ] {
+                let mut adopted = header(id, &[EXTENDED_OBJECT]);
+                for &name in expected.iter().rev() {
+                    let guid = guid_for(kind, name).unwrap();
+                    let code = if name == "Predefined" {
+                        STATE_EXTENDED
+                    } else if name.ends_with("Module") {
+                        modules
+                    } else {
+                        state
+                    };
+                    if code == STATE_RECORDED {
+                        adopted.manual_check_properties.push(guid.into());
+                    } else if code == STATE_NOTIFY {
+                        assert!(guid_allows_notify(guid), "{kind}.{name}");
+                    }
+                    adopted.properties.push((guid.into(), code));
+                }
+                let xml = format!(
+                    "<MetaDataObject version=\"{version}\">\r\n\t<{kind} uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>X</Name>\r\n\t\t\t<Comment/>{values}\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+                );
+                let out = project_object_xml(&xml, &context(adopted)).unwrap();
+                let names = out
+                    .lines()
+                    .filter_map(|line| {
+                        line.trim()
+                            .strip_prefix("<xr:Property>")?
+                            .strip_suffix("</xr:Property>")
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(names, expected, "{kind} {version}");
+                let label = if state == STATE_NOTIFY {
+                    "Notify"
+                } else {
+                    CHECKED_MANUAL_STATE
+                };
+                assert_eq!(
+                    out.matches(&format!("<xr:State>{label}</xr:State>"))
+                        .count(),
+                    forms.len() + if modules == state { 2 } else { 0 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn common_form_checks_print_the_link_then_an_extended_form() {
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let id = "e3000000-0000-4000-8000-000000000002";
+        let form = guid_for("CommonForm", "Form").unwrap();
+        for state in [STATE_NOTIFY, STATE_RECORDED] {
+            let mut adopted = header(id, &[(form, state), (EXTENDED_OBJECT.0, state)]);
+            if state == STATE_RECORDED {
+                adopted.manual_check_properties = vec![form.into(), EXTENDED_OBJECT.0.into()];
+            }
+            let xml = format!(
+                "<MetaDataObject version=\"2.22\">\r\n\t<CommonForm uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>X</Name>\r\n\t\t\t<Comment/>\r\n\t\t</Properties>\r\n\t</CommonForm>\r\n</MetaDataObject>"
+            );
+            let out = project_object_xml(&xml, &context(adopted)).unwrap();
+            let label = if state == STATE_NOTIFY {
+                "Notify"
+            } else {
+                CHECKED_MANUAL_STATE
+            };
+            let mut lines = out.lines().map(str::trim);
+            let link_state = format!("<xr:State>{label}</xr:State>");
+            for expected in [
+                "<xr:Property>ExtendedConfigurationObject</xr:Property>",
+                link_state.as_str(),
+                "<xr:Property>Form</xr:Property>",
+                "<xr:State>Extended</xr:State>",
+            ] {
+                assert!(lines.any(|line| line == expected), "{out}");
             }
         }
     }
