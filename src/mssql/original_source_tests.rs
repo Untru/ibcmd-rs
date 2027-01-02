@@ -795,9 +795,12 @@ fn stored_list_readback_failures_warn_after_a_successful_edit() -> Result<()> {
         "// edited"
     );
     let warning = forms.warnings_for(|_| true).join("\n");
+    // A reference to an unnamed style exports as stored, so the comparison
+    // runs and names the setting that the stored edit did not write.
     for expected in [
         "Missing.xml",
-        "could not compare: cannot export stored Form.xml",
+        "Form.xml differs on readback",
+        r#"missing Form/ChildItems/InputField[name="Editor"]/UserVisible"#,
     ] {
         assert!(warning.contains(expected), "{warning}");
     }
