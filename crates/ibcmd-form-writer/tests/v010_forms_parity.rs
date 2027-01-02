@@ -270,6 +270,52 @@ fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -
 }
 
 #[test]
+fn missing_table_bar_uses_an_anonymous_group_and_the_configuration_script() -> Result<()> {
+    let form = format!(
+        r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
+        <ChildItems><GanttChartField name="Graph" id="21"><DataPath>Rows</DataPath>
+        <ContextMenu name="FieldMenu" id="22"/><ExtendedTooltip name="FieldTip" id="23"/>
+        <Table name="Grid" id="1"><DataPath>Rows</DataPath>
+        <ContextMenu name="Menu" id="2"/><ExtendedTooltip name="Tip" id="3"/>
+        {}</Table></GanttChartField></ChildItems>
+        <Attributes><Attribute name="Rows" id="1"><Type>
+        <v8:Type xmlns:d5p1="http://v8.1c.ru/8.2/data/chart">d5p1:GanttChart</v8:Type>
+        </Type></Attribute></Attributes></Form>"#,
+        table_additions("Grid", 5)
+    );
+    for (script, name) in [
+        ("Russian", "GridКоманднаяПанель"),
+        ("English", "GridCommandBar"),
+    ] {
+        let mut source = StubMetadataSource::default();
+        source.files.insert(
+            "Configuration.xml".into(),
+            format!(
+                "<MetaDataObject><Configuration><Properties><ScriptVariant>{script}</ScriptVariant>\
+                 </Properties></Configuration></MetaDataObject>"
+            )
+            .into_bytes(),
+        );
+        let compile =
+            |xml: &str| compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None);
+        assert!(compile(&form).is_err());
+        for dialect in ["2.21", "2.22"] {
+            let xml = form.replace("2.20", dialect);
+            assert!(compile_native_form_body_through(xml.as_bytes(), None, None, None).is_err());
+            let parsed = parse_form_body_plain(&compile(&xml)?)?;
+            let (_, facts) = ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(&parsed)?;
+            let table = &facts.items["1"];
+            assert_eq!(table.tail[11].as_leaf(), Some("1"));
+            assert_eq!(table.tail[12].as_leaf(), Some("2"));
+            let layout = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+            assert!(layout.contains(&format!(r#"{{22,{{0}},0,0,0,9,"{name}","#)));
+            assert!(layout.contains(",{1,0,1,0},0,1,0,0,0,3,3,0}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn fresh_report_variants_follow_the_configuration_script() -> Result<()> {
     let xml = format!(
         r#"{FORM_HEADER}<ReportFormType>Settings</ReportFormType>

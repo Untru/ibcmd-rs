@@ -5588,10 +5588,23 @@ pub fn format_table_item(table: &NativeTableItem<'_>) -> String {
 /// The one slot that separates it from a context menu is the marker `9`, and
 /// the tail carries `{0,0,1}` where a context menu carries `{1,1}`.
 pub fn format_empty_auto_command_bar(id: &str, name: &str) -> String {
+    empty_command_bar(
+        &format!("{{{id},{FORM_ITEM_NAMESPACE_UUID}}}"),
+        name,
+        "{0,0,1}",
+    )
+}
+
+/// The 8.5 importer creates an anonymous bar if the table omits it. Its
+/// anonymous identity bypasses the named group's payload upgrade.
+pub fn format_implicit_table_command_bar(name: &str) -> String {
+    empty_command_bar("{0}", name, "{1,0,1,0}")
+}
+
+fn empty_command_bar(identity: &str, name: &str, payload: &str) -> String {
     format!(
-        "{{22,{{{id},{ns}}},0,0,0,9,{name},{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},\
-         {{7,3,0,1,100}},{{0,0,0}},1,{{0,0,1}},0,1,0,0,0,3,3,0}}",
-        ns = FORM_ITEM_NAMESPACE_UUID,
+        "{{22,{identity},0,0,0,9,{name},{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},\
+         {{7,3,0,1,100}},{{0,0,0}},1,{payload},0,1,0,0,0,3,3,0}}",
         name = quoted(name),
     )
 }
