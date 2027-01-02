@@ -9,6 +9,16 @@ mod descriptor_source;
 use descriptor_source::{ENUM, REPORT, status};
 
 fn bootstrap(build: &str, version: &str, extra: &[&str]) -> ibcmd_cf::archive::PackedCfArchive {
+    let mut args = vec!["--platform", build];
+    args.extend_from_slice(extra);
+    bootstrap_with_mode(version, "Version8_3_27", &args)
+}
+
+fn bootstrap_with_mode(
+    version: &str,
+    mode: &str,
+    args: &[&str],
+) -> ibcmd_cf::archive::PackedCfArchive {
     let temp = TempDirectory::new();
     let input = temp.0.join("input");
     let seed = Path::new("tests/fixtures/native-evidence/8.3.27.2214")
@@ -19,6 +29,7 @@ fn bootstrap(build: &str, version: &str, extra: &[&str]) -> ibcmd_cf::archive::P
             .replace("version=\"2.20\"", &format!("version=\"{version}\""))
     };
     let configuration = read("Configuration.xml")
+        .replace("Version8_3_27", mode)
         .replace("<Catalog>CorpusList</Catalog>", "<Enum>Status</Enum>")
         .replace("<Catalog>FilterProbe</Catalog>", "");
     let report = read("Reports/FilterProbeReport.xml")
@@ -38,13 +49,13 @@ fn bootstrap(build: &str, version: &str, extra: &[&str]) -> ibcmd_cf::archive::P
     let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .current_dir(&temp.0)
         .args(["cf", "bootstrap", "--base-free", "input", "new.cf"])
-        .args(["--platform", build, "--no-prompt"])
-        .args(extra)
+        .arg("--no-prompt")
+        .args(args)
         .env("IBCMD_RS_REPORT_ISSUE", "0")
         .env("IBCMD_RS_TELEMETRY", "0")
         .output()
         .unwrap();
-    assert!(output.status.success(), "{build}: {output:?}");
+    assert!(output.status.success(), "{args:?}: {output:?}");
     ibcmd_cf::archive::decode_packed_archive(
         fs::File::open(temp.0.join("new.cf")).unwrap(),
         ResourceLimits::default(),
@@ -109,6 +120,15 @@ fn explicit_8327_target_keeps_the_previous_profiles_for_85_xml() {
     let newer = bootstrap("8.5.4.2145", "2.22", &target);
     for id in [REPORT, ENUM] {
         assert_eq!(row(&newer, id), row(&reference, id));
+    }
+}
+
+#[test]
+fn source_only_221_bootstrap_accepts_version_851_mode() {
+    let actual = bootstrap_with_mode("2.21", "Version8_5_1", &["--source-version", "2.21"]);
+    let expected = bootstrap_with_mode("2.21", "Version8_5_1", &["--platform", "8.5.1"]);
+    for id in [REPORT, ENUM] {
+        assert_eq!(row(&actual, id), row(&expected, id));
     }
 }
 

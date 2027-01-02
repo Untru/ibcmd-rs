@@ -783,13 +783,15 @@ fn bootstrap(
             format!("failed to load target profiles: {source:#}"),
         )
     })?;
-    let xml_222 = args.source_version == crate::legacy_version::InfobaseConfigSourceVersion::V2_22;
+    use crate::legacy_version::InfobaseConfigSourceVersion;
+    let xml_222 = args.source_version == InfobaseConfigSourceVersion::V2_22;
     let source_platform = args.platform.or_else(|| {
         (extension || xml_222)
             .then(|| crate::platform::for_xml_version(args.source_version).ok())
             .flatten()
     });
-    if target_unspecified
+    if (args.base_free || extension || args.source_version != InfobaseConfigSourceVersion::V2_20)
+        && target_unspecified
         && let Some(platform) = source_platform
         && let Some(profile) = platform_target_profile(&profiles, platform)
     {
@@ -857,7 +859,13 @@ fn bootstrap(
             format!("target profile `{profile_id}` names no storage profile"),
         ));
     };
-    let target_xml = crate::mssql::base_free_cf::descriptor_target(target);
+    // For source-only 2.20/2.21 the default profile selects the container.
+    // No 8.3.27 writer was requested. Keep the mode-based record selection.
+    let target_xml = if target_unspecified && source_platform.is_none() {
+        None
+    } else {
+        crate::mssql::base_free_cf::descriptor_target(target)
+    };
     if args.base_free {
         return bootstrap_base_free(args, storage_profile, target_xml);
     }
