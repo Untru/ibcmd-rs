@@ -63,7 +63,9 @@ pub(crate) fn file_import_entries(
     let stage = if stored.is_empty() {
         super::empty_stage::prepare_fresh_import(root, version.as_str(), target)?
     } else {
-        super::empty_stage::prepare_file_rebuild(root, version.as_str(), target, stored)?
+        // A base-free rebuild has no edit set. Like SQL, compile the whole
+        // tree independently of any descriptors the target happens to hold.
+        super::empty_stage::prepare_target_stage(root, Some(version.as_str()), target)?
     };
     warnings.extend(stage.warnings().map(|issue| issue.message.clone()));
     for row in stage

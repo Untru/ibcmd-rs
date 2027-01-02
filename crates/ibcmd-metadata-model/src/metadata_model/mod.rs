@@ -115,15 +115,15 @@ impl RecordLayout {
         );
         let fields = owner.as_list().context("invalid descriptor owner")?;
         let tag = fields.first().and_then(Brace::as_atom);
-        let mut layout = ProfileId::ALL
+        let revisions = match kind {
+            ENUM_KIND => ibcmd_format_schema::enum_object::OWNER_REVISIONS,
+            REPORT_KIND => ibcmd_format_schema::report::OWNER_REVISIONS,
+            _ => bail!("unsupported descriptor kind {kind}"),
+        };
+        let revision = revisions
             .iter()
-            .filter_map(|&profile| Self::fresh(kind, profile))
-            .find(|layout| {
-                let rev = &ResolvedSchema::resolve_cached(layout.kind, layout.profile).revision;
-                tag == Some(rev.revision_tag) && fields.len() == rev.arity
-            })
+            .find(|rev| tag == Some(rev.revision_tag) && fields.len() == rev.arity)
             .with_context(|| format!("unsupported {kind} owner revision or width"))?;
-        let revision = &ResolvedSchema::resolve_cached(layout.kind, layout.profile).revision;
         let header = revision
             .slot(fields, SlotAccounting::WrappedHeader)
             .context("missing descriptor header")?;
@@ -134,10 +134,23 @@ impl RecordLayout {
             wrapper == &Brace::num(0),
             "unsupported {kind} header wrapper"
         );
-        layout.header = MdObjectHeader::decode_with_revision(header)?.0;
-        if !matches!(layout.header, MdHeaderRevision::V3 | MdHeaderRevision::V4) {
-            bail!("unsupported {kind} header");
+        let header = MdObjectHeader::decode_with_revision(header)?.0;
+        // A recognized historical row without a current writer follows
+        // the ordinary XML rebuild. Unknown widths and headers still fail.
+        if header < MdHeaderRevision::V3 {
+            return Ok(None);
         }
+        let Some(mut layout) = ProfileId::ALL
+            .iter()
+            .filter_map(|&profile| Self::fresh(kind, profile))
+            .find(|layout| {
+                let writer = &ResolvedSchema::resolve_cached(layout.kind, layout.profile).revision;
+                writer.revision_tag == revision.revision_tag && writer.arity == revision.arity
+            })
+        else {
+            return Ok(None);
+        };
+        layout.header = header;
         if layout.kind == ObjectKind::Enum {
             let values = ibcmd_restructure::descriptor::layout(kind)
                 .context("missing enumeration layout")?

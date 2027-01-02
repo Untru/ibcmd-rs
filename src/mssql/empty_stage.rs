@@ -1023,12 +1023,11 @@ pub(crate) fn prepare_empty_stage_with_source_origin(
     )
 }
 
-enum Origin<'a> {
+enum Origin {
     Xml,
     Edt,
     FreshImport(Option<ProfileId>),
     Target(ProfileId),
-    Rebuild(Option<ProfileId>, &'a BTreeMap<String, Vec<u8>>),
 }
 
 /// Keep the caller's normalization and file inventory rules independent
@@ -1043,16 +1042,6 @@ pub(super) fn prepare_target_stage(
         None => Origin::Xml,
     };
     prepare_stage(root, version, None, None, None, origin, None)
-}
-
-pub(super) fn prepare_file_rebuild(
-    root: &Path,
-    version: &str,
-    target: Option<&str>,
-    stored: &BTreeMap<String, Vec<u8>>,
-) -> Result<EmptyStage> {
-    let origin = Origin::Rebuild(target.and_then(ProfileId::from_xml_version), stored);
-    prepare_stage(root, Some(version), None, None, None, origin, None)
 }
 
 pub(super) fn prepare_fresh_import(
@@ -1138,7 +1127,7 @@ fn prepare_stage(
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
     reference_cfe: Option<std::sync::Arc<crate::extension::reference_cfe::ReferenceCfe>>,
-    origin: Origin<'_>,
+    origin: Origin,
     bootstrap_templates: Option<&BTreeMap<PathBuf, ibcmd_xml::source_tree::BootstrapTemplate>>,
 ) -> Result<EmptyStage> {
     stage_timing::reset_from_env();
@@ -1171,20 +1160,6 @@ fn prepare_stage(
                 context.descriptor_target = target;
             }
             Origin::Target(target) => context.descriptor_target = Some(target),
-            Origin::Rebuild(target, stored) => {
-                context.descriptor_target = target;
-                for entry in context.descriptors.index.objects.values() {
-                    if matches!(
-                        entry.kind.as_str(),
-                        ibcmd_schema::metadata_kind::ENUM_KIND
-                            | ibcmd_schema::metadata_kind::REPORT_KIND
-                    ) && let Some(blob) = stored.get(&entry.uuid)
-                        && let Some(layout) = RecordLayout::from_blob(&entry.kind, blob)?
-                    {
-                        context.retained_layouts.insert(entry.path.clone(), layout);
-                    }
-                }
-            }
             Origin::Xml | Origin::Edt => {}
         }
     }

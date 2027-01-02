@@ -104,6 +104,8 @@ use crate::sql::{
 pub mod base_free_cf;
 pub mod cf_load_stage;
 mod delta_stage;
+#[cfg(test)]
+mod descriptor_tests;
 pub(crate) use delta_stage::{
     FormImports, default_handler_slots, handler_slot_defaults, same_body,
 };
