@@ -441,6 +441,50 @@ fn complete_edits_match_bootstrap_and_export() {
     }
 }
 
+fn with_configuration_tuple(input: &Path, output: &Path, id: &str, tag: &str, length: usize) {
+    use ibcmd_1c_text::split_1c_braced_fields as fields;
+
+    rewrite_rows(input, output, |key, bytes| {
+        if key != id {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).unwrap();
+        let root = fields(text, text.find('{').unwrap()).unwrap();
+        let section = fields(root[3], 0).unwrap();
+        let payload = fields(section[1], 0).unwrap();
+        let tuple = payload[1];
+        let mut properties = fields(tuple, 0).unwrap();
+        assert_eq!(properties[0], "68");
+        properties[0] = tag;
+        let edited = format!("{{{}}}", properties[..length].join(","));
+        Some(text.replacen(tuple, &edited, 1).into_bytes())
+    });
+}
+
+#[test]
+fn classic_edits_do_not_require_the_strict_configuration_decoder() {
+    let dir = common::Scratch::new("overlay-prefix");
+    let src = dir.join("src");
+    let fresh = dir.join("base.cf");
+    let back = dir.join("export");
+    tree(&src, "2.20", "Version8_3_27");
+    bootstrap(&src, &fresh, "8.3.27");
+    export(&fresh, &back, "8.3.27");
+    let file = back.join(FORM);
+    let original = fs::read_to_string(&file).unwrap();
+    fs::write(&file, original.replace("BeforeTitle", "AfterTitle")).unwrap();
+    let root =
+        ibcmd_restructure::configuration_service::parse_root_plain(&body(&fresh, "root")).unwrap();
+    for (tag, length) in [("49", 43), ("66", 59), ("99", 61)] {
+        let base = dir.join(format!("base-{tag}.cf"));
+        with_configuration_tuple(&fresh, &base, &root.configuration_uuid, tag, length);
+        let out = dir.join(format!("out-{tag}.cf"));
+        success(overlay_batch(&base, &out, &[(KEY, &file)], None));
+        assert!(layout(&out, KEY).starts_with("{50,") && layout(&out, KEY).contains("AfterTitle"));
+        assert_retained(&base, &out, &root.configuration_uuid);
+    }
+}
+
 #[test]
 fn carried_forms_upgrade_only_the_edited_row_in_each_modern_dialect() {
     let dir = common::Scratch::new("overlay-carried");
@@ -749,6 +793,14 @@ fn legacy_request_keeps_or_rebuilds_modern_storage_and_reports_resets() {
     let actual = fs::read_to_string(modern.join(FORM)).unwrap();
     assert!(actual.contains("ModernTitle") && !actual.contains("Supplementary"));
 
+    let unknown = dir.join("unknown.cf");
+    let root =
+        ibcmd_restructure::configuration_service::parse_root_plain(&body(&legacy, "root")).unwrap();
+    with_configuration_tuple(&projection, &unknown, &root.configuration_uuid, "99", 61);
+    let retained = dir.join("retained.cf");
+    success(overlay_batch(&unknown, &retained, &[(KEY, &file)], None));
+    assert_eq!(body(&retained, KEY), body(&out, KEY));
+
     let carried = dir.join("carried.cf");
     let rebuilt = dir.join("rebuilt.cf");
     rewrite_form(&base, &carried, |_| body(&legacy, KEY));
@@ -836,6 +888,27 @@ fn adopted_snapshot_comes_from_the_replacement_xml() {
         changed.as_bytes(),
         &fs::read(back.join(&path)).unwrap()
     ));
+
+    let info = ibcmd_mssql_extensions::mssql_extension_stage::validate_overlay_configinfo_manifest(
+        &body(&base, "configinfo"),
+    )
+    .unwrap();
+    let older = dir.join("older.cfe");
+    let edited = dir.join("older-edit.cfe");
+    with_configuration_tuple(
+        &base,
+        &older,
+        &info.identity.configuration_id.to_string(),
+        "67",
+        60,
+    );
+    success(overlay_batch(
+        &older,
+        &edited,
+        &[(&key, &src.join(&path))],
+        None,
+    ));
+    assert_eq!(body(&edited, &key), body(&out, &key));
 
     let missing = xml.replacen("<Attributes/>", r#"<ChildItems>
         <CheckBoxField name="FlagField" id="1"><DataPath>Flag</DataPath>

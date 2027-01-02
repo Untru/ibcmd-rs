@@ -6,7 +6,6 @@ use ibcmd_form_schema::FormBodyRootKind;
 use ibcmd_form_writer::{FormModule, FormTarget, replace_form_body_for_target};
 use ibcmd_format_schema::ProfileId as FormProfile;
 use ibcmd_metadata_blob::MetadataSourceContext;
-use ibcmd_metadata_model::metadata_model::root::ConfigurationShape;
 use ibcmd_platform_spec::platform::PlatformSpec;
 use std::sync::Mutex;
 
@@ -431,9 +430,7 @@ impl Batch<'_> {
         extension: bool,
         descriptors: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Version> {
-        use ibcmd_metadata_model::metadata_model::{
-            brace::parse_row, root::export::stored_shape_and_v79,
-        };
+        use ibcmd_format_schema::configuration as cfg;
         use ibcmd_mssql_extensions::mssql_extension_stage::validate_overlay_configinfo_manifest;
         use ibcmd_restructure::configuration_service::{parse_root_plain, parse_version_plain};
 
@@ -459,28 +456,17 @@ impl Batch<'_> {
         let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
         refs::parse_configuration_reference_text_for_row(text, &id)
             .with_context(|| format!("cannot resolve Configuration descriptor {id}"))?;
-        if extension {
-            use ibcmd_format_schema::configuration as cfg;
-            let fields = refs::configuration_root_fields(text)
-                .with_context(|| format!("cannot identify CFE Configuration layout {id}"))?;
-            let tag = fields.first().context("empty CFE Configuration")?.trim();
-            let revision = [cfg::BASE.revision, cfg::V76, cfg::V79]
-                .into_iter()
-                .find(|rev| rev.revision_tag == tag && rev.arity == fields.len())
-                .with_context(|| format!("unknown CFE Configuration layout {id}"))?;
-            return Ok(if revision.revision_tag == cfg::V79.revision_tag {
-                Version::V2_22
-            } else if revision.revision_tag == cfg::V76.revision_tag {
-                Version::V2_21
-            } else {
-                Version::V2_20
-            });
-        }
-        let (shape, v79) = stored_shape_and_v79(&parse_row(&plain)?)
-            .with_context(|| format!("cannot identify Configuration layout {id}"))?;
-        Ok(if v79 {
+        // Only a recognized modern tuple can promote a classic form. A
+        // carried prefix or an unknown tuple gives no such evidence. The
+        // stored marker, request and explicit platform still apply.
+        let fields = refs::configuration_root_fields(text);
+        let tag = fields
+            .as_ref()
+            .and_then(|fields| fields.first())
+            .map(|s| s.trim());
+        Ok(if tag == Some(cfg::V79.revision_tag) {
             Version::V2_22
-        } else if shape == ConfigurationShape::V76 {
+        } else if tag == Some(cfg::V76.revision_tag) {
             Version::V2_21
         } else {
             Version::V2_20
