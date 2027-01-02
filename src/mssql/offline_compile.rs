@@ -980,7 +980,7 @@ mod tests {
         assert_eq!(stage("2.20", base.blob.clone(), &export)?, before);
         let unbound = plain.replace(
             "</Form>",
-            r#"<ChildItems><Button name="Run" id="1">
+            r#"<ChildItems><Button name="Run" id="1"><Type>UsualButton</Type>
             <CommandName>Form.Command.Gone</CommandName><ExtendedTooltip name="Tip" id="2"/>
             </Button></ChildItems></Form>"#,
         );

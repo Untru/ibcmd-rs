@@ -276,6 +276,20 @@ fn module_only_import_splices_the_active_row_without_repacking() -> Result<()> {
             None,
         )?;
         assert_eq!(rows[0].blob, expected.blob);
+        fixture.write("CommonForms/Item/Ext/Form.xml", b"");
+        let error = prepare_form_body_row(
+            sql,
+            "offline",
+            &metadata,
+            descriptor,
+            &properties,
+            None,
+            &mssql_compile_axes_from_metadata_xml(descriptor)?,
+            None,
+        )
+        .err()
+        .context("empty layout treated as a module-only change")?;
+        assert!(format!("{error:#}").contains("empty Form.xml"));
         Ok(())
     })
 }

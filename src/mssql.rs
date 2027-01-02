@@ -7436,7 +7436,12 @@ fn prepare_form_body_row(
         }])
     };
     if form_xml.is_empty() {
-        let module = module_text.as_deref().context("empty Form.xml")?;
+        anyhow::ensure!(
+            !has_form_layout,
+            "empty Form.xml at {}",
+            form_path.display()
+        );
+        let module = module_text.as_deref().context("missing form module")?;
         if base_free(sql) {
             bail!(
                 "{BASE_FREE_MISSING_ROW} {body_id}: the native form writer refuses it: the form has a module but no Form.xml"
@@ -7689,6 +7694,13 @@ fn prepare_form_body_row(
     if !ibcmd_form_writer::permits_stored_form_import_patch(&refusal) {
         return Err(refusal).with_context(failure);
     }
+    classify_required_base(
+        axes,
+        &body_id,
+        &form_path,
+        &format!("{refusal:#}"),
+        "Form body",
+    )?;
     let packed = pack_form_body_blob_from_form_xml_with_source_and_assets(
         &stored,
         &form_xml,
