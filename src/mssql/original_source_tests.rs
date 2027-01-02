@@ -254,6 +254,41 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
 }
 
 #[test]
+fn held_form_bindings_only_fill_absent_descriptors() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("Roles/Damaged.xml", b"<");
+    let mut source = fixture.source();
+    let id = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    source.set_external_references(
+        [
+            ("DefinedType.Label".into(), id.into()),
+            ("CatalogRef.Entry".into(), id.into()),
+        ]
+        .into(),
+        [
+            ("SettingsStorage.User".into(), id.into()),
+            ("FunctionalOption.Enabled".into(), id.into()),
+            ("StyleItem.Accent".into(), id.into()),
+            ("Role.Damaged".into(), id.into()),
+        ]
+        .into(),
+    );
+    for reference in ["cfg:DefinedType.Label", "cfg:CatalogRef.Entry"] {
+        assert_eq!(source.resolve_metadata_type_id(reference)?, id);
+    }
+    for reference in ["SettingsStorage.User", "FunctionalOption.Enabled"] {
+        assert_eq!(source.resolve_metadata_reference_uuid(reference)?, id);
+    }
+    assert_eq!(source.resolve_style_item_uuid("StyleItem.Accent")?, id);
+    assert!(
+        source
+            .resolve_simple_metadata_uuid("Role.Damaged", "Role", "Roles", "Role.")
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn module_only_import_splices_the_active_row_without_repacking() -> Result<()> {
     let fixture = Fixture::new();
     let descriptor = br#"<MetaDataObject version="2.20"><CommonForm uuid="bbbbbbbb-0000-4000-8000-000000000001"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;

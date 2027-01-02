@@ -224,8 +224,8 @@ why it is detached, which is how a writer knows it works for a base-free object 
   `deleted` as `<uuid>,1`. Ours does not, and neither the platform's apply (section 3) nor the drop-in S1 apply
   (`attrdel`, section 3.2) needs them: the S1 plan takes the removed attributes from the descriptors and checks only
   that the row names nothing else.
-- **A form that binds a removed attribute** is refused (section 3.2); the message names the native writer's refusal
-  (the binding) and the failed patch of the target's layout that follows it.
+- **A form that binds a removed attribute** is refused (section 3.2). Staging now reports the missing binding
+  directly. The second error from the stored layout patch in that measurement belongs to the earlier importer.
 - **State the XML does not carry** stays only for rows the stage does not rebuild: a compiled descriptor takes the
   compiler's values for it, except the always-used flag of a constant, which is copied. On ERP УХ 9 of the 56 758
   descriptors differ from what the XML gives (six of them are those flags); an object of that kind that the tree

@@ -989,6 +989,20 @@ mod tests {
         assert!(reason.contains("Form.Command.Gone"), "{reason}");
         assert!(!reason.contains("cannot be patched"), "{reason}");
 
+        for (field, reason) in [
+            (
+                r#"<ChildItems><InputField name="Field" id="1"><DataPath>Gone</DataPath>
+            <ContextMenu name="Menu" id="2"/><ExtendedTooltip name="Tip" id="3"/>
+            </InputField></ChildItems>"#,
+                "Gone",
+            ),
+            ("<ReadOnly>maybe</ReadOnly>", "ReadOnly"),
+        ] {
+            let edit = plain.replace("</Form>", &format!("{field}</Form>"));
+            let error = stage("2.20", base.blob.clone(), &edit).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+
         // A partial edit without services has no measured full writer.
         let sparse = stage("2.20", base.blob, source)?;
         let parsed = ibcmd_form_body::parse_form_body_plain(std::str::from_utf8(&sparse)?)?;
