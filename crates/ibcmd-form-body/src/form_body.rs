@@ -10336,6 +10336,35 @@ fn query_parameter_group(tokens: &[String]) -> Option<bool> {
     Some(group)
 }
 
+// Temporary-table producers contribute parameters to the search, but
+// only the final SELECT contributes result names. Keep other batches out.
+fn single_list_result(tokens: &[String], batches: &[Vec<String>]) -> bool {
+    let Some((result, producers)) = batches.split_last() else {
+        return false;
+    };
+    if result
+        .iter()
+        .any(|token| is_1c_query_keyword(token, Q_INTO))
+        || tokens
+            .iter()
+            .filter(|token| ibcmd_form_schema::automatic_list::batch_separator(token))
+            .count()
+            != producers.len()
+    {
+        return false;
+    }
+    let select = |batch: &[String]| {
+        batch
+            .first()
+            .is_some_and(|token| is_1c_query_keyword(token, Q_SELECT))
+    };
+    producers.is_empty()
+        || (select(result)
+            && producers
+                .iter()
+                .all(|batch| select(batch) && is_1c_query_temp_batch(batch)))
+}
+
 fn parse_form_dynamic_list_query_selection_projected(
     query_text: &str,
     diagnostic_projection: bool,
@@ -10442,12 +10471,8 @@ fn parse_form_dynamic_list_query_selection_projected(
         parameter_group: diagnostic_projection
             .then(|| query_parameter_group(&tokens))
             .flatten(),
-        implicit_results: (diagnostic_projection
-            && batches.len() == 1
-            && !tokens.iter().any(|token| {
-                is_1c_query_keyword(token, Q_INTO) || automatic_list::batch_separator(token)
-            }))
-        .then(BTreeSet::new),
+        implicit_results: (diagnostic_projection && single_list_result(&tokens, &batches))
+            .then(BTreeSet::new),
         has_union: diagnostic_projection
             && tokens
                 .iter()

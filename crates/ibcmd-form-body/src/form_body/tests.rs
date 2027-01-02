@@ -24,6 +24,44 @@ fn format_form_child_item_xml(item: &FormChildItem, indent: usize, addition: boo
 }
 
 #[test]
+fn list_search_uses_the_final_projection_after_temporary_tables() {
+    let result = "SELECT T.Code AS CodeText, T.Ref FROM Catalog.Probe AS T";
+    let temp = "SELECT &P AS Unbound INTO Temp";
+    let text = format!("{temp}; SELECT X.Unbound AS Copy INTO Another FROM Temp AS X; {result}");
+    let query = parse_form_dynamic_list_query_selection_diagnostic(&text).unwrap();
+    assert_eq!(
+        query.implicit_results(),
+        Some(&BTreeSet::from(["Ref".to_owned()]))
+    );
+    assert_eq!(
+        query.aliases(),
+        &BTreeSet::from(["CodeText".to_owned(), "Ref".to_owned()])
+    );
+    assert_eq!(query.parameter_group(), Some(true));
+    assert!(!query.complete_projection(true, true));
+    assert!(
+        parse_form_dynamic_list_query_selection(&text)
+            .unwrap()
+            .implicit_results()
+            .is_none()
+    );
+    for other in [
+        format!("{result}; {result}"),
+        format!("{result}; {temp}"),
+        format!("{temp};; {result}"),
+        format!("{temp}; {result};"),
+        format!("DROP Temp; {result}"),
+    ] {
+        assert!(
+            parse_form_dynamic_list_query_selection_diagnostic(&other)
+                .unwrap()
+                .implicit_results()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn review_profile_omission_preserves_table_command_ownership() {
     let bindings = BTreeMap::new();
     for (command, uuid) in [
