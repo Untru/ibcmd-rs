@@ -382,16 +382,25 @@ fn plan_published(
         let descriptor_selected = selected.contains(path);
         let mut owner_delta = BTreeMap::<String, Vec<u8>>::new();
         if descriptor_selected {
-            if owner.kind != "CommonModule" {
-                return Err(refuse(format!(
-                    "selected {kind} descriptor compilation is not yet supported on this backend; nothing written"
-                )));
-            }
-            let compiled =
-                crate::metadata_model::descriptor_patch::compile_common_module_descriptor_blob(
-                    original, &xml,
-                )?;
-            owner_delta.insert(id.clone(), compiled.blob);
+            let blob = match kind.as_str() {
+                "CommonModule" => {
+                    crate::metadata_model::descriptor_patch::compile_common_module_descriptor_blob(
+                        original, &xml,
+                    )?
+                    .blob
+                }
+                "Catalog" | "Document" | "Form" | "Template" | "Recalculation" if partial => {
+                    // Preserve the physical shape. The sparse export guard below
+                    // rejects edits the descriptor patcher could not represent.
+                    crate::module_blob::patch_metadata_header_blob(original, &xml)?.blob
+                }
+                _ => {
+                    return Err(refuse(format!(
+                        "selected {kind} descriptor compilation is not yet supported on this backend; nothing written"
+                    )));
+                }
+            };
+            owner_delta.insert(id.clone(), blob);
             originals.insert(path.clone(), Arc::clone(&xml));
         } else {
             // A selected body re-saves its owner descriptor, without importing
@@ -409,6 +418,7 @@ fn plan_published(
             };
             if matches!(kind.as_str(), "Form" | "CommonForm") {
                 assets.form(&owner, &xml)?;
+                assets.help(&owner, &xml)?;
             }
         }
         if owner.kind == COMMON_TEMPLATE_KIND {

@@ -118,4 +118,31 @@ impl Assets<'_> {
         )?;
         self.stage(key, packed.blob)
     }
+
+    pub(super) fn help(&mut self, owner: &StoredObject, descriptor: &[u8]) -> Result<()> {
+        let index = format!("{}/Ext/Help.xml", owner.folder);
+        let folder = format!("{}/Ext/Help/", owner.folder);
+        if !self.selected.contains(&index)
+            && !self.selected.iter().any(|path| path.starts_with(&folder))
+        {
+            return Ok(());
+        }
+        let held = self.source.held.clone();
+        self.input(&index)?;
+        for file in held
+            .baseline()
+            .files()
+            .filter(|file| file.path().starts_with(&folder))
+        {
+            self.input(file.path())?;
+        }
+        let props = crate::module_blob::parse_simple_metadata_xml_properties(descriptor)?;
+        let row = crate::mssql::object_help_source_row(
+            &held.canonical_root().join(&owner.path),
+            &props,
+            Some(self.context),
+        )?
+        .context("missing selected help index")?;
+        self.stage(row.body_id, row.blob)
+    }
 }

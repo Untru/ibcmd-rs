@@ -103,3 +103,37 @@ fn partial_owned_form_rebuilds_both_inputs_but_keeps_the_descriptor() -> Result<
     assert!(partial(&root, &[FORM], &before).is_err());
     Ok(())
 }
+
+#[test]
+fn partial_descriptor_imports_its_tree_but_a_help_page_only_updates_help() -> Result<()> {
+    let root = fixture()?;
+    let page = "Catalogs/CorpusList/Forms/ListForm/Ext/Help/ru.html";
+    let help = "Catalogs/CorpusList/Forms/ListForm/Ext/Help.xml";
+    fs::create_dir_all(root.join(page).parent().unwrap())?;
+    fs::write(
+        root.join(help),
+        r#"<Help xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" version="2.20"><Page>ru</Page></Help>"#,
+    )?;
+    fs::write(
+        root.join(page),
+        "\u{feff}<html><body>Original</body></html>",
+    )?;
+    let before = compile(&root)?;
+    let owner = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join(DESCRIPTOR),
+    )?)?
+    .uuid;
+    edit(&root, page, "Original", "Changed")?;
+    edit(&root, DESCRIPTOR, "<Comment/>", "<Comment>Edited</Comment>")?;
+    let key = format!("{owner}.1");
+    let by_page = partial(&root, &[page], &before)?;
+    assert_eq!(by_page.len(), 5);
+    assert_eq!(by_page[&owner], *before[&owner]);
+    assert_ne!(by_page[&key], *before[&key]);
+    let whole = partial(&root, &[DESCRIPTOR], &before)?;
+    assert_eq!(whole.len(), 6);
+    assert_ne!(whole[&owner], *before[&owner]);
+    assert_eq!(whole[&key], by_page[&key]);
+    assert!(whole.contains_key(&format!("{owner}.0")));
+    Ok(())
+}
