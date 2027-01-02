@@ -311,10 +311,19 @@ pub fn adopted_form_body(
     let xml = String::from_utf8(form_xml.to_vec()).context("Form.xml is not UTF-8")?;
     // A patch reuses the stored snapshot. Check the supplied properties
     // before removing the snapshot from the XML sent to the writer.
+    let snapshot = if crate::writes_8_5_layout(form_xml) {
+        split_form_base_xml(&xml)?.map(|(_, base)| base)
+    } else {
+        None
+    };
+    let snapshot = snapshot
+        .as_deref()
+        .map(ibcmd_xml::XmlEdits::new)
+        .transpose()?;
     if crate::form::load_8_5_1::is_xml_2_22_form(form_xml)
-        && let Some((_, base)) = split_form_base_xml(&xml)?
+        && let Some(base) = &snapshot
     {
-        crate::form::load_8_5_1::validate_2_22_properties(&ibcmd_xml::XmlEdits::new(&base)?)?;
+        crate::form::load_8_5_1::validate_2_22_properties(base)?;
     }
     let (own, call_types) = without_adoption(&xml)?;
     let compile = |xml: &str| -> Result<String> {
@@ -344,13 +353,16 @@ pub fn adopted_form_body(
         // ending; only their event blocks acquire interceptor codes.
         return ibcmd_module_blob::deflate_raw(plain.as_bytes());
     }
-    let base_form = match (
+    let mut base_form = match (
         parsed.trailing.get(5).map(|f| f.trim()),
         parsed.trailing.get(6),
     ) {
         (Some("1"), Some(base)) if base.trim().starts_with('{') => base.trim().to_owned(),
         _ => bail!("the base form body is not an adopted form's"),
     };
+    if let Some(base) = snapshot {
+        crate::form::load_8_5_1::materialize_snapshot_bars(&base, &mut base_form)?;
+    }
     let trimmed = plain.trim_end();
     let Some(head) = trimmed.strip_suffix(",0,0}") else {
         bail!("the compiled form body does not end as a form body does");

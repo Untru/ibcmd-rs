@@ -1712,6 +1712,93 @@ fn table_bar_visibility_follows_its_direct_owner_and_location() -> Result<()> {
 }
 
 #[test]
+fn stored_and_adopted_field_tables_materialize_on_a_group_edit() -> Result<()> {
+    use ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1;
+
+    // Reproduce a previously unset pair without using the patcher's slot lookup.
+    fn unset(body: &str, count: usize) -> Result<Vec<u8>> {
+        let mut old = body.to_owned();
+        let mut changed = 0;
+        for (start, _) in body.match_indices("{73,") {
+            let fields = scan_braced_fields(body, start)?;
+            if fields.len() == 127 {
+                assert_eq!(&body[fields[110].clone()], "1");
+                assert_eq!(&body[fields[111].clone()], "2");
+                old.replace_range(fields[110].clone(), "0");
+                changed += 1;
+            }
+        }
+        assert_eq!(changed, count);
+        deflate_raw(old.as_bytes())
+    }
+
+    let controls = format!(
+        r#"{BAR}<ChildItems><GanttChartField name="Graph" id="21">{PATH}
+        <ContextMenu name="FieldMenu" id="22"/><ExtendedTooltip name="FieldTip" id="23"/>
+        <Table name="Probe" id="1">{PATH}{}</Table></GanttChartField></ChildItems>
+        <Attributes><Attribute name="Rows" id="1"><Type>
+        <v8:Type xmlns:d5p1="http://v8.1c.ru/8.2/data/chart">d5p1:GanttChart</v8:Type>
+        </Type></Attribute></Attributes>"#,
+        table_services()
+    );
+    for version in ["2.21", "2.22"] {
+        let root = FORM.replace("2.20", version);
+        let form = |snapshot: &str| format!("{root}{controls}{snapshot}</Form>");
+        let edit = |xml: &str| xml.replacen(BAR, &format!("<Group>Vertical</Group>{BAR}"), 1);
+        let compile =
+            |xml: &str| compile_native_form_body_through(xml.as_bytes(), None, None, None);
+        let ordinary = form("");
+        let base = unset(&compile(&ordinary)?, 1)?;
+        let patched = pack_native_form_body_blob_for_patch(
+            edit(&ordinary).as_bytes(),
+            None,
+            None,
+            None,
+            Some(&base),
+        )?;
+        let (_, facts) = down_convert_form_body_8_5_1(&parse_form_body_blob(&patched.blob)?)?;
+        assert_eq!(facts.items["1"].tail[11].as_leaf(), Some("1"));
+
+        let adopted = form(&format!(
+            r#"<BaseForm version="{version}">{controls}</BaseForm>"#
+        ));
+        let original = compile(&adopted)?;
+        let unset_base = unset(&original, 2)?;
+        let blob = crate::adopted_form::adopted_form_body(
+            edit(&adopted).as_bytes(),
+            None,
+            None,
+            None,
+            &unset_base,
+        )?;
+        let own = parse_form_body_blob(&blob)?;
+        let expected = parse_form_body_plain(&original)?;
+        let slot = ibcmd_form_body::adopted_base_record_slot(&own).context("missing snapshot")?;
+        assert_eq!(own.trailing[slot], expected.trailing[slot]);
+        let (_, facts) = down_convert_form_body_8_5_1(&own)?;
+        assert_eq!(facts.items["1"].tail[11].as_leaf(), Some("1"));
+
+        let changed = controls.replace(
+            r#"<Table name="Probe" id="1">"#,
+            r#"<Table name="Probe" id="1"><CommandBarLocation>Bottom</CommandBarLocation>"#,
+        );
+        let changed = form(&format!(
+            r#"<BaseForm version="{version}">{changed}</BaseForm>"#
+        ));
+        let error = crate::adopted_form::adopted_form_body(
+            changed.as_bytes(),
+            None,
+            None,
+            None,
+            &unset_base,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("inconsistent snapshot table"));
+    }
+    Ok(())
+}
+
+#[test]
 fn nested_table_handlers_keep_the_empty_picture_path_on_modern_import() -> Result<()> {
     let handler = r#"<Events><Event name="OnActivateRow">Activate</Event></Events>"#;
     for dialect in ["2.20", "2.21", "2.22"] {

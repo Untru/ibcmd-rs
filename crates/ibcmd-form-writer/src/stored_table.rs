@@ -167,6 +167,18 @@ pub(super) fn layout<'a>(text: &'a str, fields: &[Range<usize>]) -> Option<Layou
     })
 }
 
+pub(crate) fn snapshot_bar_flag(
+    text: &str,
+    fields: &[Range<usize>],
+    bar: &ibcmd_form_schema::TableCommandBar,
+) -> Result<Option<Range<usize>>> {
+    let table = layout(text, fields).context("unrecognized snapshot table")?;
+    let slot = FormTableSchema
+        .snapshot_bar_flag(&table.values, &table.tail, bar)
+        .map_err(anyhow::Error::msg)?;
+    Ok(slot.map(|slot| fields[fields.len() - table.tail.len() + slot].clone()))
+}
+
 pub(super) fn edits(
     item: &FormXmlChildItem,
     wrapper: &str,
