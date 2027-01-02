@@ -605,6 +605,7 @@ impl Batch<'_> {
         rows: &[ConfigRow],
         texts: &[MetadataTextRow],
         plan: model_export::ModelPlan,
+        ordered_aliases: &BTreeMap<String, Vec<String>>,
     ) -> Result<()> {
         let prepared = Instant::now();
         let mut groups = std::mem::take(&mut self.groups);
@@ -630,6 +631,7 @@ impl Batch<'_> {
                 plan,
                 texts,
                 context.form_object_refs,
+                ordered_aliases,
                 context.type_index,
                 extension::active().as_deref(),
             );
