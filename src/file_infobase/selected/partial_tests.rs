@@ -542,3 +542,30 @@ fn partial_help_warns_for_a_missing_attachment_directory_only_on_the_rebuilt_row
     assert!(error.to_string().contains(&image), "{error:#}");
     Ok(())
 }
+
+#[test]
+fn selecting_a_catalog_includes_its_own_help_row() -> Result<()> {
+    let root = fixture()?;
+    let page = "Catalogs/CorpusList/Ext/Help/ru.html";
+    let owner = "Catalogs/CorpusList.xml";
+    let id =
+        crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(root.join(owner))?)?
+            .uuid;
+    fs::create_dir_all(root.join(page).parent().unwrap())?;
+    fs::write(
+        root.join("Catalogs/CorpusList/Ext/Help.xml"),
+        r#"<Help xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" version="2.20"><Page>ru</Page></Help>"#,
+    )?;
+    fs::write(
+        root.join(page),
+        "\u{feff}<html><body>Original</body></html>",
+    )?;
+    let before = compile(&root)?;
+    edit(&root, page, "Original", "Changed")?;
+    let key = format!("{id}.1");
+    let single = partial(&root, &[page], &before)?;
+    assert_ne!(single[&key], *before[&key]);
+    let tree = partial(&root, &[owner], &before)?;
+    assert_eq!(tree[&key], single[&key]);
+    Ok(())
+}

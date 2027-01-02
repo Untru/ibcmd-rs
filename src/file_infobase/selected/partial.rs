@@ -148,7 +148,10 @@ impl Assets<'_> {
     }
 
     pub(super) fn help(&mut self, owner: &StoredObject, descriptor: &[u8]) -> Result<()> {
-        let index = format!("{}/Ext/Help.xml", owner.folder);
+        let Some(route) = SourceAssetRegistry.route(&owner.kind, SourceAssetRole::Help) else {
+            return Ok(());
+        };
+        let index = format!("{}/{}", owner.folder, route.relative_path());
         let folder = format!("{}/Ext/Help/", owner.folder);
         if !self.selected.contains(&index)
             && !self.selected.iter().any(|path| path.starts_with(&folder))
@@ -165,6 +168,10 @@ impl Assets<'_> {
             Some(self.context),
         )?
         .context("missing selected help index")?;
+        ensure!(
+            row.body_id == format!("{}{}", owner.uuid, route.suffix()),
+            "selected help does not match the stored owner of {index}"
+        );
         self.stage(row.body_id, row.blob)
     }
 
