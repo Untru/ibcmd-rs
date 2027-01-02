@@ -1284,6 +1284,7 @@ fn file_854_refuses_server_publication_before_connecting() {
     )
     .unwrap();
     fs::write(scratch.join("ibcmd-rs.toml"), r#"platform = "8.5.4.2072""#).unwrap();
+    let older = scratch.join("older.json");
     for dbms in ["PostgreSQL", "MSSQLServer"] {
         let refused = |command: &mut Command| {
             let output = command
@@ -1307,6 +1308,16 @@ fn file_854_refuses_server_publication_before_connecting() {
                 .current_dir(&*scratch)
                 .args(["infobase", "create"]),
         );
+        for build in ["8.3.27.2214", "8.5.1.1529"] {
+            fs::write(&older, format!(r#"{{"platform-version":"{build}"}}"#)).unwrap();
+            refused(
+                ibcmd_rs()
+                    .env_remove("IBCMD_RS_PLATFORM")
+                    .args(["infobase", "config", "import", "--source-version=2.22"])
+                    .arg(format!("--settings={}", older.display()))
+                    .arg(fixture.join("xml")),
+            );
+        }
         for selector in [
             "--platform=8.5.4".to_owned(),
             "--source-version=2.22".to_owned(),

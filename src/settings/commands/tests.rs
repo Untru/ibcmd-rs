@@ -234,6 +234,21 @@ fn a_load_is_checked_against_its_tree() {
     );
     assert_eq!(bound.platform.unwrap().display(), "8.3.27.2214");
 
+    let tree_854 = tree(&scratch, "tree854", "2.22");
+    let bound = stage(
+        "ibcmd_rs_bsp_8327_empty",
+        &tree_854,
+        &["--source-version", "2.22"],
+    )
+    .unwrap();
+    let sql = crate::sql::SqlExec::detached("version check must precede SQL");
+    let error = crate::mssql::stage_source_objects_with_sql(&bound, Some(sql)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("8.5.4 publication requires a file database")
+    );
+
     // Nothing configured and no Configuration.xml: each file keeps its own
     // format, as before the settings.
     let bare = Scratch::new("load-bare");

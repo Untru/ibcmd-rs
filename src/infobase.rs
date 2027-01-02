@@ -270,11 +270,11 @@ impl ConnectionConfig {
     /// A JSON profile may select an older XML dialect for a newer database.
     /// The storage restrictions still apply to that physical release.
     pub(crate) fn targets_file_854(&self) -> Result<bool> {
-        if let Some(platform) = self.staging_platform {
-            return Ok(platform.release() == [8, 5, 4]);
-        }
         Ok(
             self.legacy_source_version()? == InfobaseConfigSourceVersion::V2_22
+                || self
+                    .staging_platform
+                    .is_some_and(|p| p.xml_version() == InfobaseConfigSourceVersion::V2_22)
                 || self
                     .legacy_adapter
                     .version_axes()
