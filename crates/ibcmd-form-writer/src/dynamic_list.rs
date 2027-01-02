@@ -1508,6 +1508,9 @@ pub(crate) mod available {
     impl Declarations {
         pub(super) fn read(settings: &XmlChildren) -> Option<Self> {
             let mut fields = Self::default();
+            let pairs = scalar(settings, "MainTable")
+                .and_then(|table| form_dynamic_list_std_attribute_pairs(table.split_once('.')?.0))
+                .unwrap_or_default();
             for (tag, raw) in settings {
                 if tag != FIELD && tag != CALCULATED {
                     continue;
@@ -1515,8 +1518,15 @@ pub(crate) mod available {
                 let field = direct_children(inner_of(raw)?).ok()?;
                 let name = scalar(&field, "dcssch:dataPath")?;
                 if tag == CALCULATED {
+                    // Even an unselected key can claim its secondary name.
+                    // A control and an appearance operand may then disagree
+                    // about which field owns it.
+                    let lower = name.to_lowercase();
                     if !identifier(&name)
                         || pseudo_id(&name).is_some()
+                        || pairs.iter().any(|(ru, en)| {
+                            name.eq_ignore_ascii_case(en) || lower == ru.to_lowercase()
+                        })
                         || !fields.calculated.insert(name.clone())
                     {
                         return None;
@@ -1702,10 +1712,7 @@ pub(crate) mod available {
                 return None;
             }
             let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
-            if pairs
-                .iter()
-                .any(|(_, en)| fields.contains(*en) || decl.calculated.contains(*en))
-            {
+            if pairs.iter().any(|(_, en)| fields.contains(*en)) {
                 return None;
             }
             (Some(main_alias(query, reference)?.to_lowercase()), pairs)

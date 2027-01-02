@@ -297,6 +297,32 @@ fn a_leading_numeric_result_keeps_its_explicit_name() {
 }
 
 #[test]
+fn calculated_names_cannot_claim_either_spelling_of_a_table_field() {
+    use super::available::Declarations;
+
+    let accepted = |manual: bool, name: &str| {
+        let settings = format!(
+            "<ManualQuery>{manual}</ManualQuery><MainTable>Catalog.Probe</MainTable>\
+             <CalculatedField><dcssch:dataPath>{name}</dcssch:dataPath>\
+             <dcssch:expression>1</dcssch:expression></CalculatedField>"
+        );
+        Declarations::read(&super::direct_children(&settings).unwrap()).is_some()
+    };
+    for manual in [true, false] {
+        for name in [
+            "ПометкаУдаления",
+            "пометкаудаления",
+            "DeletionMark",
+            "Код",
+            "CODE",
+        ] {
+            assert!(!accepted(manual, name));
+        }
+        assert!(accepted(manual, "Дата"));
+    }
+}
+
+#[test]
 fn calculated_fields_are_searched_before_physical_fields_in_both_orders() {
     use super::available::Declarations;
 
