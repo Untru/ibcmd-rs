@@ -229,8 +229,9 @@ fn add_selected_service_rows(
     }
     let mut changed = delta.keys().cloned().collect::<Vec<_>>();
     let patched = if file_partial {
-        // A native file import stamps all three services even if the applied
-        // generation omitted them. Never synthesize a missing object stamp.
+        // Service stamps depend on import history, even on V79. Native
+        // partial import renews all three regardless of which were present.
+        // Only these physical rows can acquire a missing stamp.
         let services = ["root", "version", "versions"];
         changed.extend(services.map(str::to_owned));
         let patched = crate::module_blob::patch_versions_blob_bytes_allowing_additions(
@@ -385,17 +386,6 @@ fn plan_members(
                     && matches!(owner.kind.as_str(), "Template" | COMMON_TEMPLATE_KIND))
         }) {
         let profile = partial::check_form_layout(&asset.kind, platform, shape, source.version)?;
-        // Native V68 and V76 may omit all three stamps until the first
-        // partial import. V79 lists all three, including nil placeholders.
-        let stamps = ["root", "version", "versions"]
-            .into_iter()
-            .filter(|name| active_versions.entries.contains_key(*name))
-            .count();
-        ensure!(
-            stamps == 3 || (stamps == 0 && !shape.1),
-            "inconsistent partial {} service stamps for stored shape {shape:?}",
-            asset.kind
-        );
         let facts =
             crate::metadata_model::root::export::configuration_service_facts(configuration)?;
         crate::metadata_model::root::validate_service_version_plain(

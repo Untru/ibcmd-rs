@@ -191,37 +191,65 @@ fn partial_form_without_a_platform_writes_the_same_descriptor_and_body() -> Resu
     Ok(())
 }
 
-#[test]
-fn partial_form_checks_service_format_and_complete_or_absent_stamps() -> Result<()> {
-    use crate::module_blob::deflate_raw;
-    let root = fixture()?;
-    let mut before = compile(&root)?;
-    let mut entries = before
-        .keys()
-        .filter(|name| !matches!(name.as_str(), "root" | "version" | "versions"))
-        .map(|name| format!(",\"{name}\",{}", uuid::Uuid::new_v4()))
-        .collect::<Vec<_>>();
-    edit(&root, FORM, "Corpus list probe FE3", "Edited")?;
-    for lone_stamp in [false, true] {
-        if lone_stamp {
-            entries.push(format!(",\"root\",{}", uuid::Uuid::new_v4()));
-        }
-        let plain = format!(
-            "\u{feff}{{1,{},\"\",{}{}}}",
-            entries.len() + 1,
-            uuid::Uuid::new_v4(),
-            entries.concat()
-        );
-        before.insert("versions".into(), Arc::new(deflate_raw(plain.as_bytes())?));
-        let result = plan_file_import(&root, &[FORM], &before, None);
-        if lone_stamp {
-            let error = result.err().context("accepted incomplete service stamps")?;
-            assert!(error.to_string().contains("service stamps"), "{error:#}");
+fn with_service_stamps(rows: &Rows, mask: u8) -> Result<Rows> {
+    use crate::module_blob::{deflate_raw, inflate_raw};
+    use ibcmd_restructure::configuration_service::parse_native_database_versions_plain;
+    use std::fmt::Write as _;
+
+    let mut versions = parse_native_database_versions_plain(&inflate_raw(&rows["versions"])?)?;
+    for (bit, name) in ["root", "version", "versions"].into_iter().enumerate() {
+        if mask & (1 << bit) == 0 {
+            versions.entries.remove(name);
         } else {
-            result?;
+            versions
+                .entries
+                .insert(name.into(), uuid::Uuid::new_v4().to_string());
         }
     }
-    let mut before = compile(&root)?;
+    let mut plain = format!(
+        "\u{feff}{{1,{},\"\",{}",
+        versions.entries.len() + 1,
+        versions.generation
+    );
+    for (name, stamp) in versions.entries {
+        write!(plain, ",\"{name}\",{stamp}")?;
+    }
+    plain.push('}');
+    let mut updated = rows.clone();
+    updated.insert("versions".into(), Arc::new(deflate_raw(plain.as_bytes())?));
+    Ok(updated)
+}
+
+#[test]
+fn partial_form_renews_all_service_stamps_and_checks_the_version_format() -> Result<()> {
+    use crate::module_blob::{deflate_raw, inflate_raw};
+    use ibcmd_restructure::configuration_service::parse_native_database_versions_plain;
+
+    let root = fixture()?;
+    let initial = compile(&root)?;
+    edit(&root, FORM, "Corpus list probe FE3", "Edited")?;
+    for mask in 0..8 {
+        let before = with_service_stamps(&initial, mask)?;
+        let old = parse_native_database_versions_plain(&inflate_raw(&before["versions"])?)?;
+        let stage = plan_file_import(&root, &[FORM], &before, None)?;
+        let row = stage
+            .rows
+            .iter()
+            .find(|row| row.file_name == "versions")
+            .context("missing staged versions")?;
+        let new = parse_native_database_versions_plain(&inflate_raw(&row.binary)?)?;
+        for name in ["root", "version", "versions"] {
+            assert!(!uuid::Uuid::parse_str(&new.entries[name])?.is_nil());
+            assert_ne!(old.entries.get(name), new.entries.get(name));
+        }
+    }
+    for name in ["root", "version", "versions"] {
+        let mut incomplete = with_service_stamps(&initial, 0)?;
+        incomplete.remove(name);
+        let error = partial(&root, &[FORM], &incomplete).unwrap_err();
+        assert!(error.to_string().contains(&format!("Config has no {name}")));
+    }
+    let mut before = initial;
     before.insert(
         "version".into(),
         Arc::new(deflate_raw(b"{{217,0,{80327,0}}}")?),
@@ -1323,8 +1351,8 @@ fn fresh_85_profiles_write_identical_form_rows_without_a_build() -> Result<()> {
             fs::write(sparse.join(path), files[path].as_slice())?;
         }
         edit(&sparse, LAYOUT, "Corpus list probe FE3", "Edited on 8.5")?;
-        let payload = |platform| -> Result<_> {
-            let stage = plan_file_import(&sparse, &[LAYOUT], &before, platform)?;
+        let payload = |rows: &Rows, platform| -> Result<_> {
+            let stage = plan_file_import(&sparse, &[LAYOUT], rows, platform)?;
             assert_eq!(stage.rows.len(), 5);
             Ok(stage
                 .rows
@@ -1333,12 +1361,16 @@ fn fresh_85_profiles_write_identical_form_rows_without_a_build() -> Result<()> {
                 .map(|row| (row.file_name, row.binary))
                 .collect::<BTreeMap<_, _>>())
         };
-        let exact = payload(Some(target))?;
+        let exact = payload(&before, Some(target))?;
         let id = crate::module_blob::parse_simple_metadata_xml_properties(&files[COMMON])?.uuid;
         assert_eq!(exact[&id], *before[&id]);
         let body = format!("{id}.0");
         assert_ne!(exact[&body], *before[&body]);
-        assert_eq!(payload(None)?, exact);
+        assert_eq!(payload(&before, None)?, exact);
+        // A second full import and apply omits even V79's initial stamps.
+        let reapplied = with_service_stamps(&before, 0)?;
+        assert_eq!(payload(&reapplied, Some(target))?, exact);
+        assert_eq!(payload(&reapplied, None)?, exact);
     }
     Ok(())
 }
