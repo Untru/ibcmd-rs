@@ -740,7 +740,7 @@ fn collect_headers(
                         "Extended" => 3,
                         "Notify"
                             if (e.name == "EventSubscription" && name == "Source")
-                                || (e.name == "Attribute"
+                                || (ibcmd_schema::extension_extended_object_notify_supported(&e.name)
                                     && name == "ExtendedConfigurationObject")
                                 || matches!(
                                     meaning_for_state(&e.name, id, 4),

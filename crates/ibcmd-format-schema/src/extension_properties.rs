@@ -572,7 +572,14 @@ pub fn meaning(element: &str, guid: &str) -> Option<Meaning> {
 
 /// Look up a header entry without widening the states verified for its class.
 pub fn meaning_for_state(element: &str, guid: &str, state: u8) -> Option<Meaning> {
-    lookup(element, guid, Some(state))
+    let meaning = lookup(element, guid, Some(state))?;
+    // The catalog keeps even a named form value without an Extended state.
+    Some(match (element, state, meaning) {
+        ("Catalog", 3, Meaning::PropertyWithState("DefaultObjectForm")) => {
+            Meaning::Property("DefaultObjectForm")
+        }
+        _ => meaning,
+    })
 }
 
 fn lookup(element: &str, guid: &str, state: Option<u8>) -> Option<Meaning> {
@@ -583,11 +590,15 @@ fn lookup(element: &str, guid: &str, state: Option<u8>) -> Option<Meaning> {
         return Some(Meaning::Multi("Type"));
     }
     if guid.eq_ignore_ascii_case(SYNONYM_PROPERTY) {
-        return Some(if element == "CommonModule" {
-            Meaning::PropertyWithState("Synonym")
-        } else {
-            Meaning::Property("Synonym")
-        });
+        return Some(
+            if element == "CommonModule"
+                || (state == Some(4) && matches!(element, "TabularSection" | "EnumValue"))
+            {
+                Meaning::PropertyWithState("Synonym")
+            } else {
+                Meaning::Property("Synonym")
+            },
+        );
     }
 
     let property = property_by_guid(element, guid);

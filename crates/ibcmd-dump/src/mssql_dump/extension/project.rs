@@ -298,9 +298,6 @@ impl Projector<'_> {
                     } else if matches!(meaning, Meaning::PropertyWithState(_))
                         && *state == STATE_EXTENDED
                     {
-                        // An empty controlled default form is written without
-                        // an Extended state by the platform, even when its
-                        // stored adoption header has state 3.
                         let empty_controlled_default =
                             suppresses_empty_extended_state(&element, name)
                                 && self.lines[properties.1 + 1..properties.2]
@@ -391,12 +388,11 @@ impl Projector<'_> {
         });
         let mut states = blocks;
         states.extend(multi_states);
-        // V4 emits these states while visiting Designer properties, even
-        // when the header and manual list use different orders. Keep the
-        // established relative order of trailing blocks without XML values.
-        if self.xml_2_22
-            && states.len() > 1
-            && (!header.manual_check_properties.is_empty()
+        // Notifications and V4 manual checks follow Designer property order.
+        // ExtendedConfigurationObject is inserted after Comment below, so it
+        // has no line of its own in the ordinary converter's input.
+        if states.len() > 1
+            && ((self.xml_2_22 && !header.manual_check_properties.is_empty())
                 || header
                     .properties
                     .iter()
@@ -405,7 +401,16 @@ impl Projector<'_> {
             let mut order = BTreeMap::new();
             let mut index = properties.1 + 1;
             while index < properties.2 {
-                order.insert(tag_name(self.lines[index]), index);
+                let tag = tag_name(self.lines[index]);
+                order.insert(tag, index);
+                if tag == EXTENDED_OBJECT_PREDECESSOR {
+                    order.insert(
+                        ibcmd_format_schema::md_object::EXTENDED_OBJECT_FIELD
+                            .xml
+                            .tag,
+                        index,
+                    );
+                }
                 index = self.element_end(index)? + 1;
             }
             states.sort_by_key(|(name, _)| order.get(*name).copied().unwrap_or(usize::MAX));
@@ -867,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn notify_adopted_attribute_is_projected_and_other_objects_refuse_it() {
+    fn notify_adopted_attribute_is_projected_but_a_module_refuses_it() {
         let xml = "<MetaDataObject>\r\n\t<Catalog uuid=\"e3000000-0000-4000-8000-000000000001\">\r\n\t\t<Properties>\r\n\t\t\t<Name>C</Name>\r\n\t\t</Properties>\r\n\t\t<ChildObjects>\r\n\t\t\t<Attribute uuid=\"e3000000-0000-4000-8000-000000000002\">\r\n\t\t\t\t<Properties>\r\n\t\t\t\t\t<Name>A</Name>\r\n\t\t\t\t\t<Comment/>\r\n\t\t\t\t</Properties>\r\n\t\t\t</Attribute>\r\n\t\t</ChildObjects>\r\n\t</Catalog>\r\n</MetaDataObject>";
         let adopted = header(
             "e3000000-0000-4000-8000-000000000002",
@@ -1740,6 +1745,112 @@ mod tests {
             if let Some(index) = check {
                 assert!(out[index..].contains("<xr:State>CheckedManual</xr:State>"));
                 assert!(index < out.find("<xr:Property>NumberLength</xr:Property>").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn adopted_child_notifications_follow_synonym_and_precede_type_and_form() {
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let id = "e3000000-0000-4000-8000-000000000002";
+        for version in ["2.20", "2.21", "2.22"] {
+            for kind in [
+                "Attribute",
+                "Dimension",
+                "Resource",
+                "Form",
+                "TabularSection",
+                "EnumValue",
+            ] {
+                let (property, state, value, expected) = match kind {
+                    "Form" => (
+                        "Form",
+                        STATE_EXTENDED,
+                        "",
+                        ["ExtendedConfigurationObject", "Form"],
+                    ),
+                    "TabularSection" | "EnumValue" => (
+                        "Synonym",
+                        if version == "2.22" {
+                            STATE_RECORDED
+                        } else {
+                            STATE_NOTIFY
+                        },
+                        "",
+                        ["Synonym", "ExtendedConfigurationObject"],
+                    ),
+                    _ => (
+                        "Type",
+                        STATE_RECORDED,
+                        "\r\n\t\t\t<Type/>",
+                        ["ExtendedConfigurationObject", "Type"],
+                    ),
+                };
+                let guid = guid_for(kind, property).unwrap();
+                let mut adopted = header(id, &[(EXTENDED_OBJECT.0, STATE_NOTIFY), (guid, state)]);
+                if property == "Type" {
+                    adopted.added_values.push((
+                        guid.into(),
+                        STATE_EXTENDED,
+                        r##"{"#",f5c65050-3bbb-11d5-b988-0050bae0a95d,{"Pattern",{"B"}}}"##.into(),
+                    ));
+                } else if property == "Synonym" && version == "2.22" {
+                    adopted.manual_check_properties.push(guid.into());
+                }
+                let context = context(adopted);
+                context.note_indexes(&BTreeMap::new(), &BTreeMap::new());
+                let xml = format!(
+                    "<MetaDataObject version=\"{version}\">\r\n\t<{kind} uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>X</Name>\r\n\t\t\t<Synonym/>\r\n\t\t\t<Comment/>{value}\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+                );
+                let out = project_object_xml(&xml, &context).unwrap();
+                let names = out
+                    .lines()
+                    .filter_map(|line| {
+                        line.trim()
+                            .strip_prefix("<xr:Property>")?
+                            .strip_suffix("</xr:Property>")
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(names, expected, "{kind} {version}");
+                assert!(out.contains("<xr:State>Notify</xr:State>"));
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_default_object_form_keeps_its_value_beside_the_module() {
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let id = "e3000000-0000-4000-8000-000000000002";
+        let guid = |name| guid_for("Catalog", name).unwrap();
+        for version in ["2.20", "2.21", "2.22"] {
+            let manual = version == "2.22";
+            let mut adopted = header(
+                id,
+                &[
+                    EXTENDED_OBJECT,
+                    (guid("ObjectModule"), STATE_EXTENDED),
+                    (
+                        guid("CodeLength"),
+                        if manual { STATE_RECORDED } else { STATE_NOTIFY },
+                    ),
+                    (guid("DefaultObjectForm"), STATE_EXTENDED),
+                ],
+            );
+            if manual {
+                adopted
+                    .manual_check_properties
+                    .push(guid("CodeLength").into());
+            }
+            let xml = format!(
+                "<MetaDataObject version=\"{version}\">\r\n\t<Catalog uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>C</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<CodeLength>9</CodeLength>\r\n\t\t\t<DefaultObjectForm>Catalog.C.Form.F</DefaultObjectForm>\r\n\t\t</Properties>\r\n\t</Catalog>\r\n</MetaDataObject>"
+            );
+            let out = project_object_xml(&xml, &context(adopted)).unwrap();
+            assert!(out.contains("<DefaultObjectForm>Catalog.C.Form.F</DefaultObjectForm>"));
+            assert!(!out.contains("<xr:Property>DefaultObjectForm</xr:Property>"));
+            let mut lines = out.lines();
+            for name in ["CodeLength", "ObjectModule"] {
+                let expected = format!("<xr:Property>{name}</xr:Property>");
+                assert!(lines.any(|line| line.trim() == expected));
             }
         }
     }
