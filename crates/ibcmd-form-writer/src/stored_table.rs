@@ -317,6 +317,11 @@ fn table_visibility(
     bindings: &mut Bindings<'_>,
 ) -> Result<Option<String>> {
     let Some(mut rights) = item.user_visible.clone() else {
+        // Export omits the default, so an absent block may mean a removed
+        // restriction. Keep the stored record and name it.
+        if OverlayTableBindings::visibility_roles(stored, true).is_none_or(|old| !old.is_empty()) {
+            bindings.warn(item, "UserVisible");
+        }
         return Ok(None);
     };
     let common = rights.common.context("Table UserVisible lacks Common")?;
@@ -857,10 +862,17 @@ mod tests {
         for (name, value) in roles {
             write!(values, r#"<xr:Value name="{name}">{value}</xr:Value>"#)?;
         }
+        patch_table(
+            original,
+            &format!("<UserVisible><xr:Common>{common}</xr:Common>{values}</UserVisible>"),
+        )
+    }
+
+    fn patch_table(original: &str, block: &str) -> Result<(String, Option<String>)> {
         let xml = format!(
             r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
                 <ChildItems><Table name="Rows" id="1">
-                    <UserVisible><xr:Common>{common}</xr:Common>{values}</UserVisible>
+                    {block}
                 </Table></ChildItems>
             </Form>"#
         );
@@ -918,6 +930,27 @@ mod tests {
         ] {
             let error = patch_visibility(&original, common, &roles).unwrap_err();
             assert!(error.to_string().contains("UserVisible"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_visibility_keeps_and_names_a_stored_restriction() -> Result<()> {
+        for (record, named) in [
+            (r#"{0,{0,{"B",1},0}}"#, false),
+            (r#"{0,{0,{"B",0},0}}"#, true),
+            (
+                r#"{0,{0,{"B",1},1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{"B",0}}}"#,
+                true,
+            ),
+        ] {
+            let original = stored_table(Some(record));
+            let (table, warning) = patch_table(&original, "")?;
+            assert_eq!(table, original);
+            assert_eq!(
+                warning.is_some_and(|text| text.contains("UserVisible")),
+                named
+            );
         }
         Ok(())
     }
