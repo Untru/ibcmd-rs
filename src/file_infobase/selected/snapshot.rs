@@ -90,7 +90,10 @@ pub(super) fn context(
         snapshot.digests.contains_key("Configuration.xml"),
         "missing published Configuration.xml"
     );
-    MetadataSourceContext::with_partial_descriptors(Arc::new(snapshot))
+    MetadataSourceContext::with_partial_descriptors(
+        Arc::new(snapshot),
+        crate::metadata_model::index::kind_of_collection,
+    )
 }
 
 pub(super) fn constant_flags(

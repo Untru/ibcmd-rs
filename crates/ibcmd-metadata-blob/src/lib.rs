@@ -649,7 +649,11 @@ impl MetadataSourceContext {
     /// Build the auxiliary indexes from the same closed descriptor census
     /// used for generated types and form data paths. No directory scans.
     #[doc(hidden)]
-    pub fn with_partial_descriptors(source: Arc<dyn OriginalSourceTree>) -> Result<Self> {
+    pub fn with_partial_descriptors(
+        source: Arc<dyn OriginalSourceTree>,
+        kind_of_collection: impl Fn(&str) -> Option<&'static str>,
+    ) -> Result<Self> {
+        use ibcmd_schema::metadata_kind::{COMMON_PICTURE_KIND, STYLE_ITEM_KIND};
         let mut files = HashMap::new();
         let mut styles = BTreeMap::new();
         let mut refs = BTreeMap::new();
@@ -659,9 +663,13 @@ impl MetadataSourceContext {
         {
             let path = source.canonical_root().join(name);
             let xml = source.read_original_path(&path)?;
-            if name.starts_with("StyleItems/") || name.starts_with("CommonPictures/") {
+            if let Some((folder, _)) = name.split_once('/')
+                && let Some(kind @ (STYLE_ITEM_KIND | COMMON_PICTURE_KIND)) =
+                    kind_of_collection(folder)
+            {
                 let props = parse_simple_metadata_xml_properties(&xml)?;
-                if props.kind == "StyleItem" {
+                ensure!(props.kind == kind, "unexpected descriptor kind at {name}");
+                if kind == STYLE_ITEM_KIND {
                     styles.insert(props.uuid.to_ascii_lowercase(), props.name.clone());
                 }
                 refs.insert(props.uuid, format!("{}.{}", props.kind, props.name));
