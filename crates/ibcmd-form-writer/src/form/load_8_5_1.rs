@@ -2848,17 +2848,23 @@ mod tests {
 
     #[test]
     fn list_appearance_keeps_its_own_namespaces_in_8_5() {
-        let xml = br#"<?xml version="1.0"?><ConditionalAppearance xmlns:style="http://v8.1c.ru/8.1/data/ui/style"/>"#;
+        // A lone style declaration never gets a palette, even in an ordinary
+        // document. Include a second prefix to exercise the typed exception.
+        let xml = r#"<?xml version="1.0"?><ConditionalAppearance xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:style="http://v8.1c.ru/8.1/data/ui/style"/>"#;
         let kind = ibcmd_format_schema::form_commands::DYNAMIC_LIST_KIND_APPEARANCE_UUID;
-        let token = ibcmd_1c_text::asset_base64_token(xml);
+        let token = ibcmd_1c_text::asset_base64_token(xml.as_bytes());
         let mut node = parse_raw(&format!("{{\"#\",{kind},{token}}}")).unwrap();
         let original = node.clone();
         up_convert_leaves(&mut node);
         assert_eq!(node, original);
         let mut other = parse_raw(&format!("{{{token}}}")).unwrap();
-        let original = other.clone();
         up_convert_leaves(&mut other);
-        assert_ne!(other, original);
+        let with_palette = xml.replace(
+            " xmlns:style=",
+            r#" xmlns:pal="http://v8.1c.ru/8.1/data/ui/colors/palette" xmlns:style="#,
+        );
+        let expected = ibcmd_1c_text::platform_base64_token(with_palette.as_bytes());
+        assert_eq!(other, parse_raw(&format!("{{{expected}}}")).unwrap());
     }
 
     #[test]
