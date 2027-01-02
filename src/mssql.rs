@@ -18854,7 +18854,7 @@ mod tests {
         .unwrap();
         fs::write(
             ext.join("StandaloneConfigurationContent.bin"),
-            br#"<StandaloneContent/>"#,
+            br#"<StandaloneContent version="2.21"/>"#,
         )
         .unwrap();
 
@@ -18889,8 +18889,8 @@ mod tests {
         let _scratch = crate::test_scratch::TestScratch::adopt(&root);
         let body_path = root.join("Ext").join("StandaloneConfigurationContent.bin");
         fs::create_dir_all(body_path.parent().unwrap()).unwrap();
-        // What the exporter writes for a record with no sections beyond the
-        // used list: it ends on a line break.
+        // Even an empty document ending on a line break gets the platform's
+        // full exchange defaults when imported from XML.
         let body = b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<StandaloneContent xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n</StandaloneContent>\r\n";
         fs::write(&body_path, body).unwrap();
         let properties = test_simple_metadata_properties(
@@ -18915,7 +18915,9 @@ mod tests {
         assert_eq!(rows[0].path, body_path);
         assert_eq!(
             raw_deflated_plain_sha256(&rows[0].blob).unwrap(),
-            hex_sha256(b"\xef\xbb\xbf{2,0}")
+            hex_sha256(
+                b"\xef\xbb\xbf{2,0,0,0,00000000-0000-0000-0000-000000000000,1,300,1000,0,0}"
+            )
         );
     }
 

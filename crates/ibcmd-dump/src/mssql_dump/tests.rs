@@ -2590,8 +2590,14 @@ fn writes_configuration_module_text_to_source_layout_without_metadata_row() {
             b"{1,{0,1,{0,1,aaaaaaaa-aaaa-4aaa-baaa-aaaaaaaaaaaa,{0,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,0,{0,1,cccccccc-cccc-4ccc-bccc-cccccccccccc,{0,dddddddd-dddd-4ddd-bddd-dddddddddddd,eeeeeeee-eeee-4eee-beee-eeeeeeeeeeee,2,0}}}}},{0,2,{0,0}},{0,3,{0,0}},{0,4,{0,0}},1,{eeeeeeee-eeee-4eee-beee-eeeeeeeeeeee,0},0}",
         );
     let main_picture_blob = deflate_for_test(b"{1,{0,0,-1,-1},{{#base64:iVBORw0KGgo=}}}");
-    let standalone_configuration_content = b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<StandaloneContent xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n</StandaloneContent>\r\n".to_vec();
-    let standalone_configuration_content_blob = deflate_for_test(b"\xEF\xBB\xBF{2,0}");
+    let standalone_configuration_content = b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<StandaloneContent xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n\
+\t<DataExchangeSettings>\r\n\
+\t\t<ExchangeOnChangeData>true</ExchangeOnChangeData>\r\n\
+\t\t<ExchangePeriod>300</ExchangePeriod>\r\n\
+\t\t<TransactionCount>1000</TransactionCount>\r\n\
+\t\t<InactiveNodesCleanupTimeout>0</InactiveNodesCleanupTimeout>\r\n\
+\t</DataExchangeSettings>\r\n</StandaloneContent>".to_vec();
+    let standalone_configuration_content_blob = standalone_body_for_test(&[]);
     let rows = vec![
         ConfigRow {
             file_name: format!("{uuid}.0"),
@@ -3443,10 +3449,199 @@ fn metadata_command_reference_index_reads_constant_use_standard_commands() {
 }
 
 #[test]
+fn standalone_settings_round_trip_without_unused_items() -> Result<()> {
+    use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+    use ibcmd_metadata_blob::{
+        InterfaceAssetSource, MetadataSourceContext, interface_asset_plaintext,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let id = "10000000-0000-4000-8000-000000000001";
+    let nil = ibcmd_restructure::brace::NIL_UUID;
+    let references = StandaloneContentReferences {
+        object_refs: BTreeMap::from([(id.to_owned(), "Constant.A".to_owned())]),
+        ..Default::default()
+    };
+    let root = PathBuf::from("in-memory-configuration");
+    let constant = format!(r#"<MetaDataObject><Constant uuid="{id}"/></MetaDataObject>"#);
+    let files = HashMap::from([(
+        root.join("Constants/A.xml"),
+        Arc::new(constant.into_bytes()),
+    )]);
+    let source = MetadataSourceContext::with_preloaded(root, Arc::new(files));
+    for (version, marker, tail) in [(V2_20, 2, ""), (V2_21, 2, ""), (V2_22, 3, ",0")] {
+        let raw = format!("\u{feff}{{{marker},1,{id},0,0,{nil},0,47,23,0,17{tail}}}");
+        let body = deflate_for_test(raw.as_bytes());
+        assert_eq!(
+            standalone_content_reference_uuids_from_blob(&body),
+            BTreeSet::from([id.to_owned()])
+        );
+        let xml =
+            source_xml_file_bytes(extract_standalone_content_xml(&body, &references)?, version);
+        let expected = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+<StandaloneContent xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"{}\">\r\n\
+\t<UsedItem>\r\n\t\t<Metadata>Constant.A</Metadata>\r\n\t</UsedItem>\r\n\
+\t<DataExchangeSettings>\r\n\
+\t\t<ExchangeOnChangeData>false</ExchangeOnChangeData>\r\n\
+\t\t<ExchangePeriod>47</ExchangePeriod>\r\n\
+\t\t<TransactionCount>23</TransactionCount>\r\n\
+\t\t<InactiveNodesCleanupTimeout>17</InactiveNodesCleanupTimeout>\r\n\
+\t</DataExchangeSettings>\r\n</StandaloneContent>",
+            version.as_str()
+        );
+        assert_eq!(xml, expected.as_bytes());
+        let rebuilt = interface_asset_plaintext(
+            InterfaceAssetSource::StandaloneContent,
+            &xml,
+            Some(&source),
+        )?;
+        assert_eq!(rebuilt, raw.as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn standalone_content_keeps_the_exchange_plan_separate_from_priority_items() -> Result<()> {
+    use ibcmd_metadata_blob::{
+        InterfaceAssetSource, MetadataSourceContext, interface_asset_plaintext,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let root = PathBuf::from("in-memory-configuration");
+    let a = "10000000-0000-4000-8000-000000000001";
+    let plan = "20000000-0000-4000-8000-000000000002";
+    let b = "30000000-0000-4000-8000-000000000003";
+    let c = "40000000-0000-4000-8000-000000000004";
+    let mut files = HashMap::new();
+    let mut references = StandaloneContentReferences::default();
+    for (kind, name, id) in [
+        ("Constant", "A", a),
+        ("Constant", "B", b),
+        ("Constant", "C", c),
+        ("ExchangePlan", "P", plan),
+    ] {
+        let xml = format!(r#"<MetaDataObject><{kind} uuid="{id}"/></MetaDataObject>"#);
+        files.insert(
+            root.join(format!("{kind}s/{name}.xml")),
+            Arc::new(xml.into_bytes()),
+        );
+        references
+            .object_refs
+            .insert(id.to_owned(), format!("{kind}.{name}"));
+    }
+    let source = MetadataSourceContext::with_preloaded(root, Arc::new(files));
+    let raw = format!("\u{feff}{{2,2,{a},{b},1,{c},2,{a},1,{b},2,{plan},1,300,1000,0,0}}");
+    let body = deflate_for_test(raw.as_bytes());
+    assert_eq!(
+        standalone_content_reference_uuids_from_blob(&body),
+        BTreeSet::from([a, b, c, plan].map(str::to_owned))
+    );
+    let xml = String::from_utf8(extract_standalone_content_xml(&body, &references)?)?;
+    assert_eq!(xml.matches("<PriorityItem>").count(), 2);
+    assert!(xml.contains("<Priority>MainServer</Priority>"));
+    assert!(xml.contains("<Priority>LocalServer</Priority>"));
+    assert!(xml.contains("<ExchangePlanUUID>ExchangePlan.P</ExchangePlanUUID>"));
+    let overridden = xml.replacen(
+        "<PriorityItem>",
+        "<PriorityItem><Metadata>Constant.A</Metadata><Priority>LocalServer</Priority></PriorityItem><PriorityItem>",
+        1,
+    );
+    for input in [&xml, &overridden] {
+        let rebuilt = interface_asset_plaintext(
+            InterfaceAssetSource::StandaloneContent,
+            input.as_bytes(),
+            Some(&source),
+        )?;
+        assert_eq!(rebuilt, raw.as_bytes());
+    }
+    let v3 = xml.replace(r#"version="2.20""#, r#"version="2.22""#);
+    let used = "<UsedItem><Metadata>ExchangePlan.P</Metadata></UsedItem>";
+    let unused = "<UnusedItem><Metadata>ExchangePlan.P</Metadata></UnusedItem>";
+    for (extra, unused_list) in [
+        (String::new(), format!("1,{c}")),
+        (used.to_owned(), format!("1,{c}")),
+        (used.repeat(2), format!("1,{c}")),
+        (unused.to_owned(), format!("2,{plan},{c}")),
+    ] {
+        let input = v3.replace("<UnusedItem>", &format!("{extra}<UnusedItem>"));
+        let expected = format!(
+            "\u{feff}{{3,3,{a},{plan},{b},{unused_list},2,{a},1,{b},2,{plan},1,300,1000,0,0,0}}"
+        );
+        let rebuilt = interface_asset_plaintext(
+            InterfaceAssetSource::StandaloneContent,
+            input.as_bytes(),
+            Some(&source),
+        )?;
+        assert_eq!(rebuilt, expected.as_bytes());
+    }
+    references
+        .object_refs
+        .insert(plan.to_owned(), "Constant.B".to_owned());
+    let error = extract_standalone_content_xml(&body, &references).unwrap_err();
+    assert!(format!("{error:#}").contains("ExchangePlanUUID"));
+    Ok(())
+}
+
+#[test]
+fn standalone_content_refuses_unknown_settings_and_malformed_counts() {
+    let nil = ibcmd_restructure::brace::NIL_UUID;
+    let id = "10000000-0000-4000-8000-000000000001";
+    for (raw, name) in [
+        (
+            format!("{{2,0,0,1,{id},9,{nil},1,300,1000,0,0}}"),
+            "PriorityItem.Priority",
+        ),
+        (
+            format!("{{2,0,0,0,{nil},1,300,1000,1,0}}"),
+            "reserved field",
+        ),
+        (
+            format!("{{3,0,0,0,{nil},1,300,1000,0,0,1}}"),
+            "revision 3 tail",
+        ),
+        (
+            format!("{{2,0,0,0,{nil},2,300,1000,0,0}}"),
+            "ExchangeOnChangeData",
+        ),
+        (format!("{{2,0,0,0,{nil},1,-1,1000,0,0}}"), "ExchangePeriod"),
+        (
+            format!("{{2,0,0,0,{nil},1,300,1000,0,0,0}}"),
+            "DataExchangeSettings",
+        ),
+        (
+            format!("{{3,0,0,0,{nil},1,300,1000,0,0}}"),
+            "DataExchangeSettings",
+        ),
+        ("{2,0}".to_owned(), "UnusedItem"),
+        ("{2,0,0}".to_owned(), "PriorityItem"),
+        (format!("{{2,{}}}", usize::MAX), "UsedItem"),
+        (format!("{{2,0,0,1,{nil},1,300,1000,0,0}}"), "PriorityItem"),
+    ] {
+        let body = deflate_for_test(raw.as_bytes());
+        let error = extract_standalone_content_xml(&body, &Default::default()).unwrap_err();
+        assert!(format!("{error:#}").contains(name), "{raw}: {error:#}");
+    }
+}
+
+fn standalone_body_for_test(items: &[&str]) -> Vec<u8> {
+    let nil = ibcmd_restructure::brace::NIL_UUID;
+    let mut raw = format!("{{2,{}", items.len());
+    for id in items {
+        raw.push(',');
+        raw.push_str(id);
+    }
+    raw.push_str(&format!(",0,0,{nil},1,300,1000,0,0}}"));
+    deflate_for_test(raw.as_bytes())
+}
+
+#[test]
 fn extracts_standalone_content_used_items() {
     let first_uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
     let second_uuid = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
-    let body = deflate_for_test(format!("{{2,2,{first_uuid},{second_uuid},0}}").as_bytes());
+    let body = standalone_body_for_test(&[first_uuid, second_uuid]);
     let references = StandaloneContentReferences {
         object_refs: BTreeMap::from([
             (first_uuid.to_string(), "Role.ReadOnlyUsers".to_string()),
@@ -3482,7 +3677,7 @@ fn extracts_standalone_content_used_items() {
 fn standalone_content_drops_used_items_without_a_storage_record() {
     let first_uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
     let dangling_uuid = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
-    let body = deflate_for_test(format!("{{2,2,{first_uuid},{dangling_uuid},0}}").as_bytes());
+    let body = standalone_body_for_test(&[first_uuid, dangling_uuid]);
     let references = StandaloneContentReferences {
         object_refs: BTreeMap::from([(first_uuid.to_string(), "Role.ReadOnlyUsers".to_string())]),
         storage_record_uuids: BTreeSet::from([first_uuid.to_string()]),
@@ -3499,7 +3694,7 @@ fn standalone_content_drops_used_items_without_a_storage_record() {
 fn standalone_content_refuses_an_unnamed_item_that_owns_a_record() {
     let first_uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
     let unnamed_uuid = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
-    let body = deflate_for_test(format!("{{2,2,{first_uuid},{unnamed_uuid},0}}").as_bytes());
+    let body = standalone_body_for_test(&[first_uuid, unnamed_uuid]);
     let references = StandaloneContentReferences {
         object_refs: BTreeMap::from([(first_uuid.to_string(), "Role.ReadOnlyUsers".to_string())]),
         storage_record_uuids: BTreeSet::from([first_uuid.to_string(), unnamed_uuid.to_string()]),
@@ -3525,7 +3720,7 @@ fn source_asset_only_dump_resolves_standalone_content_refs() {
     let role_uuid = "0014cc2a-b5ed-427d-8ac6-116e92aaa9a4";
     let module = pack_module_blob_bytes(b"", None, None).unwrap().blob;
     let parent_configurations = deflate_for_test(b"{6,0}");
-    let standalone = deflate_for_test(format!("{{2,1,{role_uuid},0}}").as_bytes());
+    let standalone = standalone_body_for_test(&[role_uuid]);
     let role_metadata = deflate_for_test(
             format!(
                 "{{1,\r\n{{6,\r\n{{3,\r\n{{1,0,{role_uuid}}},\"TargetMetrics\",{{1,\"en\",\"Target metrics\"}},\"\"}},0}}\r\n}}"
