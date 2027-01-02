@@ -1,4 +1,6 @@
-//! Exact active File CAS capture on one held read descriptor.
+//! File CAS capture on one held read descriptor.
+mod stage;
+
 use super::{
     ActiveArchive, CasPart, Version, all_digests, read_archive_for, require_no_dynamic,
     require_settled_schema, selected_digest,
@@ -93,7 +95,10 @@ pub(super) fn capture_classic_export(
     name: &str,
     requested: Option<Version>,
 ) -> Result<ActiveArchive> {
-    let schemas = require_settled_with_stage(db, false, SchemaAccess::ClassicExport)?;
+    let schemas = require_settled_with_stage(db, true, SchemaAccess::ClassicExport)?;
+    if !db.config_headers("CONFIGCASSAVE")?.is_empty() {
+        return stage::capture(db, name, requested, Version::V2_21, &schemas);
+    }
     let root = selected_digest(&registry_entries(db)?, name)?;
     let archive = capture_graph(db, root, requested)?;
     schemas.verify_archive(&archive)?;
@@ -108,10 +113,6 @@ pub(super) fn capture_object_export(
     ActiveArchive,
     crate::mssql_dump::extension::BaseIndexProvider,
 )> {
-    ensure!(
-        db.config_headers("CONFIGCASSAVE")?.is_empty(),
-        "prepared configuration or extension stage must be resolved first"
-    );
     for row in db.config_headers("PARAMS")? {
         require_no_dynamic(&row.file_name)?;
     }
@@ -126,10 +127,15 @@ pub(super) fn capture_object_export(
         !config.pending,
         "prepared configuration or extension stage must be resolved first"
     );
-    let root = selected_digest(&registry_entries(db)?, name)?;
-    let headers = db.config_headers("CONFIGCAS")?;
-    let archive = read_file_archive_for(db, &headers, root, requested, true)?;
-    schemas.verify_archive(&archive)?;
+    let archive = if db.config_headers("CONFIGCASSAVE")?.is_empty() {
+        let root = selected_digest(&registry_entries(db)?, name)?;
+        let headers = db.config_headers("CONFIGCAS")?;
+        let archive = read_file_archive_for(db, &headers, root, requested, true)?;
+        schemas.verify_archive(&archive)?;
+        archive
+    } else {
+        stage::capture(db, name, requested, Version::V2_22, &schemas)?
+    };
     let base = crate::mssql_dump::extension::object_extension_base_provider(config)?;
     Ok((archive, base))
 }

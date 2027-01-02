@@ -135,6 +135,8 @@ pub struct NativeRegistryEntry {
     empty_profile_marker: bool,
 }
 
+type FileStageAddress = ([u8; 16], Option<[u8; L::DIGEST_BYTES]>);
+
 impl NativeRegistryEntry {
     pub fn from_fields(
         id: [u8; 16],
@@ -193,6 +195,18 @@ impl NativeRegistryEntry {
 
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// A first File import has a namespace before it has an active digest.
+    /// Do not let that marker become an address for active reads or writes.
+    pub(crate) fn file_stage_address(&self) -> Result<FileStageAddress, RegistryInventoryError> {
+        if self.scope != 1 || self.purpose != 1 || self.distributed || !self.empty_profile_marker {
+            return Err(RegistryInventoryError::Invalid(
+                "unclassified File stage owner",
+            ));
+        }
+        let digest = self.info.digest;
+        Ok((self.id, (digest != [0; L::DIGEST_BYTES]).then_some(digest)))
     }
 
     pub(crate) fn to_json(&self) -> serde_json::Value {

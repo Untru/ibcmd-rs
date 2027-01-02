@@ -225,7 +225,7 @@ fn modern_file_named_and_bundle_publish_the_observed_80501_cas_tree() {
     )
     .unwrap();
     let root = CasHash::for_packed_bytes(&packed);
-    let mut blobs = BTreeMap::from([(root, packed)]);
+    let mut blobs = BTreeMap::from([(root, packed.clone())]);
     for bytes in logical.into_values() {
         blobs.insert(CasHash::for_packed_bytes(&bytes), bytes);
     }
@@ -367,6 +367,79 @@ fn modern_file_named_and_bundle_publish_the_observed_80501_cas_tree() {
     assert!(!wrong.exists());
     assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
     assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+
+    // First import has a registry namespace and no active CAS digest. Its
+    // complete stage can be exported by name, never as an active bundle.
+    let prefix = ibcmd_mssql_extensions::mssql_extension_stage::extension_namespace_prefix(
+        template.physical_id,
+    );
+    let mut prepared = stage
+        .into_iter()
+        .chain([ExtensionStageRow::new("configinfo", packed)])
+        .map(|entry| ConfigRow {
+            file_name: format!("{prefix}__{}", entry.logical_name),
+            part_no: 0,
+            creation: stamp,
+            modified: stamp,
+            attributes: 0,
+            data_size: entry.data_size(),
+            binary: entry.binary_data,
+        })
+        .collect::<Vec<_>>();
+    let mut registry = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let mut pending = registry.rows("_EXTENSIONSINFO").unwrap();
+    for (field, cell) in registry
+        .table("_EXTENSIONSINFO")
+        .unwrap()
+        .fields
+        .iter()
+        .zip(&mut pending[0])
+    {
+        match (field.name.as_str(), cell) {
+            ("_EXTENSIONZIPPEDINFO", Cell::Binary(bytes)) => {
+                bytes[L::MAGIC.len()..L::PREFIX_BYTES].fill(0)
+            }
+            ("_EXTENSIONUSEPURPOSE", Cell::Number(n)) => *n = "1".into(),
+            ("_UPDATETIME", Cell::DateTime(time)) => *time = Timestamp([0; 7]),
+            _ => {}
+        }
+    }
+    drop(registry);
+    ibcmd_filedb::open_for_write(&db)
+        .unwrap()
+        .mutate(&[
+            Mutation::Config {
+                table: "CONFIGCAS",
+                rows: &[],
+            },
+            Mutation::Config {
+                table: "CONFIGCASSAVE",
+                rows: &prepared,
+            },
+            Mutation::Rows {
+                table: "_EXTENSIONSINFO",
+                rows: &pending,
+            },
+        ])
+        .unwrap();
+    let out = lab.0.join("prepared");
+    let run = named(&out, None);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(hashes(&out), expected);
+    assert!(
+        !export_all(&db, &lab.0.join("prepared-bundle"), "8.5.1.1529")
+            .status
+            .success()
+    );
+    prepared.remove(0);
+    ibcmd_filedb::replace_config_table(&db, "CONFIGCASSAVE", &prepared).unwrap();
+    let out = lab.0.join("incomplete");
+    assert!(!named(&out, None).status.success());
+    assert!(!out.exists());
 }
 
 /// Two independently named compact active CAS images in an actual own
