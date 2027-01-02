@@ -643,3 +643,160 @@ fn unmeasured_values_that_the_stored_writer_skips_refuse_the_import() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn sql_adopted_form_resolves_main_bindings_and_rebuilds_the_snapshot() -> Result<()> {
+    // Bulk SQL staging publishes its prefetch once per process. An offline
+    // session would select a different adapter for this very same BaseForm.
+    const CHILD: &str = "IBCMD_TEST_SQL_ADOPTED_FORM_CHILD";
+    let Some(case) = std::env::var_os(CHILD) else {
+        const TEST: &str = concat!(
+            module_path!(),
+            "::sql_adopted_form_resolves_main_bindings_and_rebuilds_the_snapshot"
+        );
+        for case in ["snapshot", "no-snapshot"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    TEST.trim_start_matches("ibcmd_rs::"),
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{case}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        return Ok(());
+    };
+    let snapshot = case == "snapshot";
+    assert!(!offline_compile::active());
+    let fixture = Fixture::new();
+    let main = Fixture::new();
+    let main_id = "aaaaaaaa-0000-4000-8000-000000000002";
+    let descriptor = std::str::from_utf8(FIELD_DESCRIPTOR)?.replace(
+        "</Properties>", &format!("<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{main_id}</ExtendedConfigurationObject></Properties>"),
+    );
+    let descriptor = descriptor.as_bytes();
+    let metadata = fixture.write("CommonForms/Item.xml", descriptor);
+    let properties = parse_simple_metadata_xml_properties(descriptor)?;
+    let axes = mssql_compile_axes_from_metadata_xml(descriptor)?;
+    let head = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.20">"#;
+    let declarations = format!(
+        r#"{head}<AutoCommandBar name="MainBar" id="-1"/>
+        <Attributes><Attribute id="7" name="Flag"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute></Attributes></Form>"#
+    );
+    let inherited = main.write("CommonForms/Main/Ext/Form.xml", declarations.as_bytes());
+    let sparse = format!(
+        r#"{head}<AutoCommandBar name="Bar" id="-1"/>
+        <ChildItems><CheckBoxField name="FlagField" id="1"><DataPath>Flag</DataPath>
+        <ContextMenu name="Menu" id="2"/><ExtendedTooltip name="Tip" id="3"/></CheckBoxField></ChildItems>
+        <Attributes/><BaseForm version="2.20"><AutoCommandBar name="InheritedBar" id="-1"/><Attributes/></BaseForm></Form>"#
+    );
+    let previous = if snapshot {
+        sparse.clone()
+    } else {
+        let (local, _) = sparse.split_once("<BaseForm").unwrap();
+        format!("{local}</Form>")
+    };
+    let stored = ibcmd_form_writer::pack_native_adopted_form_with_bindings(
+        previous.as_bytes(),
+        None,
+        None,
+        None,
+        declarations.as_bytes(),
+    )?;
+    // A nested snapshot adds an envelope member. The slot reader
+    // cannot prove default handler modes in that envelope.
+    assert_eq!(
+        delta_stage::handler_slot_defaults(&stored.blob),
+        (!snapshot).then_some(true)
+    );
+    let database = "form-test";
+    let key = format!("{}.0", properties.uuid);
+    let rows = [(key.clone(), Arc::new(stored.blob.clone()))].into();
+    assert!(
+        PREFETCHED_BASE_ROWS
+            .set((database.to_owned(), rows))
+            .is_ok()
+    );
+    let sql = SqlExec::detached("SQL form test requires a prefetched row");
+    let stage = |request: &str, with_main: bool| -> Result<Vec<u8>> {
+        fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+        let mut source = fixture.source();
+        if with_main {
+            source.set_external_form_sources([(main_id.to_owned(), inherited.clone())].into());
+        }
+        let forms = FormImports::new(&fixture.0);
+        let mut staged = prepare_form_body_row(
+            &sql,
+            database,
+            &metadata,
+            descriptor,
+            &properties,
+            Some(&source),
+            &axes,
+            Some(FormWarnings::Patch(&forms)),
+        )?;
+        assert!(
+            !forms
+                .warnings_for(|_| true)
+                .iter()
+                .any(|message| message.contains("retained stored layout"))
+        );
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].body_id, key);
+        Ok(staged.remove(0).blob)
+    };
+    let original = crate::module_blob::parse_form_body_blob(&stage(&sparse, true)?)?;
+    let slot = ibcmd_form_body::adopted_base_record_slot(&original).context("missing BaseForm")?;
+    assert!(original.layout.contains("{1,{7}}"));
+    assert!(original.trailing[slot].contains("InheritedBar"));
+
+    let edited = sparse.replace("InheritedBar", "ChangedBar");
+    for request in [&sparse, &edited] {
+        let error = stage(request, false).unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("Flag"), "{reason}");
+        assert_eq!(
+            reason.contains("implicit handler slots"),
+            snapshot,
+            "{reason}"
+        );
+        assert!(!ibcmd_form_writer::permits_stored_form_import_patch(&error));
+    }
+
+    if !snapshot {
+        // Only the row without a snapshot reached the former fallback.
+        // The range writer could accept the request yet omit BaseForm.
+        let _ = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+            edited.as_bytes(),
+            false,
+            0,
+            true,
+        )?;
+        let patched = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+            &stored.blob,
+            edited.as_bytes(),
+            None,
+            Some(&fixture.source()),
+            None,
+        )?;
+        let retained = crate::module_blob::parse_form_body_blob(&patched.blob)?;
+        assert!(ibcmd_form_body::adopted_base_record_slot(&retained).is_none());
+        assert!(retained.layout.contains("{1,{7}}"));
+    }
+
+    let updated = crate::module_blob::parse_form_body_blob(&stage(&edited, true)?)?;
+    assert_eq!(updated.layout, original.layout);
+    assert_eq!(
+        ibcmd_form_body::adopted_base_record_slot(&updated),
+        Some(slot)
+    );
+    assert!(updated.trailing[slot].contains("ChangedBar"));
+    assert!(!updated.trailing[slot].contains("InheritedBar"));
+    Ok(())
+}

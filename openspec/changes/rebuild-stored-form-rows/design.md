@@ -24,7 +24,7 @@ apply to SQL and offline callers of the same staging function.
 | Complete standalone match | Compare strict export before compiling, splice any supplied module | No sidecars, inherited bindings, preloaded transforms or non-default handler slots. |
 | UUID storage reference without a resolver | Retry with a memory-only resolver containing just this form’s item files | Single-object import. A bare identifier needs no metadata lookup. |
 | Missing descriptor on a held tree | Preserve NotFound and use external bindings if supplied | Partial trees can omit role, type, style, picture, storage and other referenced files. An unreadable file is still an error. |
-| Missing input with no binding | Keep the guarded stored writer with a warning | For instance, a table can retain the same unresolved role visibility. An unverified role edit must fail. |
+| Missing input with no binding | Keep the guarded stored writer with a warning | For instance, a table can retain the same unresolved role visibility. The stored writer refuses a role edit it cannot bind. An ignored change appears in readback. |
 | Missing implicit service controls | Keep the guarded stored writer with a warning | Partial and hand-written forms. New forms have a separate compact template path. |
 | Legacy root or unavailable stored defaults | Keep the guarded stored writer only after the handler check | No legacy roots among 5,360 measured forms, all root 50. A partial root 59 without its trailer now fails strict export. |
 | Stored admission failure, invalid declaration or path, unmeasured value or document, other compiler error | Surface the writer error | Nine forms still bound removed attributes in the partial-import case in docs/import/override.md section 3.2. Both writers refused them. |
@@ -101,6 +101,26 @@ Further acceptance boundaries outside the diagnostic count:
   references that can only be exported as identifiers without name indexes.
 - Missing rows, destination admission, 2.22, non-default handlers and the
   offline adopted-form adapter do not gain a new range fallback.
+
+## SQL adopted forms
+
+For XML 2.20 the main form supplies declarations through the descriptor's
+ExtendedConfigurationObject. The SQL writer compiles both the local layout
+and the supplied BaseForm. A sparse control can bind to an attribute
+declared only in the main form. The SQL prefetch test covers two stored
+rows with the same binding and no explicit interceptors.
+
+- With an embedded snapshot, the writer emits eleven envelope members.
+  FormBodyEnvelopeSchema accepts seven or ten. Both revisions therefore
+  require native compilation at the implicit handler check. Missing main
+  declarations fail there, even for unchanged sparse XML.
+- Without the snapshot, the ten-member row passes the handler check.
+  At a20dab8ee a missing declaration could pass through the range writer,
+  retaining the binding but omitting a requested BaseForm. This is a
+  pass to refusal when the native writer cannot resolve the path.
+- With main declarations available, either row can acquire the changed
+  BaseForm without changing the local binding. XML 2.21 and 2.22 use
+  local bindings and are outside this 2.20 test.
 
 ## Remaining range writes
 

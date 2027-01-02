@@ -3044,7 +3044,7 @@ fn native_form_attribute_use_always(
         }
         let resolved = data_paths
             .resolve(field)?
-            .ok_or_else(|| anyhow!("<UseAlways> names {field}, which the writer cannot place"))?;
+            .ok_or_else(|| anyhow!("UseAlways names {field}, which the writer cannot place"))?;
         let ranges = scan_braced_fields(&resolved, 0)?;
         let Some(tail) = ranges.get(2..) else {
             return Err(anyhow!(
@@ -3281,7 +3281,7 @@ fn native_form_attribute_save(
         }
         let resolved = data_paths
             .resolve(field)?
-            .ok_or_else(|| anyhow!("<Save> names {field}, which the writer cannot place"))?;
+            .ok_or_else(|| anyhow!("Save names {field}, which the writer cannot place"))?;
         // `{<count>,<segment>…}`, the attribute's own segment first.
         let ranges = scan_braced_fields(&resolved, 0)?;
         let Some(tail) = ranges.get(2..) else {
@@ -7386,7 +7386,7 @@ fn native_decoration_payload(
         return Err(anyhow!("<LabelDecoration> names a picture"));
     }
     let back_color = native_item_color(item.back_color.as_deref(), source)?
-        .ok_or_else(|| anyhow!("<LabelDecoration> names a background colour it cannot place"))?;
+        .ok_or_else(|| anyhow!("LabelDecoration names a background colour it cannot place"))?;
     native::format_label_decoration_payload(&native::NativeLabelDecorationPayload {
         hyperlink,
         horizontal_align,

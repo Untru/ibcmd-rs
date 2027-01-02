@@ -238,11 +238,10 @@ pub(super) fn verify_patch_stage(
     manifest: &SourceManifest,
     original: Option<&MetadataSourceContext>,
     rows: &[super::BulkStageRow<'_>],
-    changes: (&[String], &[String]),
-    stored_forms: HashSet<String>,
+    changes: (&[String], &[String], HashSet<String>),
 ) -> Result<StageVerification> {
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
-    let (removed, added) = changes;
+    let (removed, added, stored_forms) = changes;
     let added_forms = added
         .iter()
         .filter_map(|descriptor| descriptor.strip_suffix(".xml"))

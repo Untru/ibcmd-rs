@@ -4695,8 +4695,11 @@ fn stage_source_objects_patch(
                     &manifest,
                     original,
                     &staged,
-                    (&additions.deleted_names, &plan.added),
-                    stored_forms.into_inner().unwrap(),
+                    (
+                        &additions.deleted_names,
+                        &plan.added,
+                        stored_forms.into_inner().unwrap(),
+                    ),
                 )
             });
             match verified {
