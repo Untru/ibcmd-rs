@@ -171,10 +171,7 @@ fn a_context_on_a_held_tree_answers_with_the_trees_own_bytes_and_errors() {
     assert_eq!(format!("{error:#}"), expected.to_string());
 }
 
-#[test]
-fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes() -> Result<()> {
-    let fixture = Fixture::new();
-    let role = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+fn grid_additions() -> String {
     let mut additions = String::new();
     for (id, kind, mode) in [
         (5, "SearchString", "SearchStringRepresentation"),
@@ -191,6 +188,48 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
             id + 2
         ));
     }
+    additions
+}
+
+#[test]
+fn stored_table_events_follow_the_comparison_xml_version() -> Result<()> {
+    // As in the native form_events dumps, the table needs a data path.
+    // An unbound table keeps these UUIDs even in 2.21.
+    let selected = "147fd867-8f22-4463-939d-4b48c5860c89";
+    let hover = "c676f87f-6c33-4dba-aad8-0526726d1bcf";
+    let additions = grid_additions();
+    let xml = format!(
+        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.20">
+        <AutoCommandBar name="Bar" id="-1"/><ChildItems><Table name="Grid" id="1">
+        <DataPath>Rows</DataPath>
+        <ContextMenu name="Menu" id="2"/><AutoCommandBar name="Actions" id="3"/>
+        <ExtendedTooltip name="Tip" id="4"/>{additions}
+        <Events><Event name="{selected}">SelectRows</Event><Event name="{hover}">Hover</Event></Events>
+        </Table></ChildItems><Attributes><Attribute name="Rows" id="1">
+        <Type><v8:Type>v8:ValueTable</v8:Type></Type></Attribute></Attributes></Form>"#
+    );
+    let table =
+        ibcmd_form_writer::pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;
+    for modern in [false, true] {
+        let bytes = crate::mssql_dump::extract_import_form_xml(&table.blob, modern, false)?;
+        let exported = std::str::from_utf8(&bytes)?;
+        for (uuid, name, handler) in [
+            (selected, "OnSelectedRowsSetChange", "SelectRows"),
+            (hover, "OnHover", "Hover"),
+        ] {
+            let key = if modern { name } else { uuid };
+            let event = format!(r#"<Event name="{key}">{handler}</Event>"#);
+            assert!(exported.contains(&event), "missing {event} in {exported}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes() -> Result<()> {
+    let fixture = Fixture::new();
+    let role = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let additions = grid_additions();
     let role_form = |name: &str| {
         format!(
             r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
@@ -201,20 +240,6 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
         )
     };
     let xml = role_form(role);
-    let events = xml.replace(
-        "<ContextMenu name=\"Menu\"",
-        r#"<Events><Event name="OnHover">Hover</Event><Event name="OnSelectedRowsSetChange">SelectRows</Event></Events><ContextMenu name="Menu""#,
-    );
-    let table =
-        ibcmd_form_writer::pack_native_form_body_blob_through(events.as_bytes(), None, None, None)?;
-    let modern = crate::mssql_dump::extract_import_form_xml(&table.blob, true, false)?;
-    let modern = std::str::from_utf8(&modern)?;
-    for name in ["OnHover", "OnSelectedRowsSetChange"] {
-        assert!(
-            modern.contains(&format!(r#"<Event name="{name}""#)),
-            "{name}"
-        );
-    }
     let named = role_form("Role.Missing");
     fixture.write("CommonForms/Item/Ext/Form.xml", named.as_bytes());
     let descriptor = br#"<MetaDataObject version="2.20"><CommonForm uuid="bbbbbbbb-0000-4000-8000-000000000001"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
