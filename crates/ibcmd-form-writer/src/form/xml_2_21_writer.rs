@@ -29,8 +29,6 @@ pub(super) mod slots {
     //! Extensions to the paired-corpus facts for whole managed forms.
     //! The isolated scalar domains coincide on both builds. XML 2.22 also
     //! isolates two structured TextColor properties handled by the colour codec.
-    use std::borrow::Cow;
-
     use anyhow::{Result, bail};
     use ibcmd_schema::form_slots::{Build, Property};
 
@@ -62,18 +60,7 @@ pub(super) mod slots {
         Ok(None)
     }
 
-    // Merge insertion anchors without reordering any existing siblings. The
-    // native field header precedes the kind-specific options on all 20 kinds.
-    pub(crate) fn child_order(tag: &str) -> Option<Cow<'static, [&'static str]>> {
-        let base = ibcmd_format_schema::form_xml_order::child_order_2_21(tag);
-        let Some(properties) = Build::V854.controls().get(tag) else {
-            if tag == ibcmd_form_schema::measured_order::TOOLTIP {
-                return ibcmd_form_schema::measured_order::modern(tag, base, std::iter::empty());
-            }
-            return base;
-        };
-        ibcmd_form_schema::measured_order::modern(tag, base, properties.keys().map(String::as_str))
-    }
+    pub(crate) use ibcmd_xml::import_forms::modern_child_order as child_order;
 }
 
 pub const FIELD_TAGS: &[&str] = ibcmd_format_schema::form_v85_rules::FORM_FIELD_TAGS;

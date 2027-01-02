@@ -34,6 +34,7 @@ pub use handler_slots::{
 };
 mod spreadsheet_readback;
 mod structural_forms;
+mod table_bars;
 pub use adopted_form_command_sets::project_inherited_table_command_sets;
 pub use adopted_form_commands::{
     project_excluded_table_button_command_names, project_implicit_button_command_names,
@@ -47,6 +48,7 @@ pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{
     managed_form_load_equal, project_form_bound_write_events, project_form_structural_readback,
 };
+pub(crate) use table_bars::project_table_bars;
 
 /// Apply the matching main form's native adoption rules in compile order.
 /// The additional EDT rules apply only to a verified conversion stage.
@@ -386,6 +388,8 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
         && elements(root)
             .next()
             .is_some_and(|e| e.name().raw() == "Form");
+    let projected = project_table_bars(root);
+    let root = projected.as_ref().unwrap_or(root);
     let completed = normalized(
         root,
         root,

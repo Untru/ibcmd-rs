@@ -1662,6 +1662,30 @@ mod tests {
     }
 
     #[test]
+    fn form_readback_checks_nested_table_visibility_and_location() {
+        let path = "CommonForms/Example/Ext/Form.xml";
+        let same =
+            |a: &str, b: &str| edited_source_matches_export(path, a.as_bytes(), b.as_bytes());
+        for version in ["2.21", "2.22"] {
+            let form = |properties: &str| {
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"><ChildItems><GanttChartField name="Chart" id="1"><Table name="Grid" id="2">{properties}</Table></GanttChartField></ChildItems></Form>"#
+                )
+            };
+            let auto = form("<ShowCommandBar>auto</ShowCommandBar>");
+            let hidden = form("<ShowCommandBar>false</ShowCommandBar>");
+            let none = form(
+                "<CommandBarLocation>None</CommandBarLocation><ShowCommandBar>false</ShowCommandBar>",
+            );
+            assert!(same(&form(""), &auto));
+            assert!(same(&hidden, &none));
+            assert!(!same(&form(""), &none));
+            assert!(!same(&hidden, &auto));
+            assert!(!same(&auto, &form("")));
+        }
+    }
+
+    #[test]
     fn form_readback_accepts_only_measured_221_defaults() {
         let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.21">
             <AutoCommandBar name="Bar" id="-1"><ChildItems><Button name="Dismiss" id="9"><CommandName>Form.StandardCommand.Close</CommandName></Button></ChildItems></AutoCommandBar>

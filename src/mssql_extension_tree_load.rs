@@ -1871,6 +1871,41 @@ mod tests {
     }
 
     #[test]
+    fn extension_comparisons_check_the_source_table_bar() {
+        let scratch = Scratch::new("extension-table-bar");
+        let path = "CommonForms/F/Ext/Form.xml";
+        let files = Expected {
+            tree: &scratch.0,
+            active_export: &scratch.0,
+            prefixes: &[],
+            preserved_common_forms: BTreeMap::new(),
+            register_updates: BTreeMap::new(),
+        };
+        let form = |properties: &str| {
+            format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"><ChildItems><CalendarField name="Dates" id="1"><Table name="Grid" id="2">{properties}</Table></CalendarField></ChildItems></Form>"#
+            )
+        };
+        let check = |source: &str, output: &str, matches| {
+            let (a, b) = (source.as_bytes(), output.as_bytes());
+            assert_eq!(same_content(path, a, b), matches);
+            assert_eq!(
+                exported_form_matches(a, b, &files, path, &mut Vec::new()),
+                matches
+            );
+        };
+        let auto = form("<ShowCommandBar>auto</ShowCommandBar>");
+        let shown = form("<ShowCommandBar>true</ShowCommandBar>");
+        let top = form(
+            "<CommandBarLocation>Top</CommandBarLocation><ShowCommandBar>true</ShowCommandBar>",
+        );
+        check(&form(""), &auto, true);
+        check(&shown, &top, true);
+        check(&shown, &auto, false);
+        check(&form(""), &top, false);
+    }
+
+    #[test]
     fn only_submitted_forms_can_collapse_untyped_actions() -> Result<()> {
         let scratch = Scratch::new("unselected-handlers");
         let root = &scratch.0;

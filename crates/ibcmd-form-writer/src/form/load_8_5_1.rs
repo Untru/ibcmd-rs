@@ -630,9 +630,9 @@ fn project_form(
         {
             bail!("RepresentableDocumentField requires XML 2.22, 8.5 storage and an item id");
         }
-        if !el
+        if el
             .parent
-            .is_some_and(|p| edits.elements[p].tag == Field::CHILD_ITEMS)
+            .is_none_or(|p| edits.elements[p].tag != Field::CHILD_ITEMS)
         {
             bail!("unsupported RepresentableDocumentField parent");
         }

@@ -373,6 +373,13 @@ impl TableCommandBar {
     pub const SET_SLOT: usize = 11;
     pub const VALUE_SLOT: usize = 12;
 
+    pub fn shown_xml(&self) -> Option<&'static str> {
+        let pair = format!("{}|{}", u8::from(self.set), self.value);
+        form_schema::TABLE_SHOW_COMMAND_BAR_VALUES
+            .from_brace(&pair)?
+            .xml
+    }
+
     pub fn from_xml(
         parent: Option<&str>,
         location: Option<&str>,

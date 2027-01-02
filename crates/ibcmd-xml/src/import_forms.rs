@@ -6,6 +6,20 @@ use ibcmd_core::source_policy::SourceOperationPolicy;
 use crate::source_defaults::DroppedHandler;
 use crate::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter};
 
+// Merge insertion anchors without reordering any existing siblings. The
+// native field header precedes the kind-specific options on all 20 kinds.
+pub fn modern_child_order(tag: &str) -> Option<std::borrow::Cow<'static, [&'static str]>> {
+    use ibcmd_schema::form_slots::Build;
+    let base = ibcmd_form_schema::child_order_2_21(tag);
+    let Some(properties) = Build::V854.controls().get(tag) else {
+        if tag == ibcmd_form_schema::measured_order::TOOLTIP {
+            return ibcmd_form_schema::measured_order::modern(tag, base, std::iter::empty());
+        }
+        return base;
+    };
+    ibcmd_form_schema::measured_order::modern(tag, base, properties.keys().map(String::as_str))
+}
+
 #[derive(Clone, Copy)]
 pub enum ImportDocument {
     Form,
@@ -312,11 +326,12 @@ pub fn normalize_with_handler_losses(
             }
         }
     };
-    if !changed {
+    let bars = crate::source_defaults::project_table_bars(&output);
+    if !changed && bars.is_none() {
         return None;
     }
     XmlWriter::to_vec_with_policy(
-        &document.with_root(output),
+        &document.with_root(bars.unwrap_or(output)),
         LexicalPolicy::Preserve,
         SourceOperationPolicy::Source,
     )

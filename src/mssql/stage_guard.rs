@@ -2550,6 +2550,27 @@ mod tests {
     }
 
     #[test]
+    fn fresh_form_import_checks_the_derived_table_bar_in_both_guards() {
+        const PATH: &str = "CommonForms/Test/Ext/Form.xml";
+        let form = |show: &str| {
+            xml(&format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"><ChildItems><GanttChartField name="Chart" id="1"><Table name="Grid" id="2"><CommandBarLocation>Bottom</CommandBarLocation><DataPath>Rows</DataPath>{show}<ContextMenu name="Menu" id="3"/></Table></GanttChartField></ChildItems></Form>"#
+            ))
+        };
+        let source = form("");
+        for (value, matches) in [("true", true), ("false", false), ("auto", false)] {
+            let state = form(&format!("<ShowCommandBar>{value}</ShowCommandBar>"));
+            let (_root, comparer) = comparer(&[(PATH, &source)], &[]);
+            produce(&comparer, PATH, &state);
+            assert_eq!(comparer.finish().unwrap().differences.is_empty(), matches);
+            assert_eq!(
+                strict_import_content_equal(PATH, &state, &source, &mut None),
+                matches
+            );
+        }
+    }
+
+    #[test]
     fn managed_form_slots_only_project_the_source_and_report_each_loss_once() {
         const PATH: &str = "CommonForms/Test/Ext/Form.xml";
         let form = |actions: &str, events: &str| {

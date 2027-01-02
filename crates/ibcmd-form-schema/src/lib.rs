@@ -149,8 +149,10 @@ pub fn is_empty_form_data_path(path: &str) -> bool {
 pub use ibcmd_format_schema::form::{
     FormRootChildItemsTitleLocationSchema, FormRootV85AppendedRole, FormRootV85TrailerMember,
     FormRootV85TrailerSchema, FormTableHierarchyPanelLocationSchema,
-    FormTableMarkRequiredCompleteSchema,
+    FormTableMarkRequiredCompleteSchema, is_form_child_item_xml_tag,
 };
+pub use ibcmd_format_schema::form_v85_rules::TableCommandBar;
+pub use ibcmd_format_schema::form_xml_order::child_order_2_21;
 
 /// Selection's boolean Use member in a settings-composer binding. Both
 /// public deep-binding native records store this member after Settings/Selection.
