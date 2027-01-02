@@ -1257,6 +1257,33 @@ fn a_service_name_does_not_excuse_a_malformed_deletion_list() {
 }
 
 #[test]
+fn identical_update_repairs_missing_fileless_help_in_an_old_inventory() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("empty.cf");
+    let tree = temp.0.join("tree");
+    let id = format!("{GROUP}.3");
+    fs::write(
+        &input,
+        root_body_archive(&id, "\u{feff}{5,0,0}", NEXT_VERSION),
+    )
+    .unwrap();
+    indexed(&input, &tree, "2.20");
+    assert!(!tree.join("Ext/Help.xml").exists());
+    let path = tree.join("ConfigDumpInfo.xml");
+    let original = fs::read(&path).unwrap();
+    let mut info = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&original).unwrap();
+    assert!(info.entries.iter().any(|entry| entry.id == id));
+    info.entries.retain(|entry| entry.id != id);
+    fs::write(&path, info.to_native_bytes().unwrap()).unwrap();
+
+    let report = success(run(&input, &tree, "2.20", &["--update"]));
+    assert_eq!(report["update"]["mode"], "full");
+    assert_eq!(fs::read(path).unwrap(), original);
+    let again = success(run(&input, &tree, "2.20", &["--update"]));
+    assert_eq!(again["update"]["mode"], "unchanged");
+}
+
+#[test]
 fn update_refreshes_the_inventory_when_only_the_count_changed() {
     let temp = TempDirectory::new();
     let tree = temp.0.join("tree");

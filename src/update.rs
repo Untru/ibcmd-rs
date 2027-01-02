@@ -191,11 +191,15 @@ fn inventory_covers_outputs(tree: &Path, index: &index::TreeIndex, identical: bo
         }
         listed.insert(entry.id);
     }
-    index.keys().iter().all(|(path, id)| {
-        let owner = id.split_once('.').map_or(id.as_str(), |(base, _)| base);
+    let keys = index.keys();
+    let root = keys.get("Configuration.xml").map(String::as_str);
+    // Fileless parts such as emptied help have only a version record.
+    // Supplier archives are intentionally absent from the inventory.
+    keys.values().chain(index.versions.keys()).all(|id| {
+        let (owner, suffix) = id.split_once('.').unwrap_or((id.as_str(), ""));
         !ibcmd_1c_text::is_uuid_like_ascii(owner.as_bytes())
-            || (path.starts_with("Ext/ParentConfigurations/") && path.ends_with(".cf"))
             || listed.contains(id)
+            || (Some(owner) == root && uuid::Uuid::parse_str(suffix).is_ok())
     })
 }
 
