@@ -414,6 +414,8 @@ pub struct MetadataSourceContext {
     /// ERP УХ's stage re-read metadata XMLs 150 000 times, about 20 ms each.
     preloaded: PreloadedSourceFiles,
     preloaded_only: bool,
+    descriptor_failures: Arc<HashMap<PathBuf, String>>,
+    failed_read: Arc<std::sync::OnceLock<String>>,
     /// Explicit operation-local original census, never a path-cache fallback.
     original_source: Option<Arc<dyn OriginalSourceTree>>,
     /// Shared by descriptor compilers for this input snapshot, never by path.
@@ -468,6 +470,8 @@ impl MetadataSourceContext {
             moxel_object_refs: Arc::new(std::sync::OnceLock::new()),
             preloaded: PreloadedSourceFiles::default(),
             preloaded_only: false,
+            descriptor_failures: Arc::default(),
+            failed_read: Arc::default(),
             original_source: None,
             tree_layout_8_5_1: Arc::default(),
             descriptor_context_cache: Arc::new(std::sync::OnceLock::new()),
@@ -646,6 +650,19 @@ impl MetadataSourceContext {
         source
     }
 
+    /// Install before the first container lookup. An optional resolver may
+    /// swallow the I/O error, so retain it through the end of the operation.
+    pub fn record_descriptor_failures(&mut self, failures: HashMap<PathBuf, String>) {
+        self.descriptor_failures = Arc::new(failures);
+    }
+
+    pub fn check_descriptor_reads(&self) -> Result<()> {
+        if let Some(reason) = self.failed_read.get() {
+            return Err(anyhow!("{reason}"));
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn with_original_source(source: Arc<dyn OriginalSourceTree>) -> Self {
         Self {
@@ -683,6 +700,12 @@ impl MetadataSourceContext {
                 .read_original_path(path)
                 .map(SourceBytes::Shared)
                 .map_err(|error| std::io::Error::other(error.to_string()));
+        }
+        if self.preloaded_only
+            && let Some(reason) = self.descriptor_failures.get(path)
+        {
+            self.failed_read.get_or_init(|| reason.clone());
+            return Err(std::io::Error::other(reason.clone()));
         }
         match self.preloaded.0.get(path) {
             Some(bytes) => Ok(SourceBytes::Shared(bytes.clone())),
@@ -7613,6 +7636,32 @@ pub fn xml_attr_value(event: &BytesStart<'_>, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{deflate_raw, inflate_raw};
+
+    #[test]
+    fn a_failed_descriptor_read_survives_an_optional_lookup() -> anyhow::Result<()> {
+        use std::{collections::HashMap, path::PathBuf, sync::Arc};
+
+        let root = PathBuf::from("overlay");
+        let path = root.join("Catalogs/Probe.xml");
+        let mut source = super::MetadataSourceContext::from_container(
+            root.clone(),
+            HashMap::from([(path.clone(), Arc::new(Vec::new()))]),
+        );
+        source.record_descriptor_failures(HashMap::from([(
+            path,
+            "descriptor probe-id: invalid field".to_owned(),
+        )]));
+        assert!(
+            source
+                .read_source(&root.join("Catalogs/Other.xml"))
+                .is_err()
+        );
+        source.check_descriptor_reads()?;
+        assert!(source.configuration_object("Catalog.Probe").is_none());
+        let refusal = source.check_descriptor_reads().unwrap_err().to_string();
+        assert!(refusal.contains("probe-id") && refusal.contains("invalid field"));
+        Ok(())
+    }
 
     #[test]
     fn container_source_reads_items_and_styles_without_host_fallback() -> anyhow::Result<()> {

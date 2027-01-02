@@ -366,7 +366,28 @@ impl Batch<'_> {
         let descriptor = descriptors
             .get(&id)
             .with_context(|| format!("missing Configuration descriptor {id}"))?;
-        let (shape, v79) = stored_shape_and_v79(&parse_row(&inflate_raw_deflate(descriptor)?)?)
+        let plain = inflate_raw_deflate(descriptor)?;
+        if extension {
+            use ibcmd_format_schema::configuration as cfg;
+            let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
+            let fields = refs::configuration_root_fields(text)
+                .with_context(|| format!("cannot identify CFE Configuration layout {id}"))?;
+            let tag = fields.first().context("empty CFE Configuration")?.trim();
+            let revision = [cfg::BASE.revision, cfg::V76, cfg::V79]
+                .into_iter()
+                .find(|rev| rev.revision_tag == tag && rev.arity == fields.len())
+                .with_context(|| format!("unknown CFE Configuration layout {id}"))?;
+            return Ok(if revision.revision_tag == cfg::V79.revision_tag {
+                Version::V2_22
+            } else if revision.revision_tag == cfg::V76.revision_tag
+                || ConfigurationShape::for_compatibility(compatibility) == ConfigurationShape::V76
+            {
+                Version::V2_21
+            } else {
+                Version::V2_20
+            });
+        }
+        let (shape, v79) = stored_shape_and_v79(&parse_row(&plain)?)
             .with_context(|| format!("cannot identify Configuration layout {id}"))?;
         Ok(if v79 {
             Version::V2_22
@@ -445,24 +466,24 @@ impl Batch<'_> {
         }
         // Only changed forms need the inverse name lookup. Share one
         // preloaded tree across all changed rows and their Items directories.
+        let mut failures = HashMap::new();
         if edited {
-            parallel::install(|| {
+            let results = parallel::install(|| {
                 rows.par_iter()
                     .filter(|row| !self.requests.contains_key(row.file_name.as_str()))
-                    .try_for_each(|row| {
-                        dump_table_row(context, row).map(drop).with_context(|| {
-                            format!(
-                                "cannot preload descriptor or predefined data {}",
-                                row.file_name
-                            )
-                        })
-                    })
+                    .filter(|row| !context.orphans.contains_row(&row.file_name))
+                    .map(|row| preload(context, row))
+                    .collect::<Result<Vec<_>>>()
             })??;
+            for (path, reason) in results.into_iter().flatten() {
+                failures.insert(path, reason);
+            }
         }
-        let source = MetadataSourceContext::from_container(
+        let mut source = MetadataSourceContext::from_container(
             context.output_dir.to_owned(),
             self.files.take()?,
         );
+        source.record_descriptor_failures(failures);
         for (&name, &xml) in &self.requests {
             let (path, original, stored, requested) =
                 originals.remove(name).context("missing stored Form.xml")?;
@@ -501,12 +522,58 @@ impl Batch<'_> {
                     Ok(actual)
                 },
             );
+            source
+                .check_descriptor_reads()
+                .with_context(|| failure_context(name))?;
             let packed = result.with_context(|| failure_context(name))?;
             self.result.warnings.extend(warnings);
             self.result.rows.insert(name.to_owned(), packed.blob);
         }
         Ok(())
     }
+}
+
+fn preload(context: &DumpRowContext<'_>, row: &ConfigRow) -> Result<Option<(PathBuf, String)>> {
+    let id = row.file_name.as_str();
+    let dumped = dump_table_row(context, row)
+        .with_context(|| format!("cannot preload descriptor or predefined data {id}"))?;
+    // Body rows are also probed as metadata. A predefined list is an asset,
+    // so its negative descriptor probe is expected.
+    if !is_uuid_like_ascii(id.as_bytes()) {
+        return Ok(None);
+    }
+    let Some(reason) = dumped.model_fallback.or_else(|| {
+        dumped.metadata_xml_diagnostic.map(|d| {
+            format!(
+                "{}: {} {} ({})",
+                d.code, d.family, d.parser_stage, d.structural_signature
+            )
+        })
+    }) else {
+        return Ok(None);
+    };
+    let row = context.metadata_texts_by_file_name.get(id);
+    let header = row.and_then(|row| row.header.as_ref());
+    let path = context
+        .model_export
+        .and_then(|model| model.validation_path(id, header))
+        .or_else(|| {
+            context
+                .form_refs
+                .get(id)
+                .map(|form| form.relative_path.clone())
+        })
+        .or_else(|| {
+            let folder = row?.folder?;
+            Some(PathBuf::from(folder).join(format!("{}.xml", header?.name)))
+        });
+    let message = format!("cannot export descriptor {id}: {reason}");
+    let Some(path) = path else {
+        // With no trustworthy path a failed declaration cannot be isolated
+        // from an optional lookup that uses the incomplete descriptor set.
+        bail!("{message}");
+    };
+    Ok(Some((context.output_dir.join(path), message)))
 }
 
 // Only report a stored value if it differs from both the 2.20 view and

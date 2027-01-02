@@ -527,3 +527,47 @@ fn same_batch_role_rename_is_visible_to_the_form_writer() {
         &fs::read(after.join(FORM)).unwrap()
     ));
 }
+
+#[test]
+fn a_detached_descriptor_cannot_claim_the_live_form_path() {
+    let dir = common::Scratch::new("overlay-orphan");
+    let src = dir.join("src");
+    let fresh = dir.join("fresh.cf");
+    let stored = dir.join("stored.cf");
+    let export_dir = dir.join("before");
+    let out = dir.join("out.cf");
+    tree(&src, "2.20", "Version8_3_27");
+    bootstrap(&src, &fresh, "8.3.27");
+    export(&fresh, &export_dir, "8.3.27");
+    let archive = decode(&fs::read(&fresh).unwrap(), "add orphan");
+    let mut entries = archive
+        .image()
+        .entries()
+        .iter()
+        .map(|entry| {
+            Format15Element::named(
+                entry.logical_key().as_str(),
+                Some(entry.packed_payload().to_vec()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let live = KEY.trim_end_matches(".0");
+    let stale = OTHER.trim_end_matches(".0");
+    let descriptor = std::str::from_utf8(archive.entry(live).unwrap().unpacked_payload()).unwrap();
+    assert!(descriptor.contains(live));
+    entries.push(Format15Element::named(
+        stale,
+        Some(deflate(descriptor.replace(live, stale).as_bytes())),
+    ));
+    fs::write(
+        &stored,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    let file = export_dir.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    fs::write(&file, xml.replace("BeforeTitle", "LiveTitle")).unwrap();
+    success(overlay(&stored, &out, &file, KEY, "8.3.27"));
+    assert!(layout(&out, KEY).contains("LiveTitle"));
+    assert_eq!(body(&out, stale), body(&stored, stale));
+}

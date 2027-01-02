@@ -4575,12 +4575,31 @@ fn prepare_dump_rows(
     });
     // Detached entries can be a subset. A standalone extension has its own
     // manifest and runs with the extension context active.
-    let detached = matches!(source, SourceOrigin::Standalone) && active_extension.is_none();
+    // Overlay selects bodies but has the complete descriptor inventory.
+    let detached = overlay.is_none()
+        && matches!(source, SourceOrigin::Standalone)
+        && active_extension.is_none();
     let mut orphans = OrphanDescriptors::from_plan(
         model_plan.as_ref().filter(|_| !detached),
         metadata_texts,
         eds_export.as_ref(),
     );
+    // Some field and type indexes read the text slice directly. Give them
+    // the same proven owners as the source-path and descriptor readers.
+    let live_texts;
+    let metadata_texts = if overlay.is_some() && !orphans.unclaimed.is_empty() {
+        if let Some(reason) = &orphans.uncertainty {
+            bail!("cannot determine descriptor ownership: {reason}");
+        }
+        live_texts = metadata_texts
+            .iter()
+            .filter(|row| !orphans.contains_row(&row.file_name))
+            .cloned()
+            .collect::<Vec<_>>();
+        &live_texts
+    } else {
+        metadata_texts
+    };
     let inputs = model_plan
         .as_ref()
         .map_or(&descriptor_inputs, |plan| &plan.inputs);
@@ -5236,7 +5255,8 @@ fn prepare_dump_rows(
         orphans: &orphans,
         asset_names: &asset_names,
         output: &output,
-        fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
+        fail_on_model_fallback: overlay.is_some()
+            || (model_export.is_some() && model_export::fail_on_fallback()),
         model_export: model_export.as_ref(),
         eds_export: eds_export.as_ref(),
         output_dir,
