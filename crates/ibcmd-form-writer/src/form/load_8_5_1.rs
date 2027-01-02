@@ -579,7 +579,7 @@ fn form_error(items_root: Option<&Path>, error: anyhow::Error) -> anyhow::Error 
         // The import path distinguishes a missing service from a stored
         // root that would lose state by downcasting the original error.
         Some(name)
-            if error.is::<crate::MissingFormService>()
+            if crate::permits_stored_form_import_patch(&error)
                 || error.is::<crate::StoredFormRootAdmissionError>() =>
         {
             error.context(format!("8.5 Form.xml {name}"))
@@ -3103,6 +3103,22 @@ mod tests {
             "count",
         ] {
             assert!(message.contains(part), "{message}");
+        }
+    }
+
+    #[test]
+    fn form_context_preserves_missing_input_but_never_allows_damaged_metadata() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::NotFound, ErrorKind::InvalidData] {
+            let error = form_error(
+                Some(Path::new("Item/Ext/Form/Items")),
+                std::io::Error::new(kind, "Role.Reader").into(),
+            );
+            assert_eq!(
+                crate::permits_stored_form_import_patch(&error),
+                kind == ErrorKind::NotFound
+            );
+            assert!(format!("{error:#}").contains("Role.Reader"));
         }
     }
 
