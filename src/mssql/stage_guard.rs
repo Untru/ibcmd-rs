@@ -925,6 +925,19 @@ impl FileSink for TreeComparer {
         }
         let mut warning = None;
         let mut compare = |source: &[u8]| {
+            // The indexed comparison below is for diagnostics. It can erase
+            // scalar whitespace or collapse elements in different namespaces.
+            if self.partial_inputs.is_some() {
+                if strict_import_content_equal(&relative, bytes, source, &mut warning)
+                    || (relative.ends_with("/Ext/Template.xml")
+                        && ibcmd_xml::dcs_template_source_equivalent(source, bytes))
+                {
+                    return None;
+                }
+                return Some(Difference::Changed {
+                    leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
+                });
+            }
             let generated = if relative.ends_with("/Ext/Form.xml")
                 && match &self.comparison {
                     Comparison::BaseFree | Comparison::FreshImport | Comparison::Retained(_) => {

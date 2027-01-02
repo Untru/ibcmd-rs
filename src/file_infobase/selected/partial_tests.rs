@@ -515,6 +515,36 @@ fn partial_guard_rejects_an_unrequested_loss_even_outside_the_selected_owner() -
 }
 
 #[test]
+fn partial_guard_preserves_requested_scalar_whitespace() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let mut files = partial::export_before(&before, InfobaseConfigSourceVersion::V2_20)?;
+    let xml = std::str::from_utf8(&files[FORM])?;
+    let changed = xml.replace("Corpus list probe FE3", " Corpus list probe FE3 ");
+    assert_ne!(xml, changed);
+    let requested = BTreeMap::from([(FORM.to_owned(), Arc::new(changed.into_bytes()))]);
+    files.extend(requested.clone());
+    let error = crate::mssql::verify_staged_state(
+        &crate::mssql::GuardRequest {
+            original: None,
+            kind: crate::mssql::StageKind::SparsePatch,
+            source_root: &root,
+            tree: crate::mssql::TreeFiles::Partial(&files, &requested),
+            added_forms: &[],
+            removed: &[],
+            path_prefix: &[],
+            source_version: Some(InfobaseConfigSourceVersion::V2_20),
+        },
+        crate::mssql_dump::StateBase::Memory(&before),
+        &[],
+    )
+    .err()
+    .context("the guard accepted a different title")?;
+    assert!(error.to_string().contains(FORM), "{error:#}");
+    Ok(())
+}
+
+#[test]
 fn partial_help_warns_for_a_missing_attachment_directory_only_on_the_rebuilt_row() -> Result<()> {
     let root = fixture()?;
     let folder = "Catalogs/CorpusList/Forms/ListForm/Ext/Help";
