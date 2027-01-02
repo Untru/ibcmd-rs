@@ -680,6 +680,58 @@ fn sparse_list_uses_published_fields_and_configuration() -> Result<()> {
 }
 
 #[test]
+fn partial_list_reads_common_fields_from_the_same_snapshot_as_the_catalog() -> Result<()> {
+    let root = fixture()?;
+    let published = compile(&root)?;
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let mut files = partial::export_before(&published, version)?;
+    let attr = "CommonAttributes/Region.xml";
+    let config = std::str::from_utf8(&files["Configuration.xml"])?.replace(
+        "</ChildObjects>",
+        "<CommonAttribute>Region</CommonAttribute></ChildObjects>",
+    );
+    files.insert("Configuration.xml".into(), Arc::new(config.into_bytes()));
+    let xml = r#"<MetaDataObject xmlns:xr="http://v8.1c.ru/8.3/xcf/readable"><CommonAttribute>
+<Properties><Name>Region</Name><AutoUse>DontUse</AutoUse><DataSeparation>DontUse</DataSeparation>
+<SeparatedDataUse>Independently</SeparatedDataUse><Content><xr:Item><xr:Metadata>Catalog.CorpusList</xr:Metadata>
+<xr:Use>Use</xr:Use></xr:Item></Content></Properties></CommonAttribute></MetaDataObject>"#;
+    files.insert(attr.into(), Arc::new(xml.as_bytes().to_vec()));
+    let sparse = TestScratch::new("partial-common-field");
+    fs::create_dir_all(sparse.join(FORM).parent().unwrap())?;
+    fs::write(sparse.join(FORM), files[FORM].as_slice())?;
+    let held = Arc::new(HeldSourceRoot::open_compiler_operation(&sparse)?);
+    let source = SelectedSource {
+        selection: select_native_file(held.canonical_root(), &[FORM.to_owned()], true)?,
+        held,
+        version,
+        partial: true,
+    };
+    let build = |files: &Rows| -> Result<Vec<u8>> {
+        let context = snapshot::context(
+            &source,
+            files,
+            &BTreeSet::new(),
+            crate::platform::FormLayout::V8_3,
+        )?;
+        Ok(crate::module_blob::pack_native_form_body_blob(
+            &files[FORM],
+            None,
+            Some(&context),
+            None,
+        )?
+        .blob)
+    };
+    let _with_field = build(&files)?;
+    files.remove(attr);
+    let error = build(&files).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Catalog.CorpusList"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
 fn partial_85_form_preserves_module_and_resolves_its_owner_without_descriptors() -> Result<()> {
     let root = fixture()?;
     let before = compile(&root)?;
@@ -1048,9 +1100,7 @@ fn partial_schema_requires_stored_type_and_style_ids() -> Result<()> {
         &root,
         SCHEMA,
         &schema[start..end],
-        r#"<valueType>
-                <v8:Type xmlns:d4p1="http://v8.1c.ru/8.1/data/enterprise/current-config">d4p1:CatalogRef.CorpusList</v8:Type>
-            "#,
+        "<valueType>\r\n\t\t\t\t<v8:Type xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d4p1:CatalogRef.CorpusList</v8:Type>\r\n\t\t\t",
     )?;
     edit(&root, SCHEMA, "web:Red", "style:CorpusAccent")?;
     let id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
@@ -1063,6 +1113,19 @@ fn partial_schema_requires_stored_type_and_style_ids() -> Result<()> {
     let body = String::from_utf8_lossy(&plain);
     assert!(body.contains("7d8f923c-dc24-4959-840a-6251eafb4fd4"));
     assert!(body.contains("0:4a9d8536-ff59-4a90-a1cf-646d241dc53c"));
+    edit(
+        &root,
+        style,
+        "4a9d8536-ff59-4a90-a1cf-646d241dc53c",
+        "ea3fe42c-b341-4295-a51a-ef152adab596",
+    )?;
+    edit(
+        &root,
+        "Catalogs/CorpusList.xml",
+        "7d8f923c-dc24-4959-840a-6251eafb4fd4",
+        "1f830156-053f-4cd4-bf08-7f754513dc98",
+    )?;
+    assert_eq!(partial(&root, &[SCHEMA], &before)?[&key], complete[&key]);
     let no_style = copy_except(&root, style)?;
     let sparse = copy_except(&no_style, "Catalogs/CorpusList.xml")?;
     assert_eq!(partial(&sparse, &[SCHEMA], &before)?[&key], complete[&key]);
