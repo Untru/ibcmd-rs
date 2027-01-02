@@ -642,6 +642,7 @@ impl LoadReport {
                 theirs,
                 projected.as_deref().unwrap_or(mine),
                 package_root,
+                ibcmd_xml::form_readback_differences,
             )
         } else {
             ibcmd_form_writer::form_readback_differences(mine, theirs)

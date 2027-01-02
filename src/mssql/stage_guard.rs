@@ -995,12 +995,26 @@ impl FileSink for TreeComparer {
             if let Comparison::Patch { stored, .. } = &self.comparison
                 && stored.contains_key(&relative)
             {
-                // Indexed paths lose the order of siblings with different tags.
-                if strict_import_content_equal(&relative, bytes, source, &mut warning) {
+                // Use the same list and property rules before and after native rewrites.
+                if ibcmd_xml::stored_form_equal(bytes, source)
+                    || import_xml_matches(
+                        &relative,
+                        bytes,
+                        source,
+                        &mut warning,
+                        ibcmd_xml::stored_form_equal,
+                    )
+                {
                     return None;
                 }
                 return Some(Difference::Changed {
-                    leaves: stored_form_details(&relative, bytes, source, None),
+                    leaves: stored_form_details(
+                        &relative,
+                        bytes,
+                        source,
+                        None,
+                        ibcmd_xml::stored_form_differences,
+                    ),
                 });
             }
             // The patch comparison may omit an empty-language section synonym.
@@ -1175,6 +1189,22 @@ pub(crate) fn projected_form_matches(
     source: &[u8],
     warning: &mut Option<String>,
 ) -> bool {
+    projected_form_matches_with(
+        relative,
+        state,
+        source,
+        warning,
+        ibcmd_xml::equal_ignoring_source_formatting,
+    )
+}
+
+fn projected_form_matches_with(
+    relative: &str,
+    state: &[u8],
+    source: &[u8],
+    warning: &mut Option<String>,
+    matches: fn(&[u8], &[u8]) -> bool,
+) -> bool {
     let mut parts = relative.rsplit(['/', '\\']);
     if !parts
         .next()
@@ -1191,11 +1221,9 @@ pub(crate) fn projected_form_matches(
     else {
         return false;
     };
-    if !ibcmd_xml::equal_ignoring_source_formatting(state, &projection.xml) {
+    if !matches(state, &projection.xml) {
         let normalized = normalize_import_xml(relative, &projection.xml, None);
-        if matches!(normalized, std::borrow::Cow::Borrowed(_))
-            || !ibcmd_xml::equal_ignoring_source_formatting(state, &normalized)
-        {
+        if matches!(normalized, std::borrow::Cow::Borrowed(_)) || !matches(state, &normalized) {
             return false;
         }
     }
@@ -1208,6 +1236,7 @@ pub(crate) fn stored_form_details(
     state: &[u8],
     source: &[u8],
     package_root: Option<&Path>,
+    differences: fn(&[u8], &[u8]) -> Result<Vec<String>, ibcmd_xml::XmlError>,
 ) -> Vec<String> {
     let projected = match package_root {
         Some(root) => {
@@ -1218,8 +1247,7 @@ pub(crate) fn stored_form_details(
     let request = projected.as_ref().map_or(source, |p| p.xml.as_slice());
     let normalized = normalize_import_xml(relative, request, None);
     // Keep scalar whitespace as the strict node comparison sees it.
-    ibcmd_xml::form_readback_differences(&normalized, state)
-        .unwrap_or_else(|error| vec![format!("Form.xml: {error}")])
+    differences(&normalized, state).unwrap_or_else(|error| vec![format!("Form.xml: {error}")])
 }
 
 fn compare_import_content(
@@ -1304,12 +1332,28 @@ fn strict_content_equal(
         let normalized = normalize_native_import_tree_xml(relative, tree);
         return ibcmd_xml::equal_ignoring_source_formatting(state, &normalized);
     };
-    if projected_form_matches(relative, state, tree, out) {
+    import_xml_matches(
+        relative,
+        state,
+        tree,
+        out,
+        ibcmd_xml::equal_ignoring_source_formatting,
+    )
+}
+
+fn import_xml_matches(
+    relative: &str,
+    state: &[u8],
+    tree: &[u8],
+    out: &mut Option<String>,
+    matches: fn(&[u8], &[u8]) -> bool,
+) -> bool {
+    if projected_form_matches_with(relative, state, tree, out, matches) {
         return true;
     }
     let mut losses = Vec::new();
     let normalized = normalize_import_xml(relative, tree, Some(&mut losses));
-    let equal = ibcmd_xml::equal_ignoring_source_formatting(state, &normalized);
+    let equal = matches(state, &normalized);
     if equal {
         *out = handler_warning(relative, &losses);
     }
@@ -2159,9 +2203,94 @@ mod tests {
         comparer.accept(&path, bytes).unwrap();
     }
 
+    fn compare_stored_form(source: &str, back: &str) -> Result<Compared> {
+        let path = "CommonForms/Item/Ext/Form.xml";
+        let (_root, mut target) = comparer(&[(path, source.as_bytes())], &[]);
+        target.comparison = Comparison::Patch {
+            added: HashSet::new(),
+            stored: Arc::new([(path.to_owned(), "missing input".to_owned())].into()),
+        };
+        produce(&target, path, back.as_bytes());
+        target.finish()
+    }
+
+    #[test]
+    fn stored_form_query_normalizes_physical_crlf_only() -> Result<()> {
+        let source = "<Form version='2.20'><Attributes><Attribute name='Rows' id='1'><Settings><QueryText>A\r\nB</QueryText><DynamicDataRead>true</DynamicDataRead></Settings></Attribute></Attributes></Form>";
+        let back = source.replace("\r\n", "\n");
+        for (a, b) in [(source, back.as_str()), (back.as_str(), source)] {
+            assert!(compare_stored_form(a, b)?.differences.is_empty());
+        }
+        let changed = compare_stored_form(source, &back.replace("true", "false"))?;
+        let Difference::Changed { leaves } = &changed.differences[0].difference else {
+            anyhow::bail!("changed setting must be refused");
+        };
+        assert_eq!(leaves.len(), 1, "{leaves:?}");
+        assert!(leaves[0].ends_with("/DynamicDataRead"));
+        for other in ["&#13;", "&#13;\n", "\n "] {
+            let changed = compare_stored_form(&source.replace("\r\n", other), &back)?;
+            let Difference::Changed { leaves } = &changed.differences[0].difference else {
+                anyhow::bail!("changed query must be refused");
+            };
+            assert!(leaves.iter().any(|leaf| leaf.ends_with("/QueryText")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_form_compares_properties_by_name_and_keeps_every_occurrence() -> Result<()> {
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+            <ChildItems><Table name="Rows" id="1"><ChildItems><InputField name="Cell" id="2">
+            <Title>value</Title><ReadOnly>true</ReadOnly>
+            </InputField></ChildItems></Table></ChildItems></Form>"#;
+        let back = source.replace(
+            "<Title>value</Title><ReadOnly>true</ReadOnly>",
+            "<ReadOnly>true</ReadOnly><Title>value</Title>",
+        );
+        assert!(compare_stored_form(source, &back)?.differences.is_empty());
+        let duplicate = source.replace("</Title>", "</Title><Title>value</Title>");
+        assert_eq!(compare_stored_form(&duplicate, &back)?.differences.len(), 1);
+        let changed = compare_stored_form(source, &back.replace("value", "other"))?;
+        let Difference::Changed { leaves } = &changed.differences[0].difference else {
+            anyhow::bail!("changed title must be refused");
+        };
+        assert_eq!(leaves.len(), 1, "{leaves:?}");
+        assert!(leaves[0].ends_with("/Title"));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_form_preserves_list_order_and_per_tag_indices() -> Result<()> {
+        for (parent, first, second) in [
+            ("ChildItems", "<InputField name='A'/>", "<Button name='B'/>"),
+            (
+                "Attributes",
+                "<Attribute name='A'/>",
+                "<Attribute name='B'/>",
+            ),
+            ("Commands", "<Command name='A'/>", "<Command name='B'/>"),
+            (
+                "Columns",
+                "<Column name='A'/>",
+                "<AdditionalColumns table='B'/>",
+            ),
+            ("ChoiceList", "<Item>A</Item>", "<Item>B</Item>"),
+            ("Unknown", "<Value>A</Value>", "<Value>B</Value>"),
+        ] {
+            let form = |a: &str, b: &str| {
+                format!("<Form version='2.20'><{parent}>{a}{b}</{parent}></Form>")
+            };
+            let lost = compare_stored_form(&form(first, second), &form(second, first))?;
+            assert_eq!(lost.differences.len(), 1, "{parent}");
+        }
+        let a = "<Form><Unknown><X>1</X><Y/><X>2</X></Unknown></Form>";
+        let b = "<Form><Unknown><Y/><X>1</X><X>2</X></Unknown></Form>";
+        assert!(compare_stored_form(a, b)?.differences.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn stored_forms_accept_native_rewrites_and_list_only_remaining_losses() -> Result<()> {
-        let path = "CommonForms/Item/Ext/Form.xml";
         let field = r#"<InputField name="Editor" id="2"/>"#;
         let source = format!(
             r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Events><Event name="OnOpen">Earlier</Event><Event name="OnOpen">Open</Event></Events><ChildItems>{field}<Button name="Run" id="1"><BackColor>auto</BackColor><TextColor>#112233</TextColor></Button></ChildItems></Form>"#
@@ -2169,19 +2298,17 @@ mod tests {
         let native = source
             .replace(r#"<Event name="OnOpen">Earlier</Event>"#, "")
             .replace("<BackColor>auto</BackColor>", "");
-        let check = |source: &str, back: &str| {
-            let (_root, mut target) = comparer(&[(path, source.as_bytes())], &[]);
-            target.comparison = Comparison::Patch {
-                added: HashSet::new(),
-                stored: Arc::new([(path.to_owned(), "missing input".to_owned())].into()),
-            };
-            produce(&target, path, back.as_bytes());
-            target.finish()
-        };
-        let accepted = check(&source, &native)?;
+        let accepted = compare_stored_form(&source, &native)?;
         assert!(accepted.differences.is_empty());
         assert!(accepted.warnings.join("\n").contains("Earlier"));
-        let lost = check(
+        let events = r#"<Events><Event name="OnOpen">Open</Event></Events>"#;
+        let moved = native
+            .replace(events, "")
+            .replace("</Form>", &format!("{events}</Form>"));
+        let projected = compare_stored_form(&source, &moved)?;
+        assert!(projected.differences.is_empty());
+        assert!(projected.warnings.join("\n").contains("Earlier"));
+        let lost = compare_stored_form(
             &source,
             &native.replace("<TextColor>#112233</TextColor>", ""),
         )?;
@@ -2194,13 +2321,13 @@ mod tests {
         let reordered = native
             .replace(field, "")
             .replace("</ChildItems>", &format!("{field}</ChildItems>"));
-        let lost = check(&native, &reordered)?;
+        let lost = compare_stored_form(&native, &reordered)?;
         let Difference::Changed { leaves } = &lost.differences[0].difference else {
             anyhow::bail!("reordered controls must be a changed file");
         };
         assert!(leaves.iter().any(|leaf| leaf.starts_with("order ")));
         let title = native.replace("<TextColor>#112233</TextColor>", "<Title> Run </Title>");
-        let trimmed = check(&title, &title.replace("> Run <", ">Run<"))?;
+        let trimmed = compare_stored_form(&title, &title.replace("> Run <", ">Run<"))?;
         let Difference::Changed { leaves } = &trimmed.differences[0].difference else {
             anyhow::bail!("trimmed title must be a changed file");
         };

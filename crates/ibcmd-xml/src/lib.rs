@@ -127,8 +127,11 @@ pub use node::{
 pub use reader::{XmlError, XmlErrorCause, XmlReader};
 pub use source_comparison::diagnostic::{
     form_readback_differences, form_readback_without_names, readback_difference,
+    stored_form_differences,
 };
-pub use source_comparison::{equal_ignoring_source_formatting, source_elements_equal};
+pub use source_comparison::{
+    equal_ignoring_source_formatting, form_comparison_xml, source_elements_equal, stored_form_equal,
+};
 pub use writer::{LexicalPolicy, WriteError, XmlWriter};
 
 /// Standalone EDT-derived schema registry consumed by XML family writers.

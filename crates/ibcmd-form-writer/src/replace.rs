@@ -1,5 +1,6 @@
 //! Whole-form replacement and independent module edits.
 use super::*;
+use ibcmd_xml::form_comparison_xml as comparison_xml;
 
 #[cfg(test)]
 mod tests;
@@ -119,17 +120,6 @@ fn promote(xml: &[u8], profile: ibcmd_format_schema::ProfileId) -> Result<Vec<u8
     }
     let document = document.with_root(versioned(root, children));
     Ok(XmlWriter::to_vec(&document, LexicalPolicy::Preserve)?)
-}
-
-// Normalize physical CRLF before XML decoding. A character reference
-// such as &#13; must still be a distinct character after decoding.
-fn comparison_xml(xml: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if xml.contains(&b'\r')
-        && let Ok(text) = std::str::from_utf8(xml)
-    {
-        return std::borrow::Cow::Owned(text.replace("\r\n", "\n").into_bytes());
-    }
-    std::borrow::Cow::Borrowed(xml)
 }
 
 pub fn overlay_form_xml_equal(left: &[u8], right: &[u8]) -> bool {

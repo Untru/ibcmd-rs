@@ -1,6 +1,8 @@
 //! Locate a failed comparison without copying source values into diagnostics.
 //! This does not decide whether a source is admissible.
-use super::{attributes, indentation, nodes, preserve_space, used_prefixes};
+use super::{
+    Order, attributes, form_comparison_xml, indentation, nodes, preserve_space, used_prefixes,
+};
 use crate::{XmlElement, XmlNode, XmlReader};
 use quick_xml::{Reader, events::Event};
 use std::collections::HashMap;
@@ -228,7 +230,22 @@ pub fn form_readback_differences(
     source: &[u8],
     exported: &[u8],
 ) -> Result<Vec<String>, crate::XmlError> {
-    compare_form(source, exported, false).map(|(changes, _)| changes)
+    compare_form(source, exported, false, Order::Document).map(|(changes, _)| changes)
+}
+
+/// Explain a stored patch refusal under the same ordering and newline
+/// rules as the structural comparison.
+pub fn stored_form_differences(
+    source: &[u8],
+    exported: &[u8],
+) -> Result<Vec<String>, crate::XmlError> {
+    compare_form(
+        &form_comparison_xml(source),
+        &form_comparison_xml(exported),
+        false,
+        Order::StoredForm,
+    )
+    .map(|(changes, _)| changes)
 }
 
 /// Diagnostic only. Without an index a physical reference cannot prove
@@ -237,7 +254,7 @@ pub fn form_readback_without_names(
     source: &[u8],
     exported: &[u8],
 ) -> Result<(Vec<String>, usize), crate::XmlError> {
-    compare_form(source, exported, true)
+    compare_form(source, exported, true, Order::Document)
 }
 
 fn scalar(element: &XmlElement) -> &str {
@@ -344,6 +361,7 @@ fn compare_form(
     source: &[u8],
     exported: &[u8],
     without_names: bool,
+    order: Order,
 ) -> Result<(Vec<String>, usize), crate::XmlError> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut unchecked = 0;
@@ -440,12 +458,16 @@ fn compare_form(
                 }
             }
         }
-        let expected = form_children(left, |child| {
+        let mut expected = form_children(left, |child| {
             !skip.is_empty() && named_reference(child).is_some_and(|kind| skip.contains(&kind))
         });
-        let found = form_children(right, |child| {
+        let mut found = form_children(right, |child| {
             !skip.is_empty() && unnamed(child).is_some_and(|kind| skip.contains(&kind))
         });
+        if order.by_name(left, structural) && order.by_name(right, structural) {
+            expected.sort_by_key(|(_, child)| child.name().local());
+            found.sort_by_key(|(_, child)| child.name().local());
+        }
         let mut by_key: HashMap<_, _> = found
             .iter()
             .enumerate()
