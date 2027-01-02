@@ -546,12 +546,18 @@ fn first_apply_checks_composer_restriction_type_and_contents() -> Result<()> {
             combined.replace(&payload, &token(&nonempty)),
             combined.replace(&mixed, &mixed.replacen(",2,", ",3,", 1)),
             combined.replace(&mixed, &mixed.replacen(",2,", ",0,", 1)),
-            combined.replace(&mixed, &mixed.replace(picture, "19")),
             combined.replace(&mixed, &format!(",2,{key},{{0}},{picture},")),
         ] {
             let error = patch(&invalid).unwrap_err();
             assert!(error.is::<ibcmd_form_writer::StoredFormRootAdmissionError>());
         }
+        // The bag cannot be read, but its only restriction is empty: nothing
+        // is lost when the table gets a regular bag. A filled one is refused.
+        let broken = combined.replace(&mixed, &mixed.replace(picture, "19"));
+        assert_ne!(broken, combined);
+        patch(&broken)?;
+        let error = patch(&broken.replace(&payload, &token(&nonempty))).unwrap_err();
+        assert!(error.is::<ibcmd_form_writer::StoredFormRootAdmissionError>());
         for invalid in [
             body.replace(kind, other.empty_document().1),
             body.replace(&payload, &token(&nonempty)),
