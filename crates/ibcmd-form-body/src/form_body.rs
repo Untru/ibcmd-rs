@@ -23272,6 +23272,14 @@ pub(super) fn initial_table_properties(wrapper: &str, tag: &str, fields: &[&str]
         let Ok(members) = crate::strict::fields(value) else {return false};
         use ibcmd_form_schema::FormRootVariant;
         let Some(variant) = FormRootVariant::from_fields(&members) else {return false};
+        if let Some(restrictions) = ibcmd_form_schema::FormTableUseRestrictions::from_key(key) {
+            let FormRootVariant::Reference { type_uuid, payload } = variant else { return false };
+            let (_, kind, xml) = restrictions.empty_document();
+            return type_uuid == kind && payload.strip_prefix("{#base64:")
+                .and_then(|data| data.strip_suffix('}'))
+                .and_then(decode_base64_mime)
+                .is_some_and(|bytes| bytes.strip_prefix(b"\xef\xbb\xbf") == Some(xml.as_bytes()));
+        }
         if key == FORM_TABLE_SETTINGS_VIEW_MODE_BAG_KEY {
             return form_table_settings_view_mode_from_members(&members).is_some();
         }

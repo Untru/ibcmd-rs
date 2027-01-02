@@ -307,6 +307,64 @@ fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -
 }
 
 #[test]
+fn first_apply_checks_composer_restriction_type_and_contents() -> Result<()> {
+    use ibcmd_form_body::FormBodyContainer;
+    use ibcmd_form_schema::FormTableUseRestrictions::{Fields, Parameters};
+
+    for (path, restriction, other) in [
+        ("Filter.FilterAvailableFields", Fields, Parameters),
+        ("DataParameters", Parameters, Fields),
+    ] {
+        let xml = format!(
+            r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
+            <ChildItems><Table name="Grid" id="1"><DataPath>Data.Settings.{path}</DataPath>
+            <ContextMenu name="Menu" id="2"/><AutoCommandBar name="Actions" id="3"/>
+            <ExtendedTooltip name="Tip" id="4"/>{}
+            <Events><Event name="OnActivateRow">Click</Event></Events></Table></ChildItems>
+            <Attributes><Attribute name="Data" id="1"><Type><v8:Type>dcsset:SettingsComposer</v8:Type>
+            </Type></Attribute></Attributes></Form>"#,
+            table_additions("Grid", 5)
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let (key, kind, document) = restriction.empty_document();
+        let token =
+            |doc: &str| ibcmd_1c_text::platform_base64_token(format!("\u{feff}{doc}").as_bytes());
+        let payload = token(&document);
+        assert!(body.contains(&format!(r##",{key},{{"#",{kind},{payload}}}"##)));
+        let types = BTreeMap::new();
+        FormBodyContainer::validate_retained(&body, &types)?;
+        let nonempty = document.replace("/>", " unexpected=\"1\"/>");
+        for invalid in [
+            body.replace(kind, other.empty_document().1),
+            body.replace(&payload, &token(&nonempty)),
+        ] {
+            let error = FormBodyContainer::parse_complete(&invalid, &types).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("unrecognized native table properties")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn first_apply_accepts_the_writer_document_and_report_enums() -> Result<()> {
+    use ibcmd_form_body::FormBodyContainer;
+    for properties in [
+        "<AutoTime>First</AutoTime><UsePostingMode>Ask</UsePostingMode><RepostOnWrite>false</RepostOnWrite>",
+        "<ReportFormType>Main</ReportFormType><AutoShowState>Show</AutoShowState><ReportResultViewMode>Auto</ReportResultViewMode><ViewModeApplicationOnSetReportResult>Apply</ViewModeApplicationOnSetReportResult>",
+    ] {
+        let form =
+            format!(r#"{FORM_HEADER}{properties}<AutoCommandBar name="Bar" id="-1"/></Form>"#);
+        let body = compile_native_form_body_through(form.as_bytes(), None, None, None)?;
+        FormBodyContainer::parse_complete(&body, &BTreeMap::new())?;
+    }
+    Ok(())
+}
+
+#[test]
 fn missing_table_bar_uses_an_anonymous_group_and_the_configuration_script() -> Result<()> {
     let form = format!(
         r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
