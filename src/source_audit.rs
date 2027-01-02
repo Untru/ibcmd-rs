@@ -1591,7 +1591,7 @@ pub fn audit_native_form_writer(root: &Path, bodies: &Path) -> Result<NativeForm
                     Some(&source),
                     Some(items_root.as_path()),
                 )
-                .map_err(|error| error.to_string());
+                .map_err(|error| format!("{error:#}"));
                 // The round-trip instrument's other half: every body the
                 // writer compiles is kept, named the way the exporter's
                 // override looks it up, so a full export can be run with the
