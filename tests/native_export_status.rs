@@ -375,6 +375,24 @@ fn generation_id_reads_native_main_configuration_without_mutating_file() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(result.stdout, expected.as_bytes());
+    for options in [
+        &["--user=test-user", "--password="][..],
+        &["-u", "test-user", "-P", "test-secret"],
+        &["--password=test-secret"],
+    ] {
+        let compatible = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["infobase", "config", "generation-id"])
+            .arg(format!("--db-path={}", scratch.display()))
+            .args(options)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(compatible.status.success());
+        assert_eq!(compatible.stdout, expected.as_bytes());
+        let stderr = String::from_utf8_lossy(&compatible.stderr);
+        assert!(stderr.contains("[WARN]"));
+        assert!(!stderr.contains("test-user") && !stderr.contains("test-secret"));
+    }
     let refused = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .args(["infobase", "config", "generation-id"])
         .arg(format!("--db-path={}", scratch.display()))

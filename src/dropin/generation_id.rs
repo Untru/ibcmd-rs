@@ -15,6 +15,11 @@ use crate::sql::{
 
 pub(super) fn run(mut common: Common) -> i32 {
     const COMMAND: &str = "infobase config generation-id";
+    if common.user.is_some() || common.password.is_some() {
+        eprintln!(
+            "[WARN] Параметры --user и --password приняты для совместимости. Вход в информационную базу не проверяется."
+        );
+    }
     if let Err(error) = read_requested_password(&mut common) {
         eprintln!("[ERROR] {error}");
         crate::error_report::record_error(Some(COMMAND), &error);

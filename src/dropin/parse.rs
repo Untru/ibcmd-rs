@@ -1963,7 +1963,11 @@ fn local_read(scan: &Scan, named_save: bool, takes_path: bool) -> Result<Common,
         Opt::ClntNotifData,
         Opt::WebsocketData,
     ] {
-        if (named_save && opt == Opt::Extension) || (takes_path && opt == Opt::Report) {
+        if (named_save && opt == Opt::Extension)
+            || (takes_path && opt == Opt::Report)
+            || (scan.node().kind == NodeKind::GenerationId
+                && matches!(opt, Opt::User | Opt::Password))
+        {
             continue;
         }
         if let Some(spelled) = scan.spelled(opt) {
@@ -3549,6 +3553,28 @@ mod tests {
     }
 
     #[test]
+    fn generation_id_keeps_infobase_arguments_separate_from_database_login() {
+        let Invocation::GenerationId(common) = parse(&[
+            "config",
+            "--user=infobase",
+            "--password=",
+            "generation-id",
+            "--dbms=MSSQLServer",
+            "--db-server=localhost",
+            "--db-name=example",
+            "--db-user=sql-login",
+            "--db-pwd=sql-password",
+        ])
+        .unwrap() else {
+            panic!("expected generation-id");
+        };
+        assert_eq!(common.user.as_deref(), Some("infobase"));
+        assert_eq!(common.password.as_deref(), Some(""));
+        assert_eq!(common.db_user.as_deref(), Some("sql-login"));
+        assert_eq!(common.db_pwd.as_deref(), Some("sql-password"));
+    }
+
+    #[test]
     fn generation_id_never_ignores_a_remote_target_selector() {
         for option in [
             "--pid=123",
@@ -3568,8 +3594,6 @@ mod tests {
         }
         for option in [
             "--extension=unused",
-            "--user=unused",
-            "--password=unused",
             "--sqlcmd=unused",
             "--report=unused",
             "--db-user=unused",
