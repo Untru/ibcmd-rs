@@ -2878,7 +2878,7 @@ pub fn pack_form_body_blob_from_module_text(
     base_blob: &[u8],
     module_text: &[u8],
 ) -> Result<PackedRawDeflatedBlob> {
-    pack_form_body_blob_from_form_xml(base_blob, &[], Some(module_text))
+    ibcmd_form_writer::replace_form_module(base_blob, module_text)
 }
 
 pub fn pack_form_body_blob_from_form_xml(

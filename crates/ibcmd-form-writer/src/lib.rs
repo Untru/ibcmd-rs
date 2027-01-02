@@ -23,6 +23,8 @@ pub mod dynamic_list;
 mod embedded_spreadsheet;
 pub mod form_chart;
 pub mod form_planner;
+mod replace;
+pub use replace::{FormModule, replace_form_module};
 
 /// The 2.21/2.22 (platform 8.5) route of the writer.
 pub mod form {

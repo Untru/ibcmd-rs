@@ -1,0 +1,12 @@
+# Rebuild edited forms in CF overlay
+
+## Why
+
+Range edits can retain deleted controls and silently drop new properties.
+Issue #1646 needs the same result as importing a complete managed form.
+
+## What changes
+
+CF and CFE overlay accept a complete Form.xml. An unchanged export keeps
+the packed row. Changes use the import writer and require a matching export.
+Rows overlay and the SQL fallback keep their existing contracts.
