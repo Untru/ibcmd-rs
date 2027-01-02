@@ -514,6 +514,10 @@ impl OutputWriter {
         Self::new(0, DEFAULT_BUDGET_BYTES)
     }
 
+    pub(super) fn inline_to_sink(sink: Arc<dyn FileSink>) -> Self {
+        Self::build(0, DEFAULT_BUDGET_BYTES, Some(sink))
+    }
+
     pub(crate) fn new(threads: usize, budget_bytes: usize) -> Self {
         Self::build(threads, budget_bytes, None)
     }

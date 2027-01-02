@@ -36,6 +36,8 @@ use crate::{
     preamble::{Format16ArchiveWriterError, PreambleError, PreambleMode, write_format16_archive},
 };
 
+mod packed;
+pub use packed::PackedOverlayBase;
 pub(crate) mod streamed;
 pub use streamed::try_publish_streamed_overlay;
 

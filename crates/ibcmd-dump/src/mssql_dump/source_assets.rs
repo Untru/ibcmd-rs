@@ -2666,7 +2666,15 @@ pub(super) fn write_source_asset(
     parsed_form_body: Option<&ParsedFormBodyBlob>,
     timings: &mut MssqlDumpTimingReport,
 ) -> Result<WrittenSourceAsset> {
-    match write_source_asset_inner(context, file_name, asset, bytes, parsed_form_body, timings) {
+    match write_source_asset_inner(
+        context,
+        file_name,
+        asset,
+        bytes,
+        parsed_form_body,
+        timings,
+        None,
+    ) {
         Ok(written) => Ok(written),
         Err(error) => {
             // A classified refusal is reportable: the diagnostic export records
@@ -2697,13 +2705,14 @@ pub(super) fn write_source_asset(
     }
 }
 
-fn write_source_asset_inner(
+pub(super) fn write_source_asset_inner(
     context: &DumpRowContext<'_>,
     file_name: &str,
     asset: &SourceAsset,
     bytes: &[u8],
     parsed_form_body: Option<&ParsedFormBodyBlob>,
     timings: &mut MssqlDumpTimingReport,
+    mut overlay: Option<&mut super::form_overlay::Evidence>,
 ) -> Result<WrittenSourceAsset> {
     let output_dir = context.output_dir;
     let mut diagnostics = Vec::new();
@@ -2848,6 +2857,11 @@ fn write_source_asset_inner(
                             )
                         })?;
                 converted_8_5_1 = converted;
+                if context.source_version == InfobaseConfigSourceVersion::V2_22
+                    && let Some(evidence) = overlay.as_deref_mut()
+                {
+                    evidence.collect_picture_colors(false, &facts);
+                }
                 facts_8_5_1 = Some(facts);
                 &converted_8_5_1
             } else {
@@ -2921,6 +2935,7 @@ fn write_source_asset_inner(
                 context.source_version,
                 context.object_refs,
                 adopted_header.is_some(),
+                overlay.as_deref_mut(),
             )
             .with_context(|| {
                 format!(
@@ -2943,6 +2958,7 @@ fn write_source_asset_inner(
                             context.object_refs,
                             adoption.as_ref(),
                             context.source_version,
+                            overlay.as_deref().map(|e| e.default_importance),
                         )
                             .map_err(|error| {
                                 anyhow::Error::new(SourceAssetRefusal::new(
@@ -3020,7 +3036,16 @@ fn write_source_asset_inner(
                     // An 8.5 body's item records carry 8.5 revisions the
                     // picture-owner scan does not know; its down-converted
                     // layout names the same owners in the 8.3.27 shape.
-                    let item_assets = if facts_8_5_1.is_some() {
+                    let item_assets = if overlay.as_ref().is_some_and(|o| o.xml_only) {
+                        Vec::new()
+                    } else if let Some(overlay) = overlay {
+                        overlay.handlers = ibcmd_form_body::form_handler_bindings(
+                            &original_body.layout,
+                            &body.trailing,
+                        );
+                        overlay.collect_items(false, body, item_assets_8_5_1);
+                        overlay.export_items()
+                    } else if facts_8_5_1.is_some() {
                         let mut text = body.layout.clone();
                         for block in &body.trailing {
                             text.push_str(block);
@@ -3060,6 +3085,10 @@ fn write_source_asset_inner(
                     diagnostics: extraction_diagnostics,
                     error,
                 } => {
+                    if overlay.is_some() && !extraction_diagnostics.is_empty() {
+                        let reason = super::form_overlay::diagnostic_names(&extraction_diagnostics);
+                        bail!("form {file_name} was rejected: {error:?}, {reason}");
+                    }
                     if context.collect_all_source_asset_diagnostics
                         && !extraction_diagnostics.is_empty()
                     {
@@ -4730,7 +4759,7 @@ pub(super) fn predefined_data_source_model(kind: &str) -> Option<PredefinedDataS
         .find_map(|(candidate, model)| (*candidate == kind).then_some(*model))
 }
 
-fn predefined_data_route(
+pub(super) fn predefined_data_route(
     kind: &str,
 ) -> Option<&'static ibcmd_compiler_families::compiler::families::assets::SourceAssetRoute> {
     ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry.route(

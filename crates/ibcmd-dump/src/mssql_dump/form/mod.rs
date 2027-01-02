@@ -47,21 +47,23 @@ pub(super) fn upgrade_legacy_form(
 
 /// [`xml_2_21_writer::apply_form_facts_8_5_1`] for the platform the export
 /// runs for: whether the build writes `ButtonImportance` `Main` on a default
-/// button is the process-wide answer `platform::note_export_platform`
-/// recorded at the command's start, read here and handed to the writer.
+/// button comes from the export platform unless overlay is comparing
+/// a particular build spelling.
 pub(super) fn apply_form_facts_8_5_1_for_export(
     xml: String,
     facts: &layout_8_5_1::FormFactsV8_5_1,
     object_refs: &std::collections::BTreeMap<String, String>,
     adoption: Option<&ibcmd_form_body::FormAdoption>,
     version: super::InfobaseConfigSourceVersion,
+    default_importance: Option<bool>,
 ) -> anyhow::Result<(String, Vec<ibcmd_form_body::FormItemAsset>)> {
     xml_2_21_writer::apply_form_facts_for_dialect(
         xml,
         facts,
         object_refs,
         adoption,
-        ibcmd_platform_spec::platform::export_writes_default_button_importance(),
+        default_importance
+            .unwrap_or_else(ibcmd_platform_spec::platform::export_writes_default_button_importance),
         version == super::InfobaseConfigSourceVersion::V2_21,
     )
 }
@@ -120,6 +122,7 @@ mod tests {
                         &BTreeMap::new(),
                         None,
                         super::super::InfobaseConfigSourceVersion::V2_21,
+                        None,
                     )
                 },
             )

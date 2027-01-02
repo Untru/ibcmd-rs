@@ -141,6 +141,10 @@ pub use form_body::{
 };
 mod form_body_entry;
 mod form_extension;
+mod form_overlay;
+pub use form_overlay::{
+    OverlayForms, is_overlay_form_reference, rebuild_overlay_forms_with_packed,
+};
 #[doc(hidden)]
 pub use refs::constant_row_always_used;
 mod eds_export;
@@ -4432,6 +4436,46 @@ fn dump_table_rows_with_options_mode(
     generate_config_dump_info: bool,
     source: SourceOrigin<'_>,
 ) -> Result<DumpedTable> {
+    prepare_dump_rows(
+        output_dir,
+        replace_output,
+        table,
+        rows,
+        write_binary_rows,
+        inflate,
+        extract_module_text,
+        extract_metadata_xml,
+        source_version,
+        inventory_scope,
+        source_asset_scope,
+        continue_on_row_error,
+        collect_all_source_asset_diagnostics,
+        generate_config_dump_info,
+        source,
+        None,
+    )?
+    .context("missing export report")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_dump_rows(
+    output_dir: &Path,
+    replace_output: bool,
+    table: &str,
+    mut rows: Vec<ConfigRow>,
+    write_binary_rows: bool,
+    inflate: bool,
+    extract_module_text: bool,
+    extract_metadata_xml: bool,
+    source_version: InfobaseConfigSourceVersion,
+    inventory_scope: RootMetadataInventoryScope,
+    source_asset_scope: SourceAssetCompletenessScope,
+    continue_on_row_error: bool,
+    collect_all_source_asset_diagnostics: bool,
+    generate_config_dump_info: bool,
+    source: SourceOrigin<'_>,
+    overlay: Option<&mut form_overlay::Batch<'_>>,
+) -> Result<Option<DumpedTable>> {
     let foreign = match source {
         SourceOrigin::External(refs) => Some(refs),
         _ => None,
@@ -4440,10 +4484,17 @@ fn dump_table_rows_with_options_mode(
         SourceOrigin::VerifiedCf(receipt) => Some(receipt),
         _ => None,
     };
-    let file_names_owned = rows
+    let mut file_names_owned = rows
         .iter()
         .map(|row| row.file_name.clone())
         .collect::<BTreeSet<_>>();
+    let overlay_inputs = if let Some(batch) = overlay.as_deref() {
+        let inputs = audit_model_rows(&rows, extract_metadata_xml, None, Some(batch));
+        batch.add_predefined(&inputs.0.rows, &mut rows, &mut file_names_owned)?;
+        Some(inputs)
+    } else {
+        None
+    };
     let mut versions_blob = config_versions_blob(&rows)?;
     let check_archive = || {
         check_reference_inventory(
@@ -4473,7 +4524,9 @@ fn dump_table_rows_with_options_mode(
     } else {
         BTreeSet::new()
     };
-    let (mut metadata_audit, mut descriptor_inputs) = if extract_metadata_xml
+    let (mut metadata_audit, mut descriptor_inputs) = if let Some(inputs) = overlay_inputs {
+        inputs
+    } else if extract_metadata_xml
         || extract_module_text
         || needs_standalone_refs
         || needs_source_layout_refs
@@ -4512,7 +4565,7 @@ fn dump_table_rows_with_options_mode(
     let configuration_module_groups =
         configuration_module_groups(&file_names_owned, metadata_texts);
     let active_extension = extension::active();
-    let model_plan = extract_metadata_xml.then(|| {
+    let mut model_plan = extract_metadata_xml.then(|| {
         model_export::ModelPlan::from_rows(
             &rows,
             metadata_texts,
@@ -4524,12 +4577,28 @@ fn dump_table_rows_with_options_mode(
     });
     // Detached entries can be a subset. A standalone extension has its own
     // manifest and runs with the extension context active.
-    let detached = matches!(source, SourceOrigin::Standalone) && active_extension.is_none();
+    // Overlay selects bodies but has the complete descriptor inventory.
+    let detached = overlay.is_none()
+        && matches!(source, SourceOrigin::Standalone)
+        && active_extension.is_none();
     let mut orphans = OrphanDescriptors::from_plan(
         model_plan.as_ref().filter(|_| !detached),
         metadata_texts,
         eds_export.as_ref(),
     );
+    // Some field and type indexes read the text slice directly. Give them
+    // the same proven owners as the source-path and descriptor readers.
+    let live_texts;
+    let metadata_texts = if overlay.is_some() && !orphans.unclaimed.is_empty() {
+        live_texts = metadata_texts
+            .iter()
+            .filter(|row| !orphans.contains_row(&row.file_name))
+            .cloned()
+            .collect::<Vec<_>>();
+        &live_texts
+    } else {
+        metadata_texts
+    };
     let inputs = model_plan
         .as_ref()
         .map_or(&descriptor_inputs, |plan| &plan.inputs);
@@ -4649,6 +4718,7 @@ fn dump_table_rows_with_options_mode(
         references: object_refs,
         reused_references,
         resolutions: _object_ref_resolutions,
+        ordered_aliases,
     } = if let Some(children) = children.as_deref() {
         let mut indexes = build_metadata_object_reference_indexes_with_children(
             &sources,
@@ -4964,7 +5034,9 @@ fn dump_table_rows_with_options_mode(
             predefined_data_needs_item_references(&file_names_owned, &body_owners),
         ),
     };
-    let predefined_item_refs = if needs_predefined_item_refs {
+    // Form export has its own forward predefined-item index below. Building
+    // descriptor XML for inverse name lookup is only necessary for edits.
+    let predefined_item_refs = if needs_predefined_item_refs && overlay.is_none() {
         build_predefined_item_reference_index(list_inputs, &body_owners, &type_index, &object_refs)?
     } else {
         BTreeMap::new()
@@ -4989,12 +5061,16 @@ fn dump_table_rows_with_options_mode(
         .filter(|(uuid, _)| metadata_value_owner_ids.contains(*uuid))
         .map(|(uuid, owner)| (uuid.clone(), owner.clone()))
         .collect::<BTreeMap<_, _>>();
-    let metadata_value_predefined_item_refs = build_predefined_item_reference_index(
-        list_inputs,
-        &metadata_value_body_owners,
-        &type_index,
-        &object_refs,
-    )?;
+    let metadata_value_predefined_item_refs = if overlay.is_some() {
+        BTreeMap::new()
+    } else {
+        build_predefined_item_reference_index(
+            list_inputs,
+            &metadata_value_body_owners,
+            &type_index,
+            &object_refs,
+        )?
+    };
     let configuration_root_child_order =
         build_configuration_root_child_order_from_texts(metadata_texts);
     let mut form_object_refs = object_refs.clone();
@@ -5087,6 +5163,11 @@ fn dump_table_rows_with_options_mode(
     }
 
     let mut field_rows = Vec::new();
+    let overlay_plan = if overlay.is_some() {
+        model_plan.take()
+    } else {
+        None
+    };
     let model_export = if let Some(plan) = model_plan {
         if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
@@ -5132,7 +5213,9 @@ fn dump_table_rows_with_options_mode(
     } else {
         None
     };
-    if let Some(model) = &model_export {
+    if overlay.is_none()
+        && let Some(model) = &model_export
+    {
         if matches!(source, SourceOrigin::CfUpdate(_)) {
             model.validate_references_with(&file_names_owned, |error| {
                 error.context(FullCfExportRequired(
@@ -5153,7 +5236,10 @@ fn dump_table_rows_with_options_mode(
         || (extension::active().is_some()
             && inventory_scope == RootMetadataInventoryScope::Full
             && source_asset_scope == SourceAssetCompletenessScope::Full);
-    let output = OutputWriter::inline().with_existing_folder(output_dir);
+    let output = match overlay.as_deref() {
+        Some(batch) => batch.writer(),
+        None => OutputWriter::inline().with_existing_folder(output_dir),
+    };
     let output = if capture_source_receipt {
         output.recording_written()
     } else {
@@ -5176,11 +5262,18 @@ fn dump_table_rows_with_options_mode(
         eds_export.as_ref(),
         &asset_files,
     );
+    // Only edited forms need to bind configuration names into the EDS index.
+    let overlay_eds = if overlay.is_some() {
+        eds_export.take()
+    } else {
+        None
+    };
     let context = DumpRowContext {
         orphans: &orphans,
         asset_names: &asset_names,
         output: &output,
-        fail_on_model_fallback: model_export.is_some() && model_export::fail_on_fallback(),
+        fail_on_model_fallback: overlay.is_some()
+            || (model_export.is_some() && model_export::fail_on_fallback()),
         model_export: model_export.as_ref(),
         eds_export: eds_export.as_ref(),
         output_dir,
@@ -5232,6 +5325,18 @@ fn dump_table_rows_with_options_mode(
         template_font_scale: template_font_scale(source, metadata_texts, source_version),
         form_compatibility: form_compatibility_from_texts(metadata_texts, source_version),
     };
+    if let Some(batch) = overlay {
+        // Reuse the complete export indexes, before any filesystem operation.
+        batch.rebuild(
+            &context,
+            &rows,
+            metadata_texts,
+            overlay_plan.context("missing overlay plan")?,
+            &ordered_aliases,
+            overlay_eds,
+        )?;
+        return Ok(None);
+    }
     for row in &rows {
         if asset_files.contains(&row.file_name) {
             let bytes = match row.binary_bytes() {
@@ -5524,7 +5629,7 @@ fn dump_table_rows_with_options_mode(
         failure.message.push_str(&format!(" [id={id} {identity}]"));
     }
     let (_, written_paths) = output.finish_with_written()?;
-    Ok(DumpedTable {
+    Ok(Some(DumpedTable {
         skipped_warnings: Vec::new(),
         rows: manifests,
         failed_rows,
@@ -5543,7 +5648,7 @@ fn dump_table_rows_with_options_mode(
         written_source_paths: capture_source_receipt.then_some(written_paths),
         timings: MssqlDumpTimingReport::default(),
         incremental: None,
-    })
+    }))
 }
 
 fn read_native_inventory_versions(
@@ -6500,6 +6605,7 @@ fn dump_table_rows_streamed(
         references: object_refs,
         reused_references,
         resolutions: _object_ref_resolutions,
+        ..
     } = if need_object_refs {
         let children = row_children();
         detail_ms(&mut timings, "object_refs.children", detail_started);
@@ -8155,7 +8261,7 @@ fn audit_for_model(
     rows: &[ConfigRow],
     prepare_xml: bool,
 ) -> (MetadataTextRowsAudit, model_export::DescriptorInputs) {
-    audit_model_rows(rows, prepare_xml, None)
+    audit_model_rows(rows, prepare_xml, None, None)
 }
 
 #[expect(
@@ -8166,6 +8272,7 @@ fn audit_model_rows(
     rows: &[ConfigRow],
     prepare_xml: bool,
     reused: Option<&HashMap<&str, (&ConfigRow, &MetadataTextRow)>>,
+    overlay: Option<&form_overlay::Batch<'_>>,
 ) -> (MetadataTextRowsAudit, model_export::DescriptorInputs) {
     let mut audit = MetadataTextRowsAudit::default();
     let mut descriptor_inputs = model_export::DescriptorInputs::default();
@@ -8190,6 +8297,15 @@ fn audit_model_rows(
                     && previous == row
                 {
                     return Some((MetadataTextRowAudit::Extracted(text.clone()), None));
+                }
+                if let Some(plain) = overlay.and_then(|batch| batch.plain(&row.file_name, &bytes)) {
+                    return Some(metadata::audit_plain(
+                        &row.file_name,
+                        bytes,
+                        prepare_xml,
+                        true,
+                        plain.to_vec(),
+                    ));
                 }
                 Some(metadata::audit_with_original(
                     &row.file_name,
@@ -8319,7 +8435,7 @@ fn metadata_for_index<'a>(
             }
         }
     }
-    let (index, dependencies) = audit_model_rows(rows, true, Some(&reused));
+    let (index, dependencies) = audit_model_rows(rows, true, Some(&reused), None);
     inputs.extend(dependencies);
     Cow::Owned(index.rows)
 }
@@ -12412,6 +12528,8 @@ struct MetadataObjectReferenceIndexes {
     references: BTreeMap<String, String>,
     reused_references: BTreeMap<String, BTreeSet<String>>,
     resolutions: BTreeMap<String, MetadataObjectReferenceResolution>,
+    // The form lookup uses a sorted set. Descriptor export needs declaration order.
+    ordered_aliases: BTreeMap<String, Vec<String>>,
 }
 
 impl MetadataObjectReferenceIndexes {
@@ -12430,12 +12548,16 @@ impl MetadataObjectReferenceIndexes {
                     .reused_references
                     .entry(entry.key().clone())
                     .or_default();
+                let ordered = self.ordered_aliases.entry(entry.key().clone()).or_default();
                 if let MetadataObjectReferenceResolution::Unique(first) =
                     entry.insert(MetadataObjectReferenceResolution::Ambiguous)
                 {
+                    ordered.push(first.clone());
                     paths.insert(first);
                 }
-                paths.insert(reference.to_owned());
+                if paths.insert(reference.to_owned()) {
+                    ordered.push(reference.to_owned());
+                }
             }
         }
     }
