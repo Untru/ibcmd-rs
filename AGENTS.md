@@ -128,12 +128,12 @@ cargo build --locked --profile iter                                      # binar
 
 ## Tracking
 
-The working board is https://github.com/users/Untru/projects/9. Anyone who
+The working board is https://github.com/orgs/1c-neurofish/projects/1. Anyone who
 can comment on a public issue may claim it without repository Collaboration
 or Project write access:
 
 - When you open an issue, immediately comment `/claim` if starting work.
-  Otherwise verify the bot added it to Project 9 as Ready. Never leave a new
+  Otherwise verify the bot added it to Project 1 (1c-neurofish) as Ready. Never leave a new
   issue without a status. Report a failed initialization to the maintainer.
 - Comment `/claim` on any open, unlocked, unassigned issue, regardless of
   Status (including unset). The bot adds a missing card. Archived cards

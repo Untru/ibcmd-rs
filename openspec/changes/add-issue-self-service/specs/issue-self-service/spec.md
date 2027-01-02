@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: New issue initialization
-The bot SHALL serialize issue opening with commands in the same confirmed single writer queue, add a missing Project 9 card for an open unlocked issue and initialize only an empty Status. It SHALL verify the result without editing assignees or Agent.
+The bot SHALL serialize issue opening with commands in the same confirmed single writer queue, add a missing card in organization Project 1 of 1c-neurofish for an open unlocked issue and initialize only an empty Status. It SHALL verify the result without editing assignees or Agent.
 
 #### Scenario: Opening before a claim
 - **GIVEN** a new issue with no card or a blank Status

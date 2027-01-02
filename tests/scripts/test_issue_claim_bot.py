@@ -435,12 +435,35 @@ def profile():
 
 
 def snapshot_response():
-    return {"data":{"user":{"projectV2":profile()},"repository":{"issue":{"id":"node10","number":10,"url":f"https://github.com/{bot.REPOSITORY}/issues/10","state":"OPEN","locked":False,
+    return {"data":{"organization":{"projectV2":profile()},"repository":{"issue":{"id":"node10","number":10,"url":f"https://github.com/{bot.REPOSITORY}/issues/10","state":"OPEN","locked":False,
         "assignees":{"pageInfo":{"hasNextPage":False},"nodes":[]},"projectItems":{"pageInfo":{"hasNextPage":False},"nodes":[
         {"id":"i","isArchived":False,"project":{"id":"p"},"status":{"__typename":"ProjectV2ItemFieldSingleSelectValue","name":"Ready","optionId":"r"},"agent":{"__typename":"ProjectV2ItemFieldTextValue","text":initial().agent}}]}}}}}
 
 
 class HttpContract(unittest.TestCase):
+    def test_targets_organization_project_not_personal_board(self):
+        response = snapshot_response()
+        response["data"]["user"] = {"projectV2": dict(profile(), id="personal-p9")}
+        items = response["data"]["repository"]["issue"]["projectItems"]["nodes"]
+        items.insert(0, dict(items[0], id="old", project={"id": "personal-p9"}))
+        opener = Opener(response)
+        api = bot.GitHub("repo-test", "project-test", opener)
+        self.assertEqual(api.snapshot(10), initial())
+        query = json.loads(opener.requests[0][0].data)["query"]
+        self.assertIn('organization(login:"1c-neurofish"){projectV2(number:1)', query)
+        self.assertNotIn('user(login:"Untru")', query)
+
+    def test_personal_card_does_not_substitute_for_org_card(self):
+        response = snapshot_response()
+        response["data"]["user"] = {"projectV2": dict(profile(), id="personal-p9")}
+        issue = response["data"]["repository"]["issue"]
+        issue["assignees"]["nodes"] = [{"login":"outsider"}]
+        issue["projectItems"]["nodes"][0]["project"]["id"] = "personal-p9"
+        opener = Opener(response)
+        with self.assertRaises(bot.Refusal):
+            bot.GitHub("repo-test", "project-test", opener).snapshot(10, add_for="claim")
+        self.assertEqual(len(opener.requests), 1)
+
     def test_real_snapshot_parser(self):
         api=bot.GitHub("repo-test","project-test",Opener(snapshot_response()))
         self.assertEqual(api.snapshot(10),initial())
@@ -485,7 +508,7 @@ class HttpContract(unittest.TestCase):
         for change in [lambda p:p.update(closed=True),lambda p:p.update(viewerCanUpdate=False),
             lambda p:p["fields"]["pageInfo"].update(hasNextPage=True),lambda p:p["fields"]["nodes"].pop(),
             lambda p:p["fields"]["nodes"][1].update(dataType="NUMBER"),lambda p:p["fields"]["nodes"][0].update(options=[o for o in p["fields"]["nodes"][0]["options"] if o["name"] != "Ready"])]:
-            response=snapshot_response();change(response["data"]["user"]["projectV2"])
+            response=snapshot_response();change(response["data"]["organization"]["projectV2"])
             with self.subTest(change=change),self.assertRaises(bot.Refusal):bot.GitHub("a","b",Opener(response)).snapshot(10)
         for section in ["assignees","projectItems"]:
             response=snapshot_response();response["data"]["repository"]["issue"][section]["pageInfo"]["hasNextPage"]=True
@@ -522,8 +545,9 @@ class HttpContract(unittest.TestCase):
         with self.assertRaises(bot.ApiFailure):bot.NoRedirect().redirect_request(None,None,302,"",{},"https://evil.test")
 
     def test_readonly_configuration(self):
-        opener=Opener({"data":{"user":{"projectV2":profile()}}});api=bot.GitHub("a","b",opener);api.check_configuration()
+        opener=Opener({"data":{"organization":{"projectV2":profile()}}});api=bot.GitHub("a","b",opener);api.check_configuration()
         data=json.loads(opener.requests[0][0].data)
+        self.assertIn('organization(login:"1c-neurofish"){projectV2(number:1)', data["query"])
         self.assertNotIn("mutation",data["query"]);self.assertNotIn("repository(",data["query"])
         self.assertNotIn("$issue",data["query"])
 
