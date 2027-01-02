@@ -254,7 +254,12 @@ impl FieldMap {
             }
             let plain = (name.to_owned(), None);
             if !map.by_key.contains_key(&plain) {
-                let key = (!calculated.contains(name), name.to_lowercase());
+                let lower = if path.marker {
+                    name.to_lowercase()
+                } else {
+                    key
+                };
+                let key = (!calculated.contains(name), lower);
                 if *available.get(&key)? != name {
                     return None;
                 }
@@ -1491,6 +1496,12 @@ pub(crate) mod automatic {
         if !matches!(kind, CATALOG | DOCUMENT | schema::REGISTER) || !identifier(name) {
             return None;
         }
+        if query
+            .as_ref()
+            .is_some_and(|query| !query.complete_projection(kind == DOCUMENT, true))
+        {
+            return None;
+        }
         let path = source
             .source_root()
             .join(format!("{kind}s"))
@@ -1598,6 +1609,7 @@ pub(crate) mod available {
             .as_deref()
             .or_else(|| query.alias_before_extension())?;
         if table.as_deref()? != reference
+            || query.has_braced_self_join()
             || others.iter().any(|(table, other)| {
                 table
                     .as_ref()
@@ -1673,11 +1685,18 @@ pub(crate) mod available {
                 keys.extend([DELETION_MARK, "Date", "Posted"].map(String::from));
             }
             schema::REGISTER if scalar(&props, "WriteMode")? == schema::INDEPENDENT => {
+                let projected = projected
+                    .iter()
+                    .map(|name| name.to_lowercase())
+                    .collect::<BTreeSet<_>>();
                 for (tag, raw) in children(&table, "ChildObjects")? {
                     if tag == schema::DIMENSION {
                         let dimension = direct_children(inner_of(&raw)?).ok()?;
                         let name = scalar(&children(&dimension, "Properties")?, "Name")?;
-                        if query.has_extensions() && !projected.contains(&name) {
+                        if projected.contains(&name.to_lowercase()) {
+                            continue;
+                        }
+                        if query.has_extensions() {
                             return None;
                         }
                         keys.insert(name);
@@ -1746,7 +1765,10 @@ pub(crate) mod available {
                 return None;
             }
             let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
-            if pairs.iter().any(|(_, en)| fields.contains(*en)) {
+            if pairs
+                .iter()
+                .any(|(_, en)| fields.iter().any(|field| field.eq_ignore_ascii_case(en)))
+            {
                 return None;
             }
             (Some(main_alias(query, reference)?.to_lowercase()), pairs)
@@ -1786,16 +1808,32 @@ pub(crate) mod available {
                 projected.insert(field.clone());
             }
         }
-        fields.retain(|field| !decl.hidden.contains(field));
-        if !reference.is_empty() {
-            for key in missing_keys(xml, reference, &projected, query, decl)? {
+        let missing = if reference.is_empty() {
+            BTreeSet::new()
+        } else {
+            missing_keys(xml, reference, &projected, query, decl)?
+        };
+        if !missing.is_empty() {
+            let mut claimed = decl
+                .hidden
+                .iter()
+                .chain(&fields)
+                .map(|field| field.to_lowercase())
+                .collect::<BTreeSet<_>>();
+            for key in missing {
                 let local = pairs.iter().find(|(_, en)| *en == key).map(|(ru, _)| *ru);
-                let name = local.filter(|ru| decl.named.contains(*ru)).unwrap_or(&key);
-                if local.is_some_and(|ru| fields.contains(ru)) || !fields.insert(name.to_owned()) {
+                // A restriction on an omitted key is not a projection.
+                // Native import can even reject the other control paths.
+                if !claimed.insert(key.to_lowercase())
+                    || local.is_some_and(|ru| !claimed.insert(ru.to_lowercase()))
+                {
                     return None;
                 }
+                let name = local.filter(|ru| decl.named.contains(*ru)).unwrap_or(&key);
+                fields.insert(name.to_owned());
             }
         }
+        fields.retain(|field| !decl.hidden.contains(field));
         if fields.is_empty() || fields.iter().any(|name| pseudo_id(name).is_some()) {
             return None;
         }
@@ -1851,6 +1889,23 @@ pub(crate) mod available {
         }
         let decl = Declarations::read(&settings)?;
         let table = scalar(&settings, "MainTable").unwrap_or_default();
+        let parameter = element(&settings, "Parameter").is_some();
+        let query = if manual {
+            let text = scalar(&settings, "QueryText")?;
+            let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
+            query.implicit_results()?;
+            if (query.has_union() && !table.is_empty())
+                || (!query.stars().is_empty() && !query.star_with_parameter())
+            {
+                return None;
+            }
+            Some(query)
+        } else {
+            if parameter || !decl.named.is_empty() {
+                return None;
+            }
+            None
+        };
         let xml = if table.is_empty() {
             None
         } else {
@@ -1865,14 +1920,8 @@ pub(crate) mod available {
             Some(source.read_source(&path).ok()?)
         };
         let xml = std::str::from_utf8(xml.as_deref().unwrap_or_default()).ok()?;
-        let parameter = element(&settings, "Parameter").is_some();
-        if manual {
-            let text = scalar(&settings, "QueryText")?;
-            let query = parse_form_dynamic_list_query_selection_diagnostic(&text)?;
+        if let Some(query) = query {
             return manual_map(&query, &table, xml, &decl, parameter, references);
-        }
-        if parameter || !decl.named.is_empty() {
-            return None;
         }
         let (kind, name) = table.split_once('.')?;
         let mut fields = table_fields_for_search(xml, kind, name, decl.calculated.is_empty())?;

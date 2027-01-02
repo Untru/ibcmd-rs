@@ -137,6 +137,15 @@ fn joined_results_take_keys_only_from_the_main_source() {
     assert!(fields(&text.replace("КАК D", "КАК Код")).is_none());
     let extended = text.replace("ЛЕВОЕ", "{ЛЕВОЕ") + "}";
     assert_eq!(fields(&extended), fields(text));
+    assert!(fields(&extended.replace("Other", "probe")).is_none());
+    assert_eq!(
+        fields(&extended.replace("Other", "Probe.Lines")),
+        fields(text)
+    );
+    let aliases = ["ПометкаУдаления", "пометкаУдаления", "deletionMark"];
+    for alias in aliases {
+        assert!(fields(&text.replace("КАК D", &format!("КАК {alias}"))).is_none());
+    }
     let filtered = "ВЫБРАТЬ T.Ссылка КАК X ИЗ Справочник.Probe КАК T {ГДЕ T.Код КАК Код}";
     assert_eq!(
         fields(filtered).unwrap(),
@@ -187,6 +196,11 @@ fn explicit_list_fields_localize_implicit_results_and_unselected_keys() {
         select(&decl),
         BTreeSet::from(["Наименование", "Ref", "ПометкаУдаления"].map(String::from))
     );
+    for name in ["ПометкаУдаления", "DeletionMark"] {
+        let settings = field(name, "<dcssch:field>true</dcssch:field>");
+        let decl = Declarations::read(&super::direct_children(&settings).unwrap()).unwrap();
+        assert!(projection(&query, "Catalog.Probe", xml, &decl).is_none());
+    }
 }
 
 #[test]
@@ -215,6 +229,15 @@ fn hidden_keys_depend_on_the_physical_table() {
         BTreeSet::from(["Period", "Ссылка", "X"].map(String::from))
     );
     assert!(fields(&text.replace(" ИЗ", " {ВЫБРАТЬ X} ИЗ")).is_none());
+    let xml = xml.replace("Ссылка", "Организация");
+    for spelling in ["Организация", "организация", "ОРГАНИЗАЦИЯ"] {
+        let text = format!("ВЫБРАТЬ T.{spelling} КАК Орг, 1 КАК Z ИЗ РегистрСведений.Rates КАК T");
+        let query = parse(&text).unwrap();
+        assert_eq!(
+            projection(&query, "InformationRegister.Rates", &xml, &decl).unwrap(),
+            BTreeSet::from(["Period", "Орг", "Z"].map(String::from))
+        );
+    }
 }
 
 #[test]

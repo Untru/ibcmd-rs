@@ -9781,6 +9781,7 @@ pub struct FormDynamicListQuerySelection {
     // path for each outer result. Wildcards are checked separately.
     implicit_results: Option<BTreeSet<String>>,
     alias_before_extension: Option<String>,
+    braced_self_join: bool,
     has_extensions: bool,
     has_union: bool,
     parameter_group: Option<bool>,
@@ -9792,6 +9793,11 @@ impl FormDynamicListQuerySelection {
     #[doc(hidden)]
     pub fn alias_before_extension(&self) -> Option<&str> {
         self.alias_before_extension.as_deref()
+    }
+
+    #[doc(hidden)]
+    pub fn has_braced_self_join(&self) -> bool {
+        self.braced_self_join
     }
 
     #[doc(hidden)]
@@ -10706,6 +10712,35 @@ fn parse_form_dynamic_list_query_selection_projected(
             selection
                 .sources
                 .push((form_query_source_reference(body), alias));
+        }
+        // Keep the reader's top-level sources unchanged. Optional joins
+        // can repeat the main table, but a section has a distinct reference.
+        if diagnostic_projection
+            && selection.has_extensions
+            && let Some((Some(main), _)) = selection.sources.first()
+        {
+            let mut braces = 0usize;
+            let mut parentheses = 0usize;
+            for (at, token) in clause.iter().enumerate() {
+                match FormQueryLexeme::classify(token) {
+                    FormQueryLexeme::OpenBrace => braces += 1,
+                    FormQueryLexeme::CloseBrace => braces = braces.saturating_sub(1),
+                    FormQueryLexeme::OpenParenthesis => parentheses += 1,
+                    FormQueryLexeme::CloseParenthesis => {
+                        parentheses = parentheses.saturating_sub(1)
+                    }
+                    _ => {}
+                }
+                if braces > 0
+                    && parentheses == 0
+                    && is_1c_query_keyword(token, Q_JOIN)
+                    && form_query_source_reference(&clause[at + 1..])
+                        .is_some_and(|table| table.to_lowercase() == main.to_lowercase())
+                {
+                    selection.braced_self_join = true;
+                    break;
+                }
+            }
         }
     }
     Some(selection)
