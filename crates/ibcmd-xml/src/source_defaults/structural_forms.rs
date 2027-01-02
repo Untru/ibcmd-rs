@@ -267,7 +267,7 @@ pub fn partial_form_title_order_equal(expected: &[u8], actual: &[u8]) -> bool {
     let root = source.root();
     if root.name().raw() != "Form"
         || namespace(root) != Some(FORM_NS)
-        || !matches!(attr(root, "version"), Some("2.20" | "2.21"))
+        || !matches!(attr(root, "version"), Some("2.20" | "2.21" | "2.22"))
         || attr(root, "xml:space").is_some()
         || !declares(root, "v8", CORE_NS)
         || super::scalar(root, "UseForFoldersAndItems") != Some("Items")

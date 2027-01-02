@@ -2762,7 +2762,7 @@ mod tests {
         const PATH: &str = "Catalogs/Items/Forms/Edit/Ext/Form.xml";
         let scope = "<UseForFoldersAndItems>Items</UseForFoldersAndItems>";
         let title = "<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Edited</v8:content></v8:item></Title>";
-        for version in ["2.20", "2.21"] {
+        for version in ["2.20", "2.21", "2.22"] {
             let form = |properties: &str| {
                 format!(
                     r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="{version}">{properties}<AutoCommandBar name="Bar" id="-1"/></Form>"#
