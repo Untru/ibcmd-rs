@@ -501,6 +501,7 @@ pub fn restamp_owned_descriptor(
     }
 
     let target = super::profile_for_version(version)?;
+    let old = ProfileId::V8_3_27;
     match kind {
         COMMON_TEMPLATE_KIND if target == ProfileId::V8_5_4 => {
             let resolver = ibcmd_ir::ir::MapResolver::default();
@@ -552,7 +553,6 @@ pub fn restamp_owned_descriptor(
             let object = decode_form_descriptor_row(record, form, target)?;
             let modern = encode_form_record(&object, target)?;
             if modern != *record {
-                let old = ProfileId::V8_3_27;
                 let previous = decode_form_descriptor_row(record, form, old)?;
                 anyhow::ensure!(
                     !previous.is_adopted() && encode_form_record(&previous, old)? == *record,
