@@ -85,6 +85,137 @@ fn edit(root: &Path, path: &str, old: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
+// Exercise argument conversion, dialect detection and physical row assembly
+// without opening a database or inheriting a machine's platform settings.
+fn plan_file_import(
+    root: &Path,
+    paths: &[&str],
+    published: &Rows,
+    platform: Option<crate::platform::PlatformSpec>,
+) -> Result<Stage> {
+    use crate::adapters::mssql_legacy::MssqlLegacyAdapter;
+    use crate::dropin::parse::{Common, ImportFilesRequest};
+    use ibcmd_config_apply::snapshot::StoredTimestamp;
+
+    let args = crate::dropin::import_files_args(&ImportFilesRequest {
+        common: Common {
+            db_path: Some(root.to_path_buf()),
+            platform,
+            ..Common::default()
+        },
+        threads: None,
+        base_dir: root.to_path_buf(),
+        archive: None,
+        files: paths.iter().map(|s| s.to_string()).collect(),
+        partial: true,
+        verify: true,
+        no_check: false,
+    });
+    let config = ConnectionConfig {
+        dbms: "File".into(),
+        db_server: String::new(),
+        db_name: String::new(),
+        db_user: None,
+        db_pwd: None,
+        password_source: None,
+        native_config: None,
+        format: crate::cli::InfobaseConfigFormat::Xml,
+        legacy_adapter: MssqlLegacyAdapter::from_legacy_selector(
+            platform.map_or(InfobaseConfigSourceVersion::V2_20, |p| p.xml_version()),
+        ),
+        xml_version_given: platform.is_some(),
+        file_infobase: Some(root.join("1Cv8.1CD")),
+        file_platform: platform,
+        postgres_snapshot: None,
+        trust_server_certificate: false,
+    };
+    let active = published
+        .iter()
+        .map(|(name, bytes)| StoredRow {
+            name: name.clone(),
+            part: 0,
+            creation: StoredTimestamp::File([0; 7]),
+            modified: StoredTimestamp::File([0; 7]),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes: bytes.as_ref().clone(),
+        })
+        .collect::<Vec<_>>();
+    plan_stage(
+        &config,
+        &args,
+        &SelectedSource::open(&config, &args)?,
+        &active,
+    )
+}
+
+#[test]
+fn partial_form_without_a_platform_writes_the_same_descriptor_and_body() -> Result<()> {
+    for path in [FORM, MODULE] {
+        let root = fixture()?;
+        let before = compile(&root)?;
+        if path == FORM {
+            edit(&root, FORM, "Corpus list probe FE3", "Edited")?;
+        } else {
+            fs::write(root.join(MODULE), "\u{feff}// Changed module\r\n")?;
+        }
+        let expected = partial(&root, &[path], &before)?;
+        let inferred = plan_file_import(&root, &[path], &before, None)?;
+        assert_eq!(inferred.rows.len(), 5);
+        assert!(
+            inferred.rows.iter().any(|row| {
+                row.file_name.ends_with(".0") && row.binary != *before[&row.file_name]
+            })
+        );
+        for row in inferred.rows {
+            if row.file_name != "versions" {
+                assert_eq!(row.binary, expected[&row.file_name]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_form_checks_service_format_and_complete_or_absent_stamps() -> Result<()> {
+    use crate::module_blob::deflate_raw;
+    let root = fixture()?;
+    let mut before = compile(&root)?;
+    let mut entries = before
+        .keys()
+        .filter(|name| !matches!(name.as_str(), "root" | "version" | "versions"))
+        .map(|name| format!(",\"{name}\",{}", uuid::Uuid::new_v4()))
+        .collect::<Vec<_>>();
+    edit(&root, FORM, "Corpus list probe FE3", "Edited")?;
+    for lone_stamp in [false, true] {
+        if lone_stamp {
+            entries.push(format!(",\"root\",{}", uuid::Uuid::new_v4()));
+        }
+        let plain = format!(
+            "\u{feff}{{1,{},\"\",{}{}}}",
+            entries.len() + 1,
+            uuid::Uuid::new_v4(),
+            entries.concat()
+        );
+        before.insert("versions".into(), Arc::new(deflate_raw(plain.as_bytes())?));
+        let result = plan_file_import(&root, &[FORM], &before, None);
+        if lone_stamp {
+            let error = result.err().context("accepted incomplete service stamps")?;
+            assert!(error.to_string().contains("service stamps"), "{error:#}");
+        } else {
+            result?;
+        }
+    }
+    let mut before = compile(&root)?;
+    before.insert(
+        "version".into(),
+        Arc::new(deflate_raw(b"{{217,0,{80327,0}}}")?),
+    );
+    let error = partial(&root, &[FORM], &before).unwrap_err();
+    assert!(error.to_string().contains("version format"), "{error:#}");
+    Ok(())
+}
+
 #[test]
 fn partial_form_accepts_the_measured_empty_group_and_list_defaults() -> Result<()> {
     let root = fixture()?;
@@ -938,12 +1069,28 @@ fn partial_list_reads_common_fields_from_the_same_snapshot_as_the_catalog() -> R
 #[test]
 fn partial_form_rejects_unmeasured_build_shape_and_dialect_before_staging() -> Result<()> {
     use crate::metadata_model::root::ConfigurationShape::{V68, V76};
-    use InfobaseConfigSourceVersion::{V2_20, V2_21};
+    use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
     let root = fixture()?;
     let before = compile(&root)?;
+    let id = ibcmd_restructure::configuration_service::parse_root_plain(
+        &crate::module_blob::inflate_raw(&before["root"])?,
+    )?
+    .configuration_uuid;
+    let descriptor =
+        crate::metadata_model::brace::parse_row(&crate::module_blob::inflate_raw(&before[&id])?)?;
+    for (build, shape, version) in [
+        ("8.3.27", (V68, false), V2_20),
+        ("8.5.1", (V76, false), V2_21),
+        ("8.5.4", (V76, true), V2_22),
+    ] {
+        let platform = crate::platform::for_xml_version(version)?;
+        assert_eq!(platform.display(), build);
+        partial::check_form_layout("Form", platform, shape, version)?;
+    }
     for (build, shape, version) in [
         ("8.3.27", (V76, false), V2_20),
         ("8.5.1", (V68, false), V2_21),
+        ("8.5.4", (V68, false), V2_22),
         ("8.5.1.1529", (V68, false), V2_21),
         ("8.5.1.1150", (V68, false), V2_21),
         ("8.3.27.2214", (V76, false), V2_20),
@@ -967,18 +1114,16 @@ fn partial_form_rejects_unmeasured_build_shape_and_dialect_before_staging() -> R
             &source,
             before.clone(),
             before.keys().cloned().collect(),
-            Some(shape),
+            Some((shape, &descriptor)),
         )
         .err()
         .context("accepted an unmeasured form layout")?;
         let message = format!("{error:#}");
-        for detail in [
-            "Form",
-            build,
-            &format!("{shape:?}"),
-            version.as_str(),
-            "--platform",
-        ] {
+        assert_eq!(
+            message.contains("--platform"),
+            matches!(build, "8.5.1" | "8.5.4")
+        );
+        for detail in ["Form", build, &format!("{shape:?}"), version.as_str()] {
             assert!(message.contains(detail), "{message}");
         }
     }

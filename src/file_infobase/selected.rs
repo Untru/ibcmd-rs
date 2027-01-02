@@ -329,10 +329,11 @@ fn plan_published(
         let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape_and_v79(
             &configuration,
         )?;
+        let storage = Some((shape, &configuration));
         return ibcmd_form_writer::with_container_settings(
             move || flags.clone(),
             false,
-            || plan_members(platform, file, source, published, names, Some(shape)),
+            || plan_members(platform, file, source, published, names, storage),
         );
     }
     plan_members(platform, file, source, published, names, None)
@@ -344,12 +345,12 @@ fn plan_members(
     source: &SelectedSource,
     published: BTreeMap<String, Arc<Vec<u8>>>,
     names: BTreeSet<String>,
-    shape: Option<partial::StoredShape>,
+    storage: Option<(partial::StoredShape, &crate::metadata_model::brace::Brace)>,
 ) -> Result<Stage> {
+    let shape = storage.map(|(shape, _)| shape);
     let partial = shape.is_some();
-    let active_version = ibcmd_restructure::configuration_service::parse_version_plain(
-        &ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?,
-    )?;
+    let version_bytes =
+        ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?;
     let active_versions =
         ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
             &ibcmd_restructure::configuration_service::inflate_complete_row(
@@ -376,13 +377,32 @@ fn plan_members(
         })
         .collect::<Result<Vec<_>>>()?;
     let owners = stored.resolve(&owner_names)?;
-    if let Some(shape) = shape {
-        for owner in &owners {
-            if matches!(owner.kind.as_str(), "Form" | "CommonForm") {
-                partial::measured_layout(&owner.kind, platform, shape, source.version)?;
-            }
-        }
-    }
+    let active_version = if let Some((shape, configuration)) = storage
+        && let Some(form) = owners
+            .iter()
+            .find(|owner| matches!(owner.kind.as_str(), "Form" | "CommonForm"))
+    {
+        let profile = partial::check_form_layout(&form.kind, platform, shape, source.version)?;
+        // Native V68 and V76 may omit all three stamps until the first
+        // partial import. V79 lists all three, including nil placeholders.
+        let stamps = ["root", "version", "versions"]
+            .into_iter()
+            .filter(|name| active_versions.entries.contains_key(*name))
+            .count();
+        ensure!(
+            stamps == 3 || (stamps == 0 && !shape.1),
+            "inconsistent partial form service stamps for stored shape {shape:?}"
+        );
+        let facts =
+            crate::metadata_model::root::export::configuration_service_facts(configuration)?;
+        crate::metadata_model::root::validate_service_version_plain(
+            &version_bytes,
+            facts.compatibility,
+            profile.as_str(),
+        )?
+    } else {
+        ibcmd_restructure::configuration_service::parse_version_plain(&version_bytes)?
+    };
     let mut delta = BTreeMap::<String, Vec<u8>>::new();
     let selected = source
         .selection

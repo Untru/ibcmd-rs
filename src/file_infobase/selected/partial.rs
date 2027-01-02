@@ -7,15 +7,57 @@ use crate::stored_objects::StoredObject;
 
 pub(super) type StoredShape = (crate::metadata_model::root::ConfigurationShape, bool);
 
-/// The target determines both the descriptor revision and body layout,
-/// including on a carried V68 base. XML alone identifies only a release.
-pub(super) fn measured_layout(
-    kind: impl std::fmt::Display,
+/// The registry exposes a release only when all its builds agree on the
+/// form layout. A carried V68 needs a measured target for the upgrade.
+pub(super) fn check_form_layout(
+    kind: &str,
+    platform: crate::platform::PlatformSpec,
+    shape: StoredShape,
+    version: InfobaseConfigSourceVersion,
+) -> Result<InfobaseConfigSourceVersion> {
+    use crate::metadata_model::root::ConfigurationShape::{V68, V76};
+    use InfobaseConfigSourceVersion::{V2_20, V2_21, V2_22};
+
+    if platform.xml_version() == version {
+        match (shape, version) {
+            ((V68, false), V2_20) | ((V76, false), V2_21) | ((V76, true), V2_22) => {
+                return Ok(version);
+            }
+            ((V68, false), V2_21 | V2_22) => {
+                let build = if version == V2_21 {
+                    "8.5.1.1621"
+                } else {
+                    "8.5.4.2145"
+                };
+                ensure!(
+                    platform.is_exact_build(),
+                    "ambiguous partial {kind} target {platform}, stored shape {shape:?}, XML {}. Specify --platform={build} for the measured upgrade",
+                    version.as_str()
+                );
+                if platform.display() == build {
+                    return Ok(V2_20);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(anyhow!(
+        "no measured partial {kind} writer for {platform}, stored shape {shape:?}, XML {}",
+        version.as_str()
+    ))
+}
+
+pub(super) fn template_layout(
+    kind: TemplateKind,
     platform: crate::platform::PlatformSpec,
     shape: StoredShape,
     version: InfobaseConfigSourceVersion,
 ) -> Result<crate::platform::FormLayout> {
     use crate::metadata_model::root::ConfigurationShape::{V68, V76};
+    ensure!(
+        kind != TemplateKind::AddIn,
+        "no measured partial {kind} writer"
+    );
     let measured = matches!(
         (platform.display(), shape),
         ("8.3.27.2214", (V68, false))
@@ -28,19 +70,6 @@ pub(super) fn measured_layout(
         version.as_str()
     );
     Ok(platform.form_layout())
-}
-
-pub(super) fn template_layout(
-    kind: TemplateKind,
-    platform: crate::platform::PlatformSpec,
-    shape: StoredShape,
-    version: InfobaseConfigSourceVersion,
-) -> Result<crate::platform::FormLayout> {
-    ensure!(
-        kind != TemplateKind::AddIn,
-        "no measured partial {kind} writer"
-    );
-    measured_layout(kind, platform, shape, version)
 }
 
 pub(super) fn existing_scalar_route(
