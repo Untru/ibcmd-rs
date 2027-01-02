@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aggregates;
+pub mod appearance_styles;
 mod comparison;
 pub mod config_dump_info;
 pub mod dcs;

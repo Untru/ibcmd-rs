@@ -788,6 +788,14 @@ fn convert_block(
         if top {
             declare(&mut scope_out, &mut declarations, SCHEMA);
         }
+        let typed = |namespace: &str, local: &str| {
+            attributes.iter().any(|(key, value)| {
+                key == "xsi:type"
+                    && scope_in
+                        .expand(value)
+                        .is_ok_and(|(ns, name)| ns == namespace && name == local)
+            })
+        };
         let mut out_attributes = Vec::new();
         for (key, value) in &attributes {
             if key == "xsi:type" {
@@ -806,7 +814,10 @@ fn convert_block(
                 ));
             } else if key.contains(':') && !key.starts_with("xsi:") {
                 return Err(anyhow!("an attribute {key} is not measured"));
-            } else if key == "ref" && value.contains(':') {
+            } else if key == ibcmd_form_schema::appearance::FONT_REF
+                && typed(UI, "Font")
+                && value.contains(':')
+            {
                 let (namespace, local) = scope_in.expand(value)?;
                 let fixed = match namespace.as_str() {
                     STYLE => "style",
@@ -839,14 +850,6 @@ fn convert_block(
                 out_attributes.push((key.clone(), value.clone()));
             }
         }
-        let typed = |namespace: &str, local: &str| {
-            attributes.iter().any(|(key, value)| {
-                key == "xsi:type"
-                    && scope_in
-                        .expand(value)
-                        .is_ok_and(|(ns, name)| ns == namespace && name == local)
-            })
-        };
         let next_text = if !tag.self_closing && tag_index + 1 < tags.len() {
             Some(&text[tag.end..tags[tag_index + 1].start])
         } else {
@@ -2818,6 +2821,24 @@ mod tests {
                 lines - usize::from(!final_break)
             );
         }
+    }
+
+    #[test]
+    fn only_a_typed_font_uses_ref_as_a_style() -> Result<()> {
+        let configuration = ListConfiguration {
+            type_id: &|_, _| unreachable!(),
+            style_item: &|name| Err(anyhow!("unexpected style lookup: {name}")),
+            object: &|_| unreachable!(),
+        };
+        let raw =
+            r#"<dcscor:value ref="style:Literal" xsi:type="xs:string">style:Text</dcscor:value>"#;
+        let text = convert_block(raw, &configuration, DCSSET, 0, false)?;
+        assert!(text.contains(r#"ref="style:Literal""#));
+        assert!(text.contains(">style:Text<"));
+        let font = raw.replace("xs:string", "v8ui:Font");
+        let error = convert_block(&font, &configuration, DCSSET, 0, false).unwrap_err();
+        assert!(error.to_string().contains("Literal"));
+        Ok(())
     }
 
     #[test]

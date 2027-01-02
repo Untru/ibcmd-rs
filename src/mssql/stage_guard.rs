@@ -937,9 +937,9 @@ impl FileSink for TreeComparer {
                 if matches
                     || partial_help_doctype_matches(&relative, bytes, source)
                     || (relative.ends_with("/Ext/Form.xml")
-                        && ibcmd_xml::source_defaults::partial_form_title_order_equal(
+                        && (ibcmd_xml::source_defaults::partial_form_title_order_equal(
                             source, bytes,
-                        ))
+                        ) || ibcmd_xml::appearance_styles::equivalent(source, bytes)))
                     || (relative.ends_with("/Ext/Template.xml")
                         && ibcmd_xml::dcs_template_source_equivalent(source, bytes))
                 {

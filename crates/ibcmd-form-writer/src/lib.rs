@@ -2663,6 +2663,37 @@ fn appearance_style(source: Option<&dyn MetadataSource>, name: &str) -> Result<O
     }
 }
 
+/// A list emits its own UUIDs after the settings subtree is detached.
+/// Give it the canonical prefix even when the alias was declared on Form.
+fn resolve_appearance_styles<'a>(
+    form: &'a str,
+    source: Option<&dyn MetadataSource>,
+) -> Result<std::borrow::Cow<'a, str>> {
+    let mut output = String::new();
+    let mut cursor = 0;
+    for reference in ibcmd_xml::appearance_styles::references(form)? {
+        let replacement = if reference.is_style()
+            && !reference.in_list
+            && let Some(id) = appearance_style(source, &reference.name)?
+        {
+            format!("0:{id}")
+        } else {
+            reference.canonical()
+        };
+        let span = reference.span;
+        if &form[span.clone()] != replacement.as_str() {
+            output.push_str(&form[cursor..span.start]);
+            output.push_str(&replacement);
+            cursor = span.end;
+        }
+    }
+    if cursor == 0 {
+        return Ok(std::borrow::Cow::Borrowed(form));
+    }
+    output.push_str(&form[cursor..]);
+    Ok(std::borrow::Cow::Owned(output))
+}
+
 /// A dynamic list's whole settings bag, with the configuration lookups the
 /// re-spelling needs.
 fn native_dynamic_list_bag(
@@ -8587,31 +8618,15 @@ fn native_form_body_blockers(properties: &FormXmlBodyProperties) -> Vec<String> 
     blockers
 }
 
-/// The whole body of a form, in the shape the platform stores it.
-/// The form-wide `<ConditionalAppearance>` of a Form.xml, verbatim.
-///
-/// It is the only element of that name without a prefix: a dynamic list's is
-/// `<dcsset:conditionalAppearance>`.
-fn form_attributes_conditional_appearance_source(xml: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(xml).ok()?;
-    let start = text.find("<ConditionalAppearance>")?;
-    let close = "</ConditionalAppearance>";
-    let end = text[start..].find(close)? + start + close.len();
-    Some(text[start..end].to_string())
-}
-
 /// The storage document the attributes section closes with, carrying the
 /// form-wide conditional appearance.
 ///
 /// The rule of `findings/conditional-appearance.md`: the subtree renamed to
 /// `conditionalAppearance`, `dcsset:` dropped from element names and
-/// `xsi:type` values, indentation relative to the subtree, CRLF, and a
-/// `style:<Name>` the configuration declares rewritten to `0:<its uuid>`;
-/// wrapped in the fixed ten-namespace `<Settings>` header.
-fn native_conditional_appearance_settings(
-    subtree: &str,
-    source: Option<&dyn MetadataSource>,
-) -> Result<String> {
+/// `xsi:type` values, indentation relative to the subtree and CRLF inside
+/// the fixed ten-namespace `<Settings>` header. Style references have
+/// already been resolved in the enclosing form's namespace scope.
+fn native_conditional_appearance_settings(subtree: &str) -> Result<String> {
     const HEADER: &str = concat!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
         "<Settings xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" ",
@@ -8641,37 +8656,7 @@ fn native_conditional_appearance_settings(
         };
         lines.push(line);
     }
-    let mut body = lines.join("\r\n");
-    body = body
-        .replace("<ConditionalAppearance>", "<conditionalAppearance>")
-        .replace("</ConditionalAppearance>", "</conditionalAppearance>")
-        .replace("<dcsset:", "<")
-        .replace("</dcsset:", "</")
-        .replace("xsi:type=\"dcsset:", "xsi:type=\"");
-    // `style:<Name>` in a colour's text and in a font's `ref`.
-    let mut out = String::with_capacity(body.len());
-    let mut rest = body.as_str();
-    while let Some(at) = rest.find("style:") {
-        let (before, after) = rest.split_at(at);
-        out.push_str(before);
-        let name_len = after["style:".len()..]
-            .find(['<', '"'])
-            .ok_or_else(|| anyhow!("a conditional appearance style reference does not end"))?;
-        let name = &after["style:".len().."style:".len() + name_len];
-        let declared = appearance_style(source, name)?;
-        match declared {
-            Some(uuid) => {
-                out.push_str("0:");
-                out.push_str(&uuid);
-            }
-            None => {
-                out.push_str("style:");
-                out.push_str(name);
-            }
-        }
-        rest = &after["style:".len() + name_len..];
-    }
-    out.push_str(rest);
+    let out = ibcmd_xml::appearance_styles::settings_body(&lines.join("\r\n"));
     let document = format!("{HEADER}{out}\r\n</Settings>");
     Ok(format!(
         "{{#base64:{}}}",
@@ -9811,7 +9796,7 @@ fn format_native_form_body_with_bindings(
             .attributes_conditional_appearance_source
             .as_deref()
         {
-            Some(subtree) => native_conditional_appearance_settings(subtree, source)?,
+            Some(subtree) => native_conditional_appearance_settings(subtree)?,
             None => NATIVE_EMPTY_SETTINGS.to_string(),
         },
     ))
@@ -9831,6 +9816,8 @@ fn compile_native_form_body_8_3_inner(
     defaults: RootPatchDefaults,
 ) -> Result<String> {
     validate_form_xml_document(form_xml)?;
+    let resolved = resolve_appearance_styles(std::str::from_utf8(form_xml)?, source)?;
+    let form_xml = resolved.as_bytes();
     let properties = if inherited_form.is_some() {
         parse_writable_form(form_xml)?
     } else {
@@ -11174,8 +11161,7 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
             DcsChildParseOutcome::Typed(value) => Some(value),
             DcsChildParseOutcome::Unsupported(_) | DcsChildParseOutcome::Absent => None,
         };
-    let attributes_conditional_appearance_source =
-        form_attributes_conditional_appearance_source(xml);
+    let attributes_conditional_appearance_source = ibcmd_xml::appearance_styles::form_section(xml);
     let mut reader = quick_xml::NsReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut path = Vec::<String>::new();

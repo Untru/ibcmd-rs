@@ -86,6 +86,7 @@ pub mod appearance {
     pub const SECTION_NAME: &[u8] = b"ConditionalAppearance";
     pub const FILTER_NAME: &[u8] = b"filter";
     pub const VALUE_NAME: &[u8] = b"value";
+    pub const FONT_REF: &str = "ref";
     pub const LEFT: &[u8] = b"left";
     pub const RIGHT: &[u8] = b"right";
 

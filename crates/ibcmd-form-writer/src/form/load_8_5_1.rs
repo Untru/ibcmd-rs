@@ -45,6 +45,7 @@ use ibcmd_format_schema::form_v85_slots as sweep;
 use ibcmd_metadata_source::MetadataSource;
 use ibcmd_schema::form_slots;
 use ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant;
+use ibcmd_xml::edits::borrowed_span;
 
 const FORM_ITEM_CLASS_UUID: &str = form_schema::FORM_ITEM_CLASS_UUID;
 const FORM_COMMAND_CLASS_UUID: &str = form_schema::FORM_COMMAND_CLASS_UUID;
@@ -198,19 +199,6 @@ fn version_attribute(
         }
     }
     Ok(None)
-}
-
-fn borrowed_span(xml: &[u8], token: &[u8]) -> Result<std::ops::Range<usize>> {
-    let start = token
-        .as_ptr()
-        .addr()
-        .checked_sub(xml.as_ptr().addr())
-        .context("missing Form root span")?;
-    let end = start
-        .checked_add(token.len())
-        .context("invalid Form root span")?;
-    anyhow::ensure!(xml.get(start..end) == Some(token), "invalid Form root span");
-    Ok(start..end)
 }
 
 /// Supply the owning descriptor's dialect before dispatching to any writer.

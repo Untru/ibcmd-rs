@@ -200,32 +200,15 @@ pub(super) fn check_catalog_scalars(stored: &[u8], requested: &[u8]) -> Result<(
     Ok(())
 }
 
-/// Only previously exported appearance values can establish a literal
-/// reference. Titles and filter strings can contain identical text.
+/// A matching title or filter string grants no literal style exception.
 pub(super) fn previous_form_styles(previous: &[u8]) -> Result<BTreeSet<String>> {
-    use crate::metadata_model::xml::parse_element_tree;
-    let form = parse_element_tree(previous)?;
-    let mut styles = BTreeSet::new();
-    let mut stack = vec![(&form, false)];
-    while let Some((node, appearance)) = stack.pop() {
-        let appearance = appearance
-            || matches!(
-                node.name.as_str(),
-                "ConditionalAppearance" | "conditionalAppearance"
-            );
-        if appearance {
-            let value = match node.attr("type") {
-                Some("v8ui:Color") => Some(node.text.trim()),
-                Some("v8ui:Font") => node.attr("ref"),
-                _ => None,
-            };
-            if let Some(name) = value.and_then(|v| v.strip_prefix("style:")) {
-                styles.insert(name.to_owned());
-            }
-        }
-        stack.extend(node.children.iter().map(|child| (child, appearance)));
-    }
-    Ok(styles)
+    Ok(
+        ibcmd_xml::appearance_styles::references(std::str::from_utf8(previous)?)?
+            .into_iter()
+            .filter(ibcmd_xml::appearance_styles::Reference::is_style)
+            .map(|reference| reference.name)
+            .collect(),
+    )
 }
 
 pub(super) struct Assets<'a> {

@@ -13,7 +13,7 @@ use std::fmt;
 pub struct XmlEditError(String);
 
 impl XmlEditError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 }
@@ -25,6 +25,21 @@ impl fmt::Display for XmlEditError {
 }
 
 impl std::error::Error for XmlEditError {}
+
+/// Check the byte span of a token borrowed by a slice-based XML reader.
+pub fn borrowed_span(xml: &[u8], token: &[u8]) -> Result<std::ops::Range<usize>, XmlEditError> {
+    let invalid = || XmlEditError::new("invalid borrowed XML span");
+    let start = token
+        .as_ptr()
+        .addr()
+        .checked_sub(xml.as_ptr().addr())
+        .ok_or_else(invalid)?;
+    let end = start.checked_add(token.len()).ok_or_else(invalid)?;
+    if xml.get(start..end) != Some(token) {
+        return Err(invalid());
+    }
+    Ok(start..end)
+}
 
 /// One element of a written XML document, located by byte offsets.
 #[derive(Debug, Clone)]

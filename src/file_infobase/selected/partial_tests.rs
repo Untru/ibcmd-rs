@@ -968,7 +968,58 @@ fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
     let standard = layout.replace("web:Red", "style:NegativeTextColor");
     pack(&standard, &context)?;
     let (list, form) = standard.split_once("<ConditionalAppearance>").unwrap();
+    let alias = |xml: &str| {
+        xml.replace("xmlns:style=", "xmlns:d5p1=")
+            .replace("style:", "d5p1:")
+    };
+    assert_eq!(
+        pack(&alias(&standard), &context)?.blob,
+        pack(&standard, &context)?.blob
+    );
+    let collision = alias(&standard).replacen(
+        r#"<dcscor:value xsi:type="v8ui:Color">d5p1:NegativeTextColor"#,
+        r#"<dcscor:value xmlns:style="http://v8.1c.ru/8.1/data/ui/colors/web" xsi:type="v8ui:Color">d5p1:Missing"#,
+        1,
+    );
+    let error = pack(&collision, &context).unwrap_err();
+    assert!(format!("{error:#}").contains("d5p1:Missing"), "{error:#}");
+    let literal = standard.replace(">A</dcsset:right>", ">style:JustText</dcsset:right>");
+    assert!(literal.contains("style:JustText"));
+    assert!(!partial::previous_form_styles(literal.as_bytes())?.contains("JustText"));
+    assert_ne!(
+        pack(&literal, &context)?.blob,
+        pack(&standard, &context)?.blob
+    );
+    let shadowed = form.replace(
+        r#"<dcscor:value xsi:type="v8ui:Color">style:NegativeTextColor"#,
+        r#"<dcscor:value xmlns:style="http://v8.1c.ru/8.1/data/ui/colors/web" xsi:type="v8ui:Color">style:Red"#,
+    );
+    let shadowed = format!("{list}<ConditionalAppearance>{shadowed}");
+    assert!(shadowed.contains("style:Red"));
+    assert!(!partial::previous_form_styles(shadowed.as_bytes())?.contains("Red"));
+    pack(&shadowed, &context)?;
     for (missing, xml) in [
+        (
+            "AliasedList",
+            alias(&standard.replacen("NegativeTextColor", "AliasedList", 1)),
+        ),
+        (
+            "AliasedForm",
+            alias(&format!(
+                "{list}<ConditionalAppearance>{}",
+                form.replace("NegativeTextColor", "AliasedForm")
+            )),
+        ),
+        (
+            "AliasedFont",
+            alias(&format!(
+                "{list}<ConditionalAppearance>{}",
+                form.replace(
+                    r#"xsi:type="v8ui:Color">style:NegativeTextColor</dcscor:value>"#,
+                    r#"xsi:type="v8ui:Font" ref="style:AliasedFont"/>"#,
+                )
+            )),
+        ),
         (
             "MissingList",
             standard.replacen("NegativeTextColor", "MissingList", 1),
