@@ -587,7 +587,9 @@ impl Batch<'_> {
             // The same spelling applies to the form and its snapshot.
             if matches(self.default_importance())?
                 || (context.source_version != Version::V2_20
-                    && self.platform.is_none_or(|p| !p.is_exact_build())
+                    && self
+                        .platform
+                        .is_none_or(|p| !p.is_exact_build() || p.has_only_format_evidence())
                     && matches(!self.default_importance())?)
             {
                 let packed = stored.to_vec();

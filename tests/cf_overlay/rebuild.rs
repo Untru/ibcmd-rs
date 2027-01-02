@@ -813,7 +813,13 @@ fn unchanged_default_button_accepts_both_supported_build_spellings() {
             xml.contains("<ButtonImportance>Main</ButtonImportance>"),
             main
         );
-        for platform in [None, Some("8.5.1"), Some(build)] {
+        for platform in [
+            None,
+            Some("8.5.1"),
+            Some("8.5.1.1621"),
+            Some("8.5.4.2145"),
+            Some(build),
+        ] {
             let out = dir.join(format!("{build}-{}.cf", platform.unwrap_or("auto")));
             unchanged(overlay_batch(&marked, &out, &[(KEY, &file)], platform));
             assert_retained(&marked, &out, KEY);
