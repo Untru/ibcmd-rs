@@ -662,8 +662,9 @@ pub struct CfOverlayArgs {
     /// Omitted properties revert to import defaults. Omitted controls are removed.
     /// Unchanged XML keeps the original row. Change its module in a separate call.
     /// Items come from the container. Files beside Form.xml are ignored.
-    /// An edit in an 8.5 container writes root 59 even for XML 2.20.
-    /// Check warnings for reset properties and handlers.
+    /// --platform selects the layout for edits. Otherwise XML 2.21/2.22 writes
+    /// root 59. XML 2.20 writes 59 for a stored root 59 or an 8.5 Configuration
+    /// tuple and 50 otherwise. Check warnings for upgrades and resets.
     #[arg(long = "form-xml", value_name = "KEY=FILE")]
     pub form_xml: Vec<String>,
 }

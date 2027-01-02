@@ -65,7 +65,7 @@ pub fn replace_form_body(
 
 pub struct FormTarget {
     pub adopted: bool,
-    /// Set only for XML 2.20 supplied to a modern container.
+    /// Set only for XML 2.20 being written as root 59.
     pub promote_to: Option<ibcmd_format_schema::ProfileId>,
 }
 

@@ -8,3 +8,4 @@
 - [ ] 6. Check root 59 from XML 2.20, literal newlines and reset warnings (#1646).
 - [ ] 7. Verify descriptor failures, ownership and batch updates (#1646).
 - [ ] 8. Verify handler warnings, adoption errors and no-op reports (#1646).
+- [ ] 9. Check carried and mixed roots in CF and CFE, per-form dialects, upgrade warnings and explicit targets (#1646).

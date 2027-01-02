@@ -2043,6 +2043,7 @@ struct OverlaySource {
 
 struct CliOverlayCodec<'a> {
     forms: Option<BTreeMap<String, Vec<u8>>>,
+    platform: Option<crate::platform::PlatformSpec>,
     warnings: Vec<String>,
     unchanged_forms: BTreeSet<String>,
     sources: BTreeMap<&'a str, &'a OverlaySource>,
@@ -2067,9 +2068,13 @@ impl OverlayCodec for CliOverlayCodec<'_> {
                 .filter(|(_, input)| input.family == OverlaySourceFamily::FormXml)
                 .map(|(&name, input)| (name, input.bytes.as_slice()))
                 .collect();
-            let rebuilt =
-                crate::mssql_dump::rebuild_overlay_forms(entries, requests, self.is_extension)
-                    .map_err(|error| format!("{error:#}"))?;
+            let rebuilt = crate::mssql_dump::rebuild_overlay_forms(
+                entries,
+                requests,
+                self.is_extension,
+                self.platform,
+            )
+            .map_err(|error| format!("{error:#}"))?;
             self.warnings = rebuilt.warnings;
             self.forms = Some(rebuilt.rows);
         }
@@ -2308,6 +2313,7 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
     let is_extension = !has_entry("versions") && has_entry("configinfo") && !has_entry("root");
     let mut codec = CliOverlayCodec {
         forms: None,
+        platform: args.platform,
         warnings: Vec::new(),
         unchanged_forms: BTreeSet::new(),
         sources: sources

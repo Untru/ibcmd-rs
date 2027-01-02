@@ -3030,7 +3030,9 @@ pub(super) fn write_source_asset_inner(
                     // An 8.5 body's item records carry 8.5 revisions the
                     // picture-owner scan does not know; its down-converted
                     // layout names the same owners in the 8.3.27 shape.
-                    let item_assets = if let Some(overlay) = overlay {
+                    let item_assets = if overlay.as_ref().is_some_and(|o| o.xml_only) {
+                        Vec::new()
+                    } else if let Some(overlay) = overlay {
                         overlay.handlers = ibcmd_form_body::form_handler_bindings(
                             &original_body.layout,
                             &body.trailing,
