@@ -892,9 +892,9 @@ impl DcsStorageDocuments {
 /// its source `Template.xml`.
 ///
 /// `style_items` maps a configuration `StyleItem` name to its uuid; a style
-/// reference to one of them is stored as `0:<uuid>`, any other style name as
-/// the QName it is. `types` resolves configuration types to their `TypeId`;
-/// a reference it cannot resolve is stored by name.
+/// reference to one of them is stored as `0:<uuid>`. `types` resolves
+/// configuration types to their `TypeId` and controls whether a name
+/// can remain literal when the writer cannot store an ID.
 pub fn compile_dcs_schema_storage_documents(
     source: &[u8],
     style_items: &BTreeMap<String, String>,
@@ -1790,6 +1790,14 @@ impl Writer<'_> {
                             declarations.qname(&value_uri, value_local, false)
                         }
                     }
+                    None if key_out == "ref"
+                        && !value_prefix.is_empty()
+                        && !self.types.allow_unresolved_type() =>
+                    {
+                        return Err(DcsSchemaTemplateError::Malformed(format!(
+                            "unbound DCS reference {value}"
+                        )));
+                    }
                     _ => value.to_string(),
                 }
             };
@@ -1822,7 +1830,17 @@ impl Writer<'_> {
                         ));
                     }
                     let (prefix, local) = split_qname(&text);
-                    let text_uri = resolve_with(source_scopes, &own_source, prefix)
+                    let resolved = resolve_with(source_scopes, &own_source, prefix);
+                    // A reordered type run also enters this literal writer.
+                    // A bound import cannot trade physical IDs for XML order.
+                    if !self.types.allow_unresolved_type()
+                        && (resolved == Some(CURRENT_CONFIG) || resolved.is_none())
+                    {
+                        return Err(DcsSchemaTemplateError::Malformed(format!(
+                            "cannot store DCS type {text} by ID"
+                        )));
+                    }
+                    let text_uri = resolved
                         .ok_or(DcsSchemaTemplateError::UnsupportedSource(
                             "a type QName uses an unbound namespace prefix",
                         ))?
@@ -1849,6 +1867,11 @@ impl Writer<'_> {
                                 }
                                 declarations.qname(&text_uri, local, false)
                             }
+                        }
+                        None if !prefix.is_empty() && !self.types.allow_unresolved_type() => {
+                            return Err(DcsSchemaTemplateError::Malformed(format!(
+                                "unbound DCS color {text}"
+                            )));
                         }
                         _ => text.clone(),
                     }
@@ -2540,6 +2563,23 @@ mod tests {
         ));
         assert!(!stored.contains("<TypeId"));
         assert!(kept_by_name.type_ids().is_empty());
+
+        struct Bound<'a>(&'a dyn DcsStorageTypeResolver);
+        impl DcsStorageTypeResolver for Bound<'_> {
+            fn generated_type_id(&self, name: &str) -> Option<String> {
+                self.0.generated_type_id(name)
+            }
+
+            fn allow_unresolved_type(&self) -> bool {
+                false
+            }
+        }
+        let bound = Bound(&types);
+        assert_eq!(primary(&compile(&source, &bound)), storage(&expected));
+        let error =
+            compile_dcs_schema_storage_documents(reordered.as_bytes(), &BTreeMap::new(), &bound)
+                .expect_err("a bound writer cannot fall back to type names");
+        assert!(error.to_string().contains("CatalogRef.Б"));
     }
 
     #[test]
