@@ -5302,8 +5302,10 @@ fn composer_path<'a>(path: &'a str, attributes: &[FormXmlAttribute]) -> Option<&
     if ty == FormRootPropertyBagSchema::SETTINGS_COMPOSER_TYPE {
         return Some(path);
     }
-    let owner = ibcmd_schema::parse_generated_metadata_owner(ty)?;
-    if owner.role() == Role::Object && owner.family() == Family::Report {
+    if ty == FormRootPropertyBagSchema::REPORT_OBJECT_TYPE
+        || ibcmd_schema::parse_generated_metadata_owner(ty)
+            .is_some_and(|owner| owner.role() == Role::Object && owner.family() == Family::Report)
+    {
         return path.strip_prefix("SettingsComposer.");
     }
     None
@@ -29599,6 +29601,26 @@ mod tests {
         ]);
 
         assert!(form_item_asset_test_owners(&text).is_empty());
+    }
+
+    #[test]
+    fn report_composer_resolves_the_generic_and_the_generated_type() -> anyhow::Result<()> {
+        for (ty, expected) in [
+            ("cfg:ReportObject", Some("Settings")),
+            ("cfg:ReportObject.Probe", Some("Settings")),
+            ("cfg:DocumentObject.Probe", None),
+        ] {
+            let xml = format!(
+                "{FORM_XML_HEAD}<Attributes><Attribute name='Data' id='1'>\
+                 <Type><v8:Type>{ty}</v8:Type></Type></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            assert_eq!(
+                super::composer_path("Data.SettingsComposer.Settings", &props.attributes),
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]
