@@ -927,15 +927,6 @@ impl FileSink for TreeComparer {
         }
         let mut warning = None;
         let mut compare = |source: &[u8]| {
-            if let Comparison::Patch { stored, .. } = &self.comparison
-                && stored.contains(&relative)
-            {
-                // The indexed UI diff collapses whitespace, loses empty
-                // elements and caps the detail at three properties.
-                let leaves = ibcmd_form_writer::form_readback_differences(source, bytes)
-                    .unwrap_or_else(|error| vec![format!("Form.xml: {error:#}")]);
-                return (!leaves.is_empty()).then_some(Difference::Changed { leaves });
-            }
             let generated = if relative.ends_with("/Ext/Form.xml")
                 && match &self.comparison {
                     Comparison::BaseFree | Comparison::FreshImport | Comparison::Retained(_) => {
@@ -1008,6 +999,21 @@ impl FileSink for TreeComparer {
             } else {
                 compare_import_content(&relative, bytes, source, &mut warning)?
             };
+            if let Comparison::Patch { stored, .. } = &self.comparison
+                && stored.contains(&relative)
+            {
+                // The ordinary check above owns acceptance and handler warnings.
+                // Expand its capped diagnostic against the same import spelling.
+                let projected =
+                    ibcmd_form_writer::project_form_handler_slots_with_losses(source, false);
+                let request = projected.as_ref().map_or(source, |p| p.xml.as_slice());
+                let normalized = normalize_import_xml(&relative, request, None);
+                let details = ibcmd_form_writer::form_readback_differences(&normalized, bytes)
+                    .unwrap_or_else(|error| vec![format!("Form.xml: {error:#}")]);
+                return Some(Difference::Changed {
+                    leaves: if details.is_empty() { leaves } else { details },
+                });
+            }
             if self.allow_reader_edition
                 && relative == "Configuration.xml"
                 && ibcmd_xml::metadata::matches_configuration_reader_edition(source, bytes)
@@ -2129,6 +2135,34 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn stored_forms_accept_native_rewrites_and_list_only_remaining_losses() -> Result<()> {
+        let path = "CommonForms/Item/Ext/Form.xml";
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Events><Event name="OnOpen">Earlier</Event><Event name="OnOpen">Open</Event></Events><ChildItems><Button name="Run" id="1"><BackColor>auto</BackColor><TextColor>#112233</TextColor></Button></ChildItems></Form>"#;
+        let native = source
+            .replace(r#"<Event name="OnOpen">Earlier</Event>"#, "")
+            .replace("<BackColor>auto</BackColor>", "");
+        let check = |back: &str| {
+            let (_root, mut target) = comparer(&[(path, source.as_bytes())], &[]);
+            target.comparison = Comparison::Patch {
+                added: HashSet::new(),
+                stored: HashSet::from([path.to_owned()]),
+            };
+            produce(&target, path, back.as_bytes());
+            target.finish()
+        };
+        let accepted = check(&native)?;
+        assert!(accepted.differences.is_empty());
+        assert!(accepted.warnings.join("\n").contains("Earlier"));
+        let lost = check(&native.replace("<TextColor>#112233</TextColor>", ""))?;
+        let Difference::Changed { leaves } = &lost.differences[0].difference else {
+            anyhow::bail!("missing property must be a changed file");
+        };
+        assert_eq!(leaves.len(), 1, "{leaves:?}");
+        assert!(leaves[0].contains("TextColor"));
+        Ok(())
     }
 
     #[test]
