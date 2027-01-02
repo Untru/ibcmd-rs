@@ -5451,6 +5451,13 @@ fn native_table_property_bag(
         if scalar("SettingsNamedItemDetailedRepresentation").is_some() {
             bag.push(("4", flag("SettingsNamedItemDetailedRepresentation", false)));
         }
+        // An ordinary table can store a Custom period as its only pair,
+        // including when both dates are empty. It implies no list defaults.
+        if let Some(period) = &item.period {
+            let value = format_form_table_period_value(period)
+                .context("unsupported ordinary Table.Period")?;
+            bag.push((TableBagKey::Period.key(), value));
+        }
         if let Some(value) = scalar("ChoiceFoldersAndItems") {
             bag.push(("8", choice_folders_entry(value)?));
         }
@@ -5502,9 +5509,10 @@ fn native_table_property_bag(
                 }
                 Some(false) => {
                     settings
-                        || bag
-                            .iter()
-                            .all(|(key, _)| *key == TableBagKey::RowFilter.key())
+                        || bag.iter().all(|(key, _)| {
+                            *key == TableBagKey::RowFilter.key()
+                                || *key == TableBagKey::Period.key()
+                        })
                 }
                 None => false,
             };
@@ -29499,6 +29507,44 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_table_stores_an_explicit_period_without_list_defaults() -> anyhow::Result<()> {
+        let xml = format!(
+            r#"{FORM_XML_HEAD}<ChildItems><Table name="View" id="1">
+            <DataPath>Rows</DataPath>
+            <Period>
+                <v8:variant xsi:type="v8:StandardPeriodVariant">Custom</v8:variant>
+                <v8:startDate>0001-01-01T00:00:00</v8:startDate>
+                <v8:endDate>0001-01-01T00:00:00</v8:endDate>
+            </Period>
+            </Table></ChildItems><Attributes><Attribute name="Rows" id="2">
+            <Type><v8:Type>cfg:CatalogObject.Probe</v8:Type></Type>
+            </Attribute></Attributes></Form>"#
+        );
+        let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let item = &props.child_items[0];
+        let target = super::NativeItemTarget {
+            tag: item.tag.clone(),
+            id: item.id.clone(),
+            fresh_table_defaults: Some(false),
+            dynamic_list: false,
+            main_table_kind: None,
+            data_path: item.data_path.clone(),
+        };
+        let items = std::collections::BTreeMap::from([(item.name.clone(), target)]);
+        assert_eq!(
+            super::native_table_property_bag(item, &items, &props.attributes)?,
+            vec![(
+                super::TableBagKey::Period.key(),
+                format!(
+                    r##"{{"#",{},{{0,00010101000000,00010101000000}}}}"##,
+                    super::FORM_STANDARD_PERIOD_UUID,
+                )
+            )]
+        );
         Ok(())
     }
 
