@@ -202,7 +202,7 @@ pub fn read_change_context_with_build(
 ) -> Result<ChangeContext> {
     source.require_current(session)?;
     // Existing active/pending extension publication is a separate transition.
-    initial::require_environment(session, &source.configuration)?;
+    initial::check_environment(session, &source.configuration, true)?;
     let mut work = crate::portable::node_transition_required(&source.configuration)?;
     for role in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
         let names = session
@@ -352,7 +352,14 @@ pub fn apply_plan(
         first || plan.context_binding().is_some(),
         "existing File plan has no bound backend context"
     );
-    initial::require_environment(&mut session, &source.configuration)?;
+    initial::check_environment(
+        &mut session,
+        &source.configuration,
+        !first
+            && plan.structural_plan().is_none()
+            && plan.output().published_schema == source.configuration.published_schema
+            && plan.output().schema_storage == source.configuration.schema_storage,
+    )?;
     let output = plan.output();
     let state = if first {
         PortableConfigurationState::from(output.validate()?)

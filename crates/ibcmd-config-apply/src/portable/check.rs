@@ -664,6 +664,45 @@ pub(crate) fn has_descriptor_changes(source: &ConfigurationSnapshot) -> Result<b
     Ok(false)
 }
 
+/// Only a retained common module body may use the separated File registry
+/// profile. The ordinary planner still checks inventory, services and payload.
+pub(crate) fn single_common_module_edit(source: &ConfigurationSnapshot) -> Result<bool> {
+    use ibcmd_restructure::service_cache::COMMON_MODULE_KIND;
+    let old = Rows::new(&source.active)?;
+    let staged = Rows::new(&source.staged)?;
+    let route = SourceAssetRegistry
+        .route(COMMON_MODULE_KIND, SourceAssetRole::Module)
+        .context("missing CommonModule storage route")?;
+    let mut selected = None;
+    for name in staged.names() {
+        if is_service(name) || old.same_bytes(&staged, name) {
+            continue;
+        }
+        let RowName::Body { owner, suffix } = parse_row_name(name) else {
+            return Ok(false);
+        };
+        if route.suffix().strip_prefix('.') != Some(suffix)
+            || !old.contains(name)
+            || selected.is_some()
+        {
+            return Ok(false);
+        }
+        selected = Some(owner);
+    }
+    let Some(owner) = selected else {
+        return Ok(false);
+    };
+    let root = parse_root_plain(&old.plain(service::ROOT)?.context("missing active root")?)?;
+    let descriptor = old
+        .plain(&root.configuration_uuid)?
+        .context("missing active root descriptor")?;
+    let facts =
+        configuration_service_facts(&ibcmd_restructure::brace::parse_row_strict(&descriptor)?)?;
+    Ok(facts.children.iter().any(|(kind, ids)| {
+        kind == COMMON_MODULE_KIND && ids.iter().any(|id| id.eq_ignore_ascii_case(owner))
+    }))
+}
+
 /// Select the locked File census for the exact Rights body of one declared Role.
 pub(crate) fn retained_role_rights(source: &ConfigurationSnapshot) -> Result<Option<String>> {
     let old = Rows::new(&source.active)?;

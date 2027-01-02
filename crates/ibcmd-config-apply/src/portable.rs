@@ -15,8 +15,8 @@ pub use change::{ChangeContext, ExistingStructuralBuild, plan_change};
 pub(crate) use change::{
     ServiceRegistration, node_transition_required, registration_work, service_registration,
 };
-pub(crate) use check::validate_native_inventory_bindings;
 pub(crate) use check::{compare_held_descriptors, has_descriptor_changes, retained_role_rights};
+pub(crate) use check::{single_common_module_edit, validate_native_inventory_bindings};
 pub(crate) use eds_field::EdsPublication;
 pub(crate) use report_main_schema::ReportSchemaPublication;
 pub(crate) use structural::StructuralFacts;
