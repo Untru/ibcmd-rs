@@ -5567,6 +5567,62 @@ fn an_import_into_an_empty_infobase_stages_the_whole_tree() {
 
 #[cfg(unix)]
 #[test]
+fn formatted_empty_synonym_round_trips_through_fresh_import_and_bootstrap() {
+    let dir = scratch("empty-synonym");
+    let db = infobase(&dir, "empty");
+    let tree = dir.join("tree");
+    for (path, bytes) in files(&fixtures().join("tiny-xml")) {
+        let target = tree.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, bytes).unwrap();
+    }
+    let root = tree.join("Configuration.xml");
+    let original = fs::read_to_string(&root).unwrap();
+    let input = original.replacen(
+        "<Synonym/>",
+        "<Synonym>
+                <v8:item>
+                    <v8:lang>ru</v8:lang>
+                    <v8:content/>
+                </v8:item>
+            </Synonym>",
+        1,
+    );
+    assert_ne!(input, original);
+    fs::write(root, input).unwrap();
+
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        cmd.env("IBCMD_RS_STAGE_VERIFY", "1");
+        cmd
+    };
+    ok(&command()
+        .args(["infobase", "config", "import"])
+        .arg(db_path(&db))
+        .arg(&tree)
+        .output()
+        .unwrap());
+    let file_out = dir.join("file-export");
+    ok(&export(&db, &file_out));
+
+    let cf = dir.join("built.cf");
+    let cf_out = dir.join("cf-export");
+    for (operation, source, output) in [("bootstrap", &tree, &cf), ("export", &cf, &cf_out)] {
+        ok(&command()
+            .args(["cf", operation, "--platform", "8.5.1.1150"])
+            .arg(source)
+            .arg(output)
+            .output()
+            .unwrap());
+    }
+    for out in [file_out, cf_out] {
+        let xml = fs::read_to_string(out.join("Configuration.xml")).unwrap();
+        assert!(xml.contains("<Synonym/>"), "{xml}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn an_import_onto_the_same_configuration_loads_the_edit() {
     let dir = scratch("import-patch");
     let db = infobase(&dir, "tiny");

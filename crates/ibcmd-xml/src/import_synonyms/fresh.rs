@@ -146,11 +146,34 @@ fn rewrite(element: &XmlElement, ns: &Scope, pos: Position<'_>, dropped: &mut us
             if let Some(uri) = scope.get(child.name().prefix().unwrap_or_default())
                 && let Some(next) = descend(pos, uri, child.name().local())
             {
-                children.push(XmlNode::Element(rewrite(child, &scope, next, dropped)));
+                let before = *dropped;
+                let rewritten = rewrite(child, &scope, next, dropped);
+                // The form writer omits a root title with no translations.
+                if matches!(pos, Position::Form)
+                    && *dropped != before
+                    && rewritten.children().is_empty()
+                {
+                    continue;
+                }
+                children.push(XmlNode::Element(rewritten));
                 continue;
             }
         }
         children.push(node.clone());
+    }
+    if matches!(pos, Position::Localized)
+        && children.len() != element.children().len()
+        && children
+            .iter()
+            .all(|n| matches!(n, XmlNode::Text(t) if xml_space(t.value())))
+    {
+        // Discard indentation and the paired raw tags. The export writes
+        // a self-closing property, which the stage guard indexes as empty.
+        return XmlElement::with_parts(
+            element.name().clone(),
+            element.attributes().to_vec(),
+            Vec::new(),
+        );
     }
     element.with_children(children)
 }
@@ -238,7 +261,11 @@ mod tests {
         );
         let (result, count) = normalize(xml.as_bytes()).unwrap();
         assert_eq!(count, 4);
-        assert_eq!(result, xml.replace(EMPTY, "").as_bytes());
+        let expected = xml
+            .replace(EMPTY, "")
+            .replace("<r:ToolTip></r:ToolTip>", "<r:ToolTip/>")
+            .replace("<r:Synonym></r:Synonym>", "<r:Synonym/>");
+        assert_eq!(result, expected.as_bytes());
         assert!(normalize(&result).is_none());
     }
 
@@ -297,6 +324,7 @@ mod tests {
         );
         let (result, count) = normalize(xml.as_bytes()).unwrap();
         assert_eq!(count, 1);
-        assert_eq!(result, xml.replacen(EMPTY, "", 1).as_bytes());
+        let expected = xml.replacen(&format!("<Title>{EMPTY}</Title>"), "", 1);
+        assert_eq!(result, expected.as_bytes());
     }
 }

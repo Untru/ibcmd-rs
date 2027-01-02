@@ -2052,6 +2052,35 @@ mod tests {
     }
 
     #[test]
+    fn fresh_verification_matches_an_emptied_section_synonym_and_omitted_form_title() {
+        let item = "\n  <v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>\n";
+        for (path, template, property, exported) in [
+            (
+                "ChartsOfAccounts/Probe.xml",
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChartOfAccounts><Properties><StandardTabularSections><xr:StandardTabularSection name="ExtDimensionTypes">PROPERTY</xr:StandardTabularSection></StandardTabularSections></Properties></ChartOfAccounts></MetaDataObject>"#,
+                "xr:Synonym",
+                "<xr:Synonym/>",
+            ),
+            (
+                "CommonForms/Probe/Ext/Form.xml",
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core">PROPERTY<Width>10</Width></Form>"#,
+                "Title",
+                "",
+            ),
+        ] {
+            let input = template.replace("PROPERTY", &format!("<{property}>{item}</{property}>"));
+            let (_root, mut target) = comparer(&[(path, input.as_bytes())], &[]);
+            target.comparison = Comparison::FreshImport;
+            produce(
+                &target,
+                path,
+                template.replace("PROPERTY", exported).as_bytes(),
+            );
+            assert!(target.finish().unwrap().differences.is_empty(), "{path}");
+        }
+    }
+
+    #[test]
     fn fresh_chart_verification_requires_the_text_without_a_language() {
         let path = "ChartsOfAccounts/Probe.xml";
         let empty = "<v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>";
@@ -3238,6 +3267,44 @@ mod tests {
         }
     }
 
+    fn fresh_stages_verify_a_formatted_empty_catalog_synonym() {
+        use super::super::empty_stage::{prepare_cf_bootstrap, prepare_fresh_import};
+
+        let tree = scratch("fresh-empty-synonym");
+        exported_tree(&stage_rows(&fixture()), &tree);
+        let path = tree.join("Catalogs/CorpusList.xml");
+        let mut xml = fs::read_to_string(&path).unwrap();
+        let start = xml.find("<Synonym>").unwrap() + "<Synonym>".len();
+        let end = xml.find("</Synonym>").unwrap();
+        xml.replace_range(
+            start..end,
+            "\n  <v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>\n",
+        );
+        fs::write(path, xml).unwrap();
+        for stage in [
+            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20").unwrap(),
+        ] {
+            let failures = stage.failures().collect::<Vec<_>>();
+            assert!(failures.is_empty(), "{failures:#?}");
+            assert!(
+                stage
+                    .warnings()
+                    .any(|w| w.code == "empty_localized_content")
+            );
+            let rows = stage
+                .rows()
+                .map(|row| (row.file_name.clone(), row.blob.clone()))
+                .collect();
+            verify_staged_state(
+                &request(&tree, StageKind::FreshImport),
+                StateBase::Nothing,
+                &staged(&rows),
+            )
+            .unwrap();
+        }
+    }
+
     fn a_stage_that_exports_back_to_its_tree_passes() {
         let work = scratch("passes");
         let rows = stage_rows(&fixture());
@@ -3601,6 +3668,7 @@ mod tests {
         }
         fresh_charts_keep_separate_section_synonyms();
         fresh_import_omits_only_the_empty_translation();
+        fresh_stages_verify_a_formatted_empty_catalog_synonym();
         a_stage_that_exports_back_to_its_tree_passes();
         a_change_the_stage_does_not_carry_is_refused_and_named();
         a_change_the_stage_carries_passes();
