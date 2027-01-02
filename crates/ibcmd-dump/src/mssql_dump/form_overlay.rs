@@ -849,10 +849,18 @@ impl<'a> DescriptorIndex<'a> {
     fn export(&self, row: &ConfigRow, path: &Path) -> Result<Arc<Vec<u8>>> {
         let files = Arc::new(MemoryFiles::default());
         let output = OutputWriter::inline_to_sink(files.clone());
-        let context = DumpRowContext {
+        let predefined;
+        let mut context = DumpRowContext {
             output: &output,
             ..*self.context
         };
+        if row.file_name.contains('.') {
+            // Account and calculation lists can name other predefined
+            // items. Derive their lookup from the existing qualified
+            // form references only when a list is actually requested.
+            predefined = predefined_references(context.form_object_refs);
+            context.predefined_item_refs = &predefined;
+        }
         let dumped = dump_table_row(&context, row)?;
         if is_uuid_like_ascii(row.file_name.as_bytes()) {
             if let Some(reason) = dumped.model_fallback {
@@ -898,6 +906,25 @@ impl ContainerDescriptors for DescriptorIndex<'_> {
         cache.insert(path.to_owned(), bytes.clone());
         Ok(Some(bytes))
     }
+}
+
+fn predefined_references(refs: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut result = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    for (key, name) in refs {
+        let Some((_, id)) = metadata_owner_value_reference_key_parts(key) else {
+            continue;
+        };
+        result.insert(key.clone(), name.clone());
+        if !ambiguous.contains(id)
+            && let Some(previous) = result.insert(id.to_owned(), name.clone())
+            && previous != *name
+        {
+            result.remove(id);
+            ambiguous.insert(id);
+        }
+    }
+    result
 }
 
 fn descriptor_path(context: &DumpRowContext<'_>, id: &str) -> Option<PathBuf> {
@@ -1077,6 +1104,19 @@ mod tests {
                 .any(|warning| warning.contains("DateField") && warning.contains("OnChange"))
         );
         Ok(())
+    }
+
+    #[test]
+    fn predefined_names_remain_owner_scoped_when_ids_collide() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let key = |owner| metadata_owner_value_reference_key(owner, id);
+        let mut refs = BTreeMap::from([(key("Catalog.A"), "Catalog.A.First".to_string())]);
+        assert_eq!(predefined_references(&refs)[id], "Catalog.A.First");
+        refs.insert(key("Catalog.B"), "Catalog.B.Second".to_string());
+        let names = predefined_references(&refs);
+        assert!(!names.contains_key(id));
+        assert_eq!(names[&key("Catalog.A")], "Catalog.A.First");
+        assert_eq!(names[&key("Catalog.B")], "Catalog.B.Second");
     }
 
     #[test]

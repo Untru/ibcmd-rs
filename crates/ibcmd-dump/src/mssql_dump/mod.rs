@@ -5051,7 +5051,7 @@ fn prepare_dump_rows(
     };
     // Form export has its own forward predefined-item index below. Building
     // descriptor XML for inverse name lookup is only necessary for edits.
-    let predefined_item_refs = if needs_predefined_item_refs && !comparing_forms {
+    let predefined_item_refs = if needs_predefined_item_refs && overlay.is_none() {
         build_predefined_item_reference_index(list_inputs, &body_owners, &type_index, &object_refs)?
     } else {
         BTreeMap::new()
@@ -5076,7 +5076,7 @@ fn prepare_dump_rows(
         .filter(|(uuid, _)| metadata_value_owner_ids.contains(*uuid))
         .map(|(uuid, owner)| (uuid.clone(), owner.clone()))
         .collect::<BTreeMap<_, _>>();
-    let metadata_value_predefined_item_refs = if comparing_forms {
+    let metadata_value_predefined_item_refs = if overlay.is_some() {
         BTreeMap::new()
     } else {
         build_predefined_item_reference_index(
@@ -5179,7 +5179,15 @@ fn prepare_dump_rows(
 
     let mut field_rows = Vec::new();
     let model_export = if let Some(plan) = model_plan.filter(|_| !comparing_forms) {
-        if plan.has_descriptors() {
+        if overlay.is_some() {
+            Some(model_export::ModelExport::for_overlay(
+                plan,
+                metadata_texts,
+                &form_object_refs,
+                &type_index,
+                active_extension.as_deref(),
+            ))
+        } else if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
             if matches!(source, SourceOrigin::CfUpdate(_))
                 && !predefined_names.is_disjoint(&file_names_owned)
