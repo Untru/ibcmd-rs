@@ -11,7 +11,7 @@ use crate::{
     compiler::artifact::{PackageIntent, discover_source_package, validate_output_intent},
     legacy_version::InfobaseConfigSourceVersion as Version,
     metadata_model::xml::{Element, MetadataXml},
-    mssql::{base_free_cf::base_free_entries, strict_import_content_equal},
+    mssql::{base_free_cf::target_entries, strict_import_content_equal},
     mssql_dump::{
         config_save::{write_rows_cf_guarded_with_policy, write_rows_cfe_with_policy},
         export_verified_ordinary_cf_entries_to_source,
@@ -535,7 +535,8 @@ fn build(
                 requested.is_none_or(|requested| requested == version),
                 "requested platform XML dialect differs from the source"
             );
-            let rows = base_free_entries(&copy, version)?;
+            let target = request.common.platform.map(|p| p.xml_version().as_str());
+            let rows = target_entries(&copy, version, target)?;
             let rendered = scratch.join("rendered");
             let (_, paths) = export_verified_ordinary_cf_entries_to_source(
                 "storage:cf-cli",

@@ -1,5 +1,5 @@
 //! Native selected-file import: a sparse delta over a held ordinary Config.
-//! This does not materialize an XML tree of the target or import unrelated assets.
+//! Partial file imports compare both exports in memory before writing ConfigSave.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -28,8 +28,13 @@ use crate::stored_objects::{ConfigSource, StoredConfiguration, object_of_path};
 
 use super::Stage;
 
+mod partial;
+#[cfg(test)]
+mod partial_tests;
+mod snapshot;
+
 struct SelectedSource {
-    held: HeldSourceRoot,
+    held: Arc<HeldSourceRoot>,
     selection: FilesSelection,
     version: InfobaseConfigSourceVersion,
     partial: bool,
@@ -65,9 +70,8 @@ impl SelectedSource {
         };
         let mut version = None;
         for owner in selection.owners() {
-            let xml = held.source_bytes(owner)?;
-            let dialect = crate::mssql::source_xml_version_from_bytes(&xml)?
-                .with_context(|| format!("{owner}: missing XML dialect"))?;
+            let dialect =
+                partial::owner_dialect(&held, owner, partial && config.file_infobase.is_some())?;
             let found = <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(&dialect, true)
                 .map_err(|_| anyhow!("{owner}: unsupported XML dialect {dialect}"))?;
             if let Some((source, target)) = required {
@@ -91,7 +95,7 @@ impl SelectedSource {
         let version = version.context("no selected metadata owner")?;
         held.require_unchanged()?;
         Ok(Self {
-            held,
+            held: Arc::new(held),
             selection,
             version,
             partial,
@@ -212,6 +216,7 @@ fn add_selected_service_rows(
     published: &BTreeMap<String, Arc<Vec<u8>>>,
     names: &BTreeSet<String>,
     active_generation: &str,
+    file_partial: bool,
 ) -> Result<()> {
     if delta.is_empty() {
         // Never rotate the generation on a no-op. The caller still verifies
@@ -222,9 +227,28 @@ fn add_selected_service_rows(
         );
         return Ok(());
     }
-    let changed = delta.keys().cloned().collect::<Vec<_>>();
-    let patched =
-        crate::module_blob::patch_versions_blob_bytes(&published["versions"], &changed, true)?;
+    let mut changed = delta.keys().cloned().collect::<Vec<_>>();
+    let patched = if file_partial {
+        // Service stamps depend on import history, even on V79. Native
+        // partial import renews all three regardless of which were present.
+        // Only these physical rows can acquire a missing stamp.
+        let services = ["root", "version", "versions"];
+        changed.extend(services.map(str::to_owned));
+        let patched = crate::module_blob::patch_versions_blob_bytes_allowing_additions(
+            &published["versions"],
+            &changed,
+            false,
+        )?;
+        ensure!(
+            patched.replacements.iter().all(|replacement| {
+                !replacement.old_uuid.is_empty() || services.contains(&replacement.name.as_str())
+            }),
+            "selected import cannot add an unversioned metadata row"
+        );
+        patched
+    } else {
+        crate::module_blob::patch_versions_blob_bytes(&published["versions"], &changed, true)?
+    };
     let header = patched
         .replacements
         .first()
@@ -250,7 +274,31 @@ fn plan_stage(
     source: &SelectedSource,
     active: &[StoredRow],
 ) -> Result<Stage> {
-    let published = assemble_complete_parts(active)?;
+    // A File target can also be bound in database settings or the environment.
+    // These declarations survive independently of the selected XML dialect.
+    let bound = config.file_platform.filter(|_| source.partial);
+    let platform = match args.platform.or(bound) {
+        Some(platform) => platform,
+        None => match config.legacy_adapter.version_axes().platform_build() {
+            Some(build) => crate::platform::parse(&build.to_string())?,
+            None => crate::platform::for_xml_version(source.version)?,
+        },
+    };
+    plan_published(
+        platform,
+        config.file_infobase.is_some(),
+        source,
+        assemble_complete_parts(active)?,
+    )
+}
+
+fn plan_published(
+    platform: crate::platform::PlatformSpec,
+    file: bool,
+    source: &SelectedSource,
+    published: BTreeMap<String, Arc<Vec<u8>>>,
+) -> Result<Stage> {
+    let partial = file && source.partial;
     let names = published.keys().cloned().collect::<BTreeSet<_>>();
     for service in ["root", "version", "versions"] {
         ensure!(
@@ -272,9 +320,38 @@ fn plan_stage(
         root.is_unsigned(),
         "selected import of a signed configuration generation is not modeled"
     );
-    let active_version = ibcmd_restructure::configuration_service::parse_version_plain(
-        &ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?,
-    )?;
+    if partial {
+        let configuration = crate::metadata_model::brace::parse_row(
+            &ibcmd_restructure::configuration_service::inflate_complete_row(
+                &published[&root.configuration_uuid],
+            )?,
+        )?;
+        let flags = snapshot::constant_flags(source.selection.files(), &configuration, &published)?;
+        let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape_and_v79(
+            &configuration,
+        )?;
+        let storage = Some((shape, &configuration));
+        return ibcmd_form_writer::with_container_settings(
+            move || flags.clone(),
+            false,
+            || plan_members(platform, file, source, published, names, storage),
+        );
+    }
+    plan_members(platform, file, source, published, names, None)
+}
+
+fn plan_members(
+    platform: crate::platform::PlatformSpec,
+    file: bool,
+    source: &SelectedSource,
+    published: BTreeMap<String, Arc<Vec<u8>>>,
+    names: BTreeSet<String>,
+    storage: Option<(partial::StoredShape, &crate::metadata_model::brace::Brace)>,
+) -> Result<Stage> {
+    let shape = storage.map(|(shape, _)| shape);
+    let partial = shape.is_some();
+    let version_bytes =
+        ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?;
     let active_versions =
         ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
             &ibcmd_restructure::configuration_service::inflate_complete_row(
@@ -282,13 +359,6 @@ fn plan_stage(
             )?,
         )?;
     crate::mssql_dump::validate_ordinary_inventory(&published["versions"], &names)?;
-    let platform = match args.platform {
-        Some(platform) => platform,
-        None => match config.legacy_adapter.version_axes().platform_build() {
-            Some(build) => crate::platform::parse(&build.to_string())?,
-            None => crate::platform::for_xml_version(source.version)?,
-        },
-    };
     let mut stored = StoredConfiguration::from_rows_snapshot(
         ConfigSource::RowsDir(PathBuf::new()),
         platform,
@@ -299,10 +369,33 @@ fn plan_stage(
         .owners()
         .iter()
         .map(|path| {
-            object_of_path(path).with_context(|| format!("cannot resolve metadata owner {path}"))
+            if partial {
+                partial::owner_name(path)
+            } else {
+                object_of_path(path)
+            }
+            .with_context(|| format!("cannot resolve metadata owner {path}"))
         })
         .collect::<Result<Vec<_>>>()?;
     let owners = stored.resolve(&owner_names)?;
+    let infer_templates = partial && platform.display() == partial::TEMPLATE_RELEASE;
+    let active_version = if let Some((shape, configuration)) = storage
+        && let Some(asset) = owners.iter().find(|owner| {
+            matches!(owner.kind.as_str(), "Form" | "CommonForm")
+                || (infer_templates
+                    && matches!(owner.kind.as_str(), "Template" | COMMON_TEMPLATE_KIND))
+        }) {
+        let profile = partial::check_form_layout(&asset.kind, platform, shape, source.version)?;
+        let facts =
+            crate::metadata_model::root::export::configuration_service_facts(configuration)?;
+        crate::metadata_model::root::validate_service_version_plain(
+            &version_bytes,
+            facts.compatibility,
+            profile.as_str(),
+        )?
+    } else {
+        ibcmd_restructure::configuration_service::parse_version_plain(&version_bytes)?
+    };
     let mut delta = BTreeMap::<String, Vec<u8>>::new();
     let selected = source
         .selection
@@ -310,7 +403,14 @@ fn plan_stage(
         .iter()
         .cloned()
         .collect::<BTreeSet<_>>();
+    let before = partial
+        .then(|| partial::export_before(&published, source.version))
+        .transpose()?;
     let mut originals = BTreeMap::new();
+    let context = before
+        .as_ref()
+        .map(|files| snapshot::context(source, files, &selected, platform.form_layout()))
+        .transpose()?;
     for (path, owner) in source.selection.owners().iter().zip(owners) {
         crate::cancel::check()?;
         ensure!(
@@ -318,7 +418,29 @@ fn plan_stage(
             "selected path {path} does not identify the exact stored owner {}",
             owner.path
         );
-        let xml = source.held.source_bytes(path)?;
+        let retained = before
+            .as_ref()
+            .map(|files| {
+                files
+                    .get(path)
+                    .with_context(|| format!("missing published descriptor {path}"))
+            })
+            .transpose()?;
+        let xml = if partial
+            && owner.kind == "Form"
+            && !selected.contains(path)
+            && source.held.baseline().file(path)?.is_none()
+        {
+            let retained = retained.context("missing stored form descriptor")?;
+            ensure!(
+                crate::mssql::source_xml_version_from_bytes(retained)?.as_deref()
+                    == Some(source.version.as_str()),
+                "stored form descriptor dialect differs from the selected layout"
+            );
+            Arc::clone(retained)
+        } else {
+            source.held.source_bytes(path)?
+        };
         let (id, kind, name) = if owner.kind == "CommonModule" {
             let props = crate::module_blob::parse_common_module_properties(&xml)?;
             (props.uuid, owner.kind.clone(), props.name)
@@ -337,35 +459,125 @@ fn plan_stage(
         let descriptor_selected = selected.contains(path);
         let mut owner_delta = BTreeMap::<String, Vec<u8>>::new();
         if descriptor_selected {
-            if owner.kind != "CommonModule" {
-                return Err(refuse(format!(
-                    "selected {kind} descriptor compilation is not yet supported on this backend; nothing written"
-                )));
-            }
-            let compiled =
-                crate::metadata_model::descriptor_patch::compile_common_module_descriptor_blob(
-                    original, &xml,
-                )?;
-            owner_delta.insert(id.clone(), compiled.blob);
+            let blob = match kind.as_str() {
+                "CommonModule" => {
+                    crate::metadata_model::descriptor_patch::compile_common_module_descriptor_blob(
+                        original, &xml,
+                    )?
+                    .blob
+                }
+                "Catalog" | "Form" | "Template" | "Recalculation" if partial => {
+                    if kind == "Catalog" {
+                        let retained = retained.context("missing stored Catalog")?;
+                        partial::check_catalog_scalars(retained, &xml)
+                            .with_context(|| format!("cannot import Catalog {path}"))?;
+                    }
+                    // Preserve the physical shape. The sparse export guard below
+                    // rejects edits the descriptor patcher could not represent.
+                    crate::module_blob::patch_metadata_header_blob(original, &xml)
+                        .with_context(|| format!("cannot patch {kind} {path}"))?
+                        .blob
+                }
+                _ => {
+                    return Err(refuse(format!(
+                        "selected {kind} descriptor compilation is not yet supported on this backend; nothing written"
+                    )));
+                }
+            };
+            owner_delta.insert(id.clone(), blob);
             originals.insert(path.clone(), Arc::clone(&xml));
         } else {
             // A selected body re-saves its owner descriptor, without importing
             // any unselected changes to that descriptor in the source tree.
             owner_delta.insert(id.clone(), original.as_ref().clone());
         }
-        if owner.kind == COMMON_TEMPLATE_KIND {
+        // Older measured scalar stages have their own apply contract,
+        // including the text-only build. Keep that contract for those targets.
+        let common_body = partial
+            && kind == COMMON_TEMPLATE_KIND
+            && !partial::existing_scalar_route(platform, &xml)?;
+        if let (Some(context), Some(shape), Some(retained)) = (&context, shape, retained) {
+            let mut assets = partial::Assets {
+                source,
+                context,
+                published: &published,
+                selected: &selected,
+                originals: &mut originals,
+                delta: &mut owner_delta,
+            };
+            if matches!(kind.as_str(), "Form" | "CommonForm") {
+                assets.form(
+                    &owner,
+                    &xml,
+                    before.as_ref().context("missing published export")?,
+                )?;
+            } else if kind == "Template" || common_body {
+                if common_body {
+                    let suffix = crate::metadata_model::bodies_rows::body_row_suffix(&kind)
+                        .context("missing retained CommonTemplate suffix")?;
+                    let body = format!("{id}.{suffix}");
+                    for member in [&id, &body] {
+                        ensure!(
+                            active_versions
+                                .entries
+                                .get(member)
+                                .is_some_and(|stamp| uuid::Uuid::parse_str(stamp)
+                                    .is_ok_and(|value| !value.is_nil())),
+                            "partial CommonTemplate {path} has an unversioned member {member}"
+                        );
+                    }
+                }
+                assets.template(
+                    &owner,
+                    &xml,
+                    before.as_ref().context("missing published export")?,
+                    platform,
+                    shape,
+                )?;
+            }
+            if kind == "Configuration" {
+                assets.configuration_modules(&owner, &xml, retained)?;
+            } else {
+                assets.help(&owner, &xml)?;
+                assets.commands(&owner, &xml, retained)?;
+                assets.predefined(&owner, &xml, retained)?;
+                assets.external(&owner)?;
+            }
+            if shape.0 == crate::metadata_model::root::ConfigurationShape::V68
+                && (matches!(kind.as_str(), "Form" | "CommonForm" | "Template") || common_body)
+                && matches!(platform.display(), "8.5.1.1621" | "8.5.4.2145")
+            {
+                let blob = owner_delta.get_mut(&id).context("missing staged owner")?;
+                let original = crate::module_blob::inflate_raw(blob)?;
+                let mut row = crate::metadata_model::brace::parse_row_strict(&original)?;
+                let folder = path.split_once('/').context("missing owner collection")?.0;
+                ibcmd_metadata_model::metadata_model::common::restamp_owned_descriptor(
+                    &kind,
+                    folder,
+                    &mut row,
+                    source.version.as_str(),
+                )
+                .with_context(|| format!("cannot upgrade carried {kind} {path}"))?;
+                let upgraded = crate::metadata_model::brace::serialize_row(&row);
+                if upgraded != original {
+                    *blob = crate::module_blob::deflate_raw(&upgraded)?;
+                }
+            }
+        }
+        if owner.kind == COMMON_TEMPLATE_KIND && !common_body {
             // A selected scalar body is not a selected descriptor edit.
             // Bind the type from the exact retained descriptor, rather than
             // accepting any file with a template-looking suffix.
             use crate::compiler::bodies::template::{TemplateKind, compile_scalar_source_template};
             use crate::mssql_platform_profile::MssqlNativePlatformProfile;
-            let file_1150 = config.file_infobase.is_some()
+            let file_1150 = file
                 && matches!(
                     platform.native_profile(),
                     Some(MssqlNativePlatformProfile::Platform8_5_1_1150)
                 );
             let profile = match platform.native_profile() {
                 _ if file_1150 => BootstrapProfile::Platform85,
+                None if infer_templates => BootstrapProfile::Platform83,
                 Some(MssqlNativePlatformProfile::Platform8_3_27_2214) => {
                     BootstrapProfile::Platform83
                 }
@@ -422,14 +634,18 @@ fn plan_stage(
                 let bytes = source.held.source_bytes(&relative)?;
                 let blob = compile_scalar_source_template(kind, &bytes)?;
                 validate_retained_scalar_template_body(typed, suffix, &blob)?;
-                let active_file_text = (config.file_infobase.is_some()
-                    && typed == ScalarTemplateKind::Text)
-                    .then_some(previous.as_slice());
+                let active_file_text =
+                    (file && typed == ScalarTemplateKind::Text).then_some(previous.as_slice());
                 stage_template_body(&mut owner_delta, &id, key, blob, active_file_text)?;
                 originals.insert(relative, bytes);
             }
         }
         for route in SourceAssetRegistry.module_routes(&owner.kind) {
+            // Configuration modules are keyed by the contained group and
+            // already include the root Ext directory in their route.
+            if owner.kind == "Configuration" {
+                continue;
+            }
             let relative = format!("{}/{}", owner.folder, route.relative_path());
             if !selected.contains(&relative) {
                 continue;
@@ -466,7 +682,7 @@ fn plan_stage(
             );
         }
     }
-    if originals.keys().cloned().collect::<BTreeSet<_>>() != selected {
+    if selected.iter().any(|path| !originals.contains_key(path)) {
         let unplaced = selected
             .iter()
             .filter(|path| !originals.contains_key(*path))
@@ -477,32 +693,14 @@ fn plan_stage(
             unplaced.join(", ")
         )));
     }
-    add_selected_service_rows(&mut delta, &published, &names, &active_versions.generation)?;
-    let rows = delta
-        .iter()
-        .map(|(name, bytes)| crate::mssql_dump::StagedRow {
-            file_name: name,
-            bytes,
-        })
-        .collect::<Vec<_>>();
-    let verification = crate::mssql::verify_staged_state(
-        &crate::mssql::GuardRequest {
-            original: None,
-            kind: crate::mssql::StageKind::SparsePatch,
-            source_root: source.held.canonical_root(),
-            tree: crate::mssql::TreeFiles::Held(&originals),
-            added_forms: &[],
-            removed: &[],
-            path_prefix: source.selection.files(),
-            source_version: Some(source.version),
-        },
-        crate::mssql_dump::StateBase::Memory(&published),
-        &rows,
+    add_selected_service_rows(
+        &mut delta,
+        &published,
+        &names,
+        &active_versions.generation,
+        partial,
     )?;
-    ensure!(
-        verification.checked_files == originals.len(),
-        "selected export did not verify every selected file"
-    );
+    let verification = verify_selection(source, &published, &delta, before, originals)?;
     source.held.require_unchanged()?;
     crate::cancel::check()?;
     // A body-only import has no deletion row, with or without --partial.
@@ -522,6 +720,59 @@ fn plan_stage(
         target_rows: names.len(),
         verification: Some(verification),
     })
+}
+
+fn verify_selection(
+    source: &SelectedSource,
+    published: &BTreeMap<String, Arc<Vec<u8>>>,
+    delta: &BTreeMap<String, Vec<u8>>,
+    mut before: Option<BTreeMap<String, Arc<Vec<u8>>>>,
+    originals: BTreeMap<String, Arc<Vec<u8>>>,
+) -> Result<crate::mssql::StageVerification> {
+    let partial = before.is_some();
+    let rows = delta
+        .iter()
+        .map(|(name, bytes)| crate::mssql_dump::StagedRow {
+            file_name: name,
+            bytes,
+        })
+        .collect::<Vec<_>>();
+    // A body can consume peers the user did not have to list. Verify
+    // the entire input of each rebuilt row against its exported state.
+    let checked = originals.keys().cloned().collect::<Vec<_>>();
+    let mut warnings = Vec::new();
+    let (tree, expected_files) = if let Some(files) = &mut before {
+        partial::check_mixed_layouts(source.version, files, &originals)?;
+        partial::project_predefined_renames(files, &originals)?;
+        warnings = partial::missing_help_attachments(files, &originals, source.held.baseline());
+        files.extend(originals.clone());
+        (
+            crate::mssql::TreeFiles::Partial(files, &originals),
+            files.len(),
+        )
+    } else {
+        (crate::mssql::TreeFiles::Held(&originals), originals.len())
+    };
+    let mut verification = crate::mssql::verify_staged_state(
+        &crate::mssql::GuardRequest {
+            original: None,
+            kind: crate::mssql::StageKind::SparsePatch,
+            source_root: source.held.canonical_root(),
+            tree,
+            added_forms: &[],
+            removed: &[],
+            path_prefix: if partial { &[] } else { &checked },
+            source_version: Some(source.version),
+        },
+        crate::mssql_dump::StateBase::Memory(published),
+        &rows,
+    )?;
+    verification.warnings.extend(warnings);
+    ensure!(
+        verification.checked_files == expected_files,
+        "selected export did not verify every selected file"
+    );
+    Ok(verification)
 }
 
 fn plan_eds_table_stage(
@@ -585,6 +836,7 @@ fn plan_eds_table_stage(
         path,
         xml: &xml,
     })?;
+    let mut verification = None;
     let rows = if let Some(edit) = edit {
         let table = edit.table.to_string();
         let versions = crate::module_blob::patch_versions_blob_bytes(
@@ -612,6 +864,15 @@ fn plan_eds_table_stage(
                     .clone(),
             ),
         ]);
+        if source.partial {
+            verification = Some(verify_selection(
+                source,
+                &published,
+                &delta,
+                Some(partial::export_before(&published, source.version)?),
+                BTreeMap::from([(path.to_owned(), xml)]),
+            )?);
+        }
         let mut rows = super::stage_rows(&delta, &[])?;
         rows.retain(|row| row.file_name != service::DELETED);
         rows
@@ -632,7 +893,7 @@ fn plan_eds_table_stage(
             base_free: false,
             reason: reason.into(),
             target_rows: names.len(),
-            verification: None,
+            verification,
         },
         build,
     ))
@@ -649,7 +910,16 @@ pub(super) fn import(
         .context("no file infobase")?;
     let mut session = ibcmd_filedb::open_for_write(db)?;
     session.validate_table_layouts(&["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"])?;
-    let snapshot = ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)?;
+    let eds = source
+        .selection
+        .files()
+        .iter()
+        .find_map(|path| file_eds_table_root(path).map(|owner| (path, owner)));
+    let snapshot = if source.partial && eds.is_none() {
+        ibcmd_config_apply::snapshot::file::read_for_partial_stage(&mut session)?
+    } else {
+        ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)?
+    };
     let warning = super::stage_warning(snapshot.storage, config.file_platform)?;
     if !snapshot.configuration.staged.is_empty() {
         return Err(FilesRefused::existing_stage(i64::try_from(
@@ -657,11 +927,6 @@ pub(super) fn import(
         )?)
         .into());
     }
-    let eds = source
-        .selection
-        .files()
-        .iter()
-        .find_map(|path| file_eds_table_root(path).map(|owner| (path, owner)));
     let stage = if let Some((path, owner)) = eds {
         let (stage, build) = plan_eds_table_stage(config, args, &source, &snapshot, path, owner)?;
         if !stage.rows.is_empty() {
@@ -844,6 +1109,43 @@ mod tests {
     use super::mssql_scalar_body;
 
     #[test]
+    fn file_partial_adds_only_missing_service_stamps() -> anyhow::Result<()> {
+        use super::*;
+        use ibcmd_restructure::configuration_service::{
+            inflate_complete_row, parse_native_database_versions_plain,
+        };
+
+        let generation = uuid::Uuid::new_v4().to_string();
+        let owner = uuid::Uuid::new_v4().to_string();
+        let stamp = uuid::Uuid::new_v4();
+        let plain = format!("\u{feff}{{1,2,\"\",{generation},\"{owner}\",{stamp}}}");
+        let published = BTreeMap::from([
+            (
+                "versions".into(),
+                Arc::new(crate::module_blob::deflate_raw(plain.as_bytes())?),
+            ),
+            ("root".into(), Arc::new(vec![1])),
+            ("version".into(), Arc::new(vec![2])),
+            (owner.clone(), Arc::new(vec![3])),
+        ]);
+        let names = published.keys().cloned().collect();
+        let mut delta = BTreeMap::from([(owner.clone(), vec![4])]);
+        add_selected_service_rows(&mut delta, &published, &names, &generation, true)?;
+        let after =
+            parse_native_database_versions_plain(&inflate_complete_row(&delta["versions"])?)?;
+        assert_eq!(
+            after.entries.keys().cloned().collect::<BTreeSet<_>>(),
+            names
+        );
+        assert_ne!(after.entries[&owner], stamp.to_string());
+        let mut absent = BTreeMap::from([(format!("{owner}.0"), vec![5])]);
+        assert!(
+            add_selected_service_rows(&mut absent, &published, &names, &generation, true).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn selected_file_text_reimport_does_not_restage_the_owner_or_body() {
         use crate::compiler::bodies::template::{TemplateKind, compile_scalar_source_template};
         use std::collections::BTreeMap;
@@ -895,7 +1197,7 @@ mod tests {
             ("version".into(), Arc::new(vec![2])),
         ]);
         let complete = |delta: &mut BTreeMap<String, Vec<u8>>| {
-            super::add_selected_service_rows(delta, &published, &names, &before.generation)
+            super::add_selected_service_rows(delta, &published, &names, &before.generation, true)
                 .unwrap();
         };
         complete(&mut unchanged);

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aggregates;
+pub mod appearance_styles;
 mod comparison;
 pub mod config_dump_info;
 pub mod dcs;
@@ -125,8 +126,14 @@ pub use node::{
     XmlRawNode, XmlText,
 };
 pub use reader::{XmlError, XmlErrorCause, XmlReader};
-pub use source_comparison::diagnostic::readback_difference;
-pub use source_comparison::{equal_ignoring_source_formatting, source_elements_equal};
+pub use source_comparison::diagnostic::{
+    form_readback_differences, form_readback_without_names, partial_form_differences,
+    readback_difference, stored_form_differences,
+};
+pub use source_comparison::{
+    equal_ignoring_source_formatting, form_comparison_xml, partial_form_equal,
+    source_elements_equal, stored_form_equal,
+};
 pub use writer::{LexicalPolicy, WriteError, XmlWriter};
 
 /// Standalone EDT-derived schema registry consumed by XML family writers.

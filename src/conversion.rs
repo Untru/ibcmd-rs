@@ -976,15 +976,17 @@ fn convert_xml_to_cf(
         .value
         .clone();
     let (patch, _) =
-        crate::mssql::base_free_cf::base_free_patch(&args.input, selector).map_err(|error| {
-            failure(
-                &mut report,
-                PHASE_PREFLIGHT,
-                "conversion.cf-base-free-compile-failed",
-                format!("{error:#}"),
-                None,
-            )
-        })?;
+        crate::mssql::base_free_cf::target_patch(&args.input, selector, target_profile).map_err(
+            |error| {
+                failure(
+                    &mut report,
+                    PHASE_PREFLIGHT,
+                    "conversion.cf-base-free-compile-failed",
+                    format!("{error:#}"),
+                    None,
+                )
+            },
+        )?;
     let source_entries = tree.entries().len();
     let revision = if target_profile
         .constants

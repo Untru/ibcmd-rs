@@ -56,7 +56,9 @@ pub(super) fn declared<'a>(
         wrapper.as_atom() == Some("0"),
         "unadmitted enumeration owner header revision"
     );
-    validate_initial_enumeration_header(header)?;
+    let profile = ibcmd_format_schema::ProfileId::from_xml_version(&context.version)
+        .context("unknown enumeration target profile")?;
+    validate_initial_enumeration_header(header, profile)?;
 
     let Some([zero]) = slot(OwnerSlotRole::StandardAttributes)?.as_list() else {
         bail!("initial enumeration standard attributes are not implemented");
@@ -77,7 +79,7 @@ pub(super) fn declared<'a>(
     );
     layout(ENUM_KIND)
         .context("enumeration schema is absent")?
-        .initial_enumeration_values(row, context.compat.since_8_5_1())
+        .initial_enumeration_values(row, profile)
 }
 
 pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<Enumeration> {

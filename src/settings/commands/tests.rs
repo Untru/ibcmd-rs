@@ -163,6 +163,71 @@ fn an_export_takes_its_server_and_login_from_the_settings_unless_given() {
     assert_eq!(args.sql_user.as_deref(), Some("sa"));
 }
 
+fn source_stage(
+    database: &str,
+    tree: &str,
+    extra: &[&str],
+    load: Loader<'_>,
+) -> Result<MssqlStageSourceObjectsArgs> {
+    let mut arguments = vec![
+        "mssql-stage-source-objects",
+        "--database",
+        database,
+        "--source-root",
+        tree,
+    ];
+    arguments.extend_from_slice(extra);
+    let (command, matches) = parse(&arguments);
+    let Commands::MssqlStageSourceObjects(mut args) = command else {
+        unreachable!()
+    };
+    prepare_stage_source_objects_with(&mut args, &matches, load)?;
+    Ok(args)
+}
+
+#[test]
+fn complete_source_stage_flags_leave_settings_unread() {
+    let args = source_stage(
+        "app",
+        "tree",
+        &[
+            "--server=sql01",
+            "--sql-user=writer",
+            "--source-version=2.20",
+        ],
+        &|| bail!("the stage has no missing settings"),
+    )
+    .unwrap();
+    assert!(args.platform.is_none());
+    assert_eq!(
+        args.source_version,
+        Some(InfobaseConfigSourceVersion::V2_20)
+    );
+}
+
+#[test]
+fn source_stage_can_take_the_server_without_the_file_only_platform() {
+    let scratch = Scratch::new("stage-server");
+    scratch.write(
+        "cwd/ibcmd-rs.toml",
+        "platform = \"8.5.4.2072\"\ndb-server = \"sql02\"\n",
+    );
+    let layers = Layers::new(&scratch);
+    let args = source_stage(
+        "app",
+        &tree(&scratch, "input", "2.20"),
+        &["--source-version=2.20"],
+        &|| layers.load(),
+    )
+    .unwrap();
+    assert_eq!(args.server, "sql02");
+    assert_eq!(
+        args.source_version,
+        Some(InfobaseConfigSourceVersion::V2_20)
+    );
+    assert!(args.platform.is_none());
+}
+
 #[test]
 fn a_load_is_checked_against_its_tree() {
     let scratch = Scratch::new("load");
@@ -170,21 +235,8 @@ fn a_load_is_checked_against_its_tree() {
     let tree_85 = tree(&scratch, "tree85", "2.21");
     let tree_8327 = tree(&scratch, "tree8327", "2.20");
     let layers = Layers::new(&scratch);
-    let load = || layers.load();
     let stage = |database: &str, tree: &str, extra: &[&str]| {
-        let mut arguments = vec![
-            "mssql-stage-source-objects",
-            "--database",
-            database,
-            "--source-root",
-            tree,
-        ];
-        arguments.extend_from_slice(extra);
-        let (command, matches) = parse(&arguments);
-        let Commands::MssqlStageSourceObjects(mut args) = command else {
-            unreachable!()
-        };
-        prepare_stage_source_objects_with(&mut args, &matches, &load).map(|()| args)
+        source_stage(database, tree, extra, &|| layers.load())
     };
 
     let args = stage("ibcmd_rs_bsp_85_empty", &tree_85, &[]).unwrap();
@@ -193,6 +245,7 @@ fn a_load_is_checked_against_its_tree() {
         Some(InfobaseConfigSourceVersion::V2_21)
     );
     assert_eq!(args.server, "sql-from-file");
+    assert_eq!(args.platform.unwrap().display(), "8.5.1.1150");
     // No entry, no platform in the file: the tree's own format.
     let args = stage("elsewhere", &tree_85, &[]).unwrap();
     assert_eq!(
@@ -221,23 +274,40 @@ fn a_load_is_checked_against_its_tree() {
         Some(InfobaseConfigSourceVersion::V2_21)
     );
 
+    assert!(args.platform.is_none());
+    let bound = stage(
+        "ibcmd_rs_bsp_8327_empty",
+        &tree_85,
+        &["--source-version", "2.21"],
+    )
+    .unwrap();
+    assert_eq!(
+        bound.source_version,
+        Some(InfobaseConfigSourceVersion::V2_21)
+    );
+    assert!(bound.platform.is_none());
+
+    let tree_854 = tree(&scratch, "tree854", "2.22");
+    let bound = stage(
+        "ibcmd_rs_bsp_8327_empty",
+        &tree_854,
+        &["--source-version", "2.22"],
+    )
+    .unwrap();
+    let sql = crate::sql::SqlExec::detached("version check must precede SQL");
+    let error = crate::mssql::stage_source_objects_with_sql(&bound, Some(sql)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("8.5.4 publication requires a file database")
+    );
+
     // Nothing configured and no Configuration.xml: each file keeps its own
     // format, as before the settings.
     let bare = Scratch::new("load-bare");
     let parts = bare.path().join("parts").to_string_lossy().into_owned();
     std::fs::create_dir_all(&parts).unwrap();
-    let nothing = || Ok(Settings::default());
-    let (command, matches) = parse(&[
-        "mssql-stage-source-objects",
-        "--database",
-        "x",
-        "--source-root",
-        &parts,
-    ]);
-    let Commands::MssqlStageSourceObjects(mut args) = command else {
-        unreachable!()
-    };
-    prepare_stage_source_objects_with(&mut args, &matches, &nothing).unwrap();
+    let args = source_stage("x", &parts, &[], &|| Ok(Settings::default())).unwrap();
     assert_eq!(args.source_version, None);
     assert_eq!(args.server, "localhost");
 }

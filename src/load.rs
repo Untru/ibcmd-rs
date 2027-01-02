@@ -62,6 +62,10 @@ pub(crate) struct ExtensionCompileContext<'a> {
 }
 
 pub(crate) enum CompileContext<'a> {
+    Main {
+        changed: &'a [String],
+        platform: Option<crate::platform::PlatformSpec>,
+    },
     Extension(ExtensionCompileContext<'a>),
     External(&'a str),
 }
@@ -364,6 +368,7 @@ pub struct LoadReport {
     /// The tree's files whose text was loaded, sorted.
     pub applied: Vec<String>,
     pub(crate) added_forms: Vec<String>,
+    stored_forms: BTreeMap<String, String>,
     /// The objects compiled from the tree (edits a module overlay cannot
     /// carry), as source prefixes: `Catalogs/Товары`, `Configuration.xml`.
     pub compiled_objects: Vec<String>,
@@ -618,6 +623,50 @@ fn added_form_bars(
     }
 }
 
+impl LoadReport {
+    fn stored_form_reasons(&self) -> String {
+        let mut reasons = String::new();
+        for (path, reason) in &self.stored_forms {
+            reasons.push_str(&format!("\n{path}: {reason}"));
+        }
+        reasons
+    }
+
+    fn form_details(
+        &self,
+        path: &str,
+        mine: &[u8],
+        theirs: &[u8],
+        package_root: Option<&Path>,
+    ) -> Vec<String> {
+        if self.stored_forms.contains_key(path) {
+            let projected = ibcmd_xml::source_defaults::project_managed_form_load(mine, theirs);
+            let details = crate::mssql::stored_form_details(
+                path,
+                theirs,
+                projected.as_deref().unwrap_or(mine),
+                package_root,
+                ibcmd_xml::form_readback_differences,
+            );
+            if !details.is_empty() {
+                return details;
+            }
+            // SQL import can omit an explicit default that file verification
+            // requires. Explain the original pair if projection hid the refusal.
+            let raw = ibcmd_xml::form_readback_differences(mine, theirs)
+                .unwrap_or_else(|error| vec![format!("Form.xml: {error}")]);
+            if raw.is_empty() && mine != theirs {
+                let offset = mine.iter().zip(theirs).take_while(|(a, b)| a == b).count();
+                return vec![format!("xml-lexical node=/ source_byte={offset}")];
+            }
+            raw
+        } else {
+            ibcmd_form_writer::form_readback_differences(mine, theirs)
+                .unwrap_or_else(|error| vec![format!("{error:#}")])
+        }
+    }
+}
+
 /// The loaded file exported back: the files of every object the load
 /// compiled (all of them for an external object) must be the tree's.
 fn verify_loaded(
@@ -632,10 +681,16 @@ fn verify_loaded(
 ) -> std::result::Result<BTreeMap<String, String>, LoadError> {
     let scratch = scratch_scope.allocate("ibcmd-load-verify", false)?;
     let exported = export_base_with_reference_index(output, &scratch.0, source_version, main)
-        .context("failed to export the loaded file")?;
+        .with_context(|| {
+            format!(
+                "failed to export the loaded file{}",
+                report.stored_form_reasons()
+            )
+        })?;
     if main.is_some() && (exported.storage.failed != 0 || exported.storage.opaque != 0) {
         return Err(anyhow::anyhow!(
-            "contextual extension verification could not export the complete CFE"
+            "contextual extension verification could not export the complete CFE{}",
+            report.stored_form_reasons()
         )
         .into());
     }
@@ -679,6 +734,7 @@ fn verify_loaded(
             .any(|entry| entry.logical_key == "root");
     let mut warnings = Vec::new();
     let mut differ = Vec::new();
+    let mut form_details = Vec::new();
     for path in tree.union(&back).filter(|path| in_scope(path)) {
         let mut warning = None;
         let same = match (tree.contains(path), back.contains(path)) {
@@ -696,14 +752,19 @@ fn verify_loaded(
                     package && !external,
                 )
                 .unwrap_or(mine);
-                edited_source_matches_export(path, &mine, &theirs)
+                let matches = edited_source_matches_export(path, &mine, &theirs)
                     || (package
                         && path.ends_with(FORM_XML_SUFFIX)
                         && projected_form_matches(edited, path, &mine, &theirs, &mut warnings))
                     || (configuration
                         && path.ends_with(FORM_XML_SUFFIX)
                         && diff.changed.contains(path)
-                        && crate::mssql::projected_form_matches(path, &theirs, &mine, &mut warning))
+                        && crate::mssql::projected_form_matches(
+                            path,
+                            &theirs,
+                            &mine,
+                            &mut warning,
+                        ))
                     || crate::extension::adopted_type_witness::matches_sparse_register(
                         path,
                         &mine,
@@ -719,12 +780,26 @@ fn verify_loaded(
                                 main,
                                 |name| context.index.generated_types.contains_key(name),
                             )
-                        }))
+                        }));
+                if !matches
+                    && path.ends_with(FORM_XML_SUFFIX)
+                    && (differ.len() < LISTED_PATHS || report.stored_forms.contains_key(path))
+                {
+                    let details =
+                        report.form_details(path, &mine, &theirs, package.then_some(edited));
+                    if !details.is_empty() {
+                        form_details.push(format!("\n{path}: {}", details.join(", ")));
+                    }
+                }
+                matches
             }
             _ => false,
         };
         warnings.extend(warning);
         if !same {
+            if let Some(reason) = report.stored_forms.get(path) {
+                form_details.push(format!("\n{path}: {reason}"));
+            }
             differ.push(path.clone());
         }
     }
@@ -736,8 +811,11 @@ fn verify_loaded(
         return Ok(keys_by_output(&exported));
     }
     Err(anyhow::anyhow!(
-        "the loaded file does not export back to the edited tree -- the compiler does not write these faithfully yet, so nothing was written: {}",
-        differ.iter().take(LISTED_PATHS).cloned().collect::<Vec<_>>().join(", ")
+        "the loaded file does not export back to the edited tree -- the compiler does not write these faithfully yet, so nothing was written: {}{}",
+        differ.iter().enumerate()
+            .filter(|(i, path)| *i < LISTED_PATHS || report.stored_forms.contains_key(*path))
+            .map(|(_, path)| path.as_str()).collect::<Vec<_>>().join(", "),
+        form_details.concat()
     )
     .into())
 }
@@ -867,7 +945,7 @@ pub fn load_onto_base(
 /// Only File publication requires a retained text template owner's
 /// generation to advance together with the body in this overlay.
 pub(super) enum LoadTarget<T> {
-    File,
+    File(Option<crate::platform::PlatformSpec>),
     Archive(Option<T>),
 }
 
@@ -876,6 +954,7 @@ pub(crate) fn load_file_edit(
     base: &Path,
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
+    platform: Option<crate::platform::PlatformSpec>,
     selected_hidden: Option<BTreeSet<String>>,
 ) -> std::result::Result<LoadReport, LoadError> {
     load_onto_base_with_context(
@@ -883,7 +962,7 @@ pub(crate) fn load_file_edit(
         base,
         output,
         source_version,
-        LoadTarget::File,
+        LoadTarget::File(platform),
         ScratchScope::Default,
         selected_hidden,
     )
@@ -980,7 +1059,7 @@ fn load_onto_base_with_context(
         Some(paths) => paths,
         None => hidden_forms(base, &keys, None)?,
     };
-    let forms = include_hidden_forms(edited, &mut diff, hidden)?;
+    let mut forms = include_hidden_forms(edited, &mut diff, hidden)?;
     let plan = classify(&diff, &keys);
     let mut report = LoadReport {
         added_forms: diff
@@ -1020,6 +1099,7 @@ fn load_onto_base_with_context(
         // exposing it. Keep the original filename suffix for the exporter.
         // IBCMD_RS_LOAD_NO_VERIFY=1 still allows offline compiler diagnostics.
         let verify = main.is_some() || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
+        forms.staged_readback = verify.then(Default::default);
         let staging = if verify {
             let directory = output.with_file_name(format!(".ibcmd-load-{}", uuid::Uuid::new_v4()));
             let staging = scratch_scope.create(directory).with_context(|| {
@@ -1059,7 +1139,7 @@ fn load_onto_base_with_context(
                 &mut report,
                 &forms,
                 match target {
-                    LoadTarget::File => LoadTarget::File,
+                    LoadTarget::File(platform) => LoadTarget::File(platform),
                     LoadTarget::Archive(_) => LoadTarget::Archive(compile_context),
                 },
             )?;
@@ -1628,6 +1708,53 @@ pub(crate) fn with_unwritable_root(blob: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stored_file_refusal_keeps_the_cause_and_only_unexplained_changes() {
+        let path = "CommonForms/Item/Ext/Form.xml";
+        let reason = "retained stored layout: Roles/Missing.xml";
+        let mut report = LoadReport {
+            stored_forms: [(path.to_owned(), reason.to_owned())].into(),
+            ..Default::default()
+        };
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><ChildItems><LabelDecoration name="Label" id="1"><Title>Requested</Title></LabelDecoration><Button name="Run" id="2"><BackColor>auto</BackColor></Button></ChildItems></Form>"#;
+        let back = source
+            .replace("<Title>Requested", r#"<Title formatted="false">Stored"#)
+            .replace("<BackColor>auto</BackColor>", "");
+        let details = report.form_details(path, source.as_bytes(), back.as_bytes(), None);
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert!(details[0].ends_with("/Title"));
+
+        let no_color = source.replace("<BackColor>auto</BackColor>", "");
+        assert!(!edited_source_matches_export(
+            path,
+            source.as_bytes(),
+            no_color.as_bytes(),
+        ));
+        let details = report.form_details(path, source.as_bytes(), no_color.as_bytes(), None);
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert!(details[0].ends_with("/BackColor"));
+
+        let lexical = no_color.replace(r#"id="1""#, "id='1'");
+        let details = report.form_details(path, no_color.as_bytes(), lexical.as_bytes(), None);
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert!(details[0].contains("source_byte="));
+
+        let tree = crate::test_scratch::TestScratch::new("stored-file-refusal");
+        let error = verify_loaded(
+            &tree,
+            &tree.join("missing.cf"),
+            InfobaseConfigSourceVersion::V2_21,
+            &TreeDiff::default(),
+            &mut report,
+            false,
+            None,
+            ScratchScope::Default,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(path) && error.contains(reason), "{error}");
+    }
+
     #[test]
     fn unreadable_package_slots_are_skipped_and_replacements_are_reported() -> Result<()> {
         let path = "CommonForms/F/Ext/Form.xml";

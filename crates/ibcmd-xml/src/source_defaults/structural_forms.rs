@@ -348,18 +348,32 @@ pub fn managed_form_load_equal(expected: &[u8], actual: &[u8]) -> bool {
     {
         return true;
     }
-    let root = bars.as_ref().unwrap_or(root);
+    load_form_defaults(expected, bars.as_ref().unwrap_or(root), back.root())
+        .is_some_and(|updated| super::documents_equal(&source.with_root(updated), &back))
+}
+
+/// Apply the same file-load defaults when explaining a partial mismatch.
+pub fn project_managed_form_load(expected: &[u8], actual: &[u8]) -> Option<Vec<u8>> {
+    let source = XmlReader::from_slice(expected).ok()?;
+    let back = XmlReader::from_slice(actual).ok()?;
+    let bars = super::project_table_bars(source.root());
+    let root = bars.as_ref().unwrap_or(source.root());
+    let projected = load_form_defaults(expected, root, back.root()).or(bars)?;
+    XmlWriter::to_vec(&source.with_root(projected), LexicalPolicy::Preserve).ok()
+}
+
+fn load_form_defaults(expected: &[u8], root: &XmlElement, back: &XmlElement) -> Option<XmlElement> {
     if root.name().raw() != "Form"
         || namespace(root) != Some(FORM_NS)
         || attr(root, "version") != Some("2.21")
         || attr(root, "xml:space").is_some()
         || elements(root).any(|e| e.name().raw() == "BaseForm")
     {
-        return false;
+        return None;
     }
     let mut projected = project_path(
         root,
-        back.root(),
+        back,
         &["ChildItems", "LabelDecoration", "Title"],
         &|title, native| {
             if !title.attributes().is_empty()
@@ -375,7 +389,7 @@ pub fn managed_form_load_equal(expected: &[u8], actual: &[u8]) -> bool {
         && declares(root, "xs", "http://www.w3.org/2001/XMLSchema")
         && let Some(updated) = project_path(
             projected.as_ref().unwrap_or(root),
-            back.root(),
+            back,
             &["Parameters", "Parameter", "Type"],
             &|ty, _| {
                 if elements(ty).count() != 1 || super::scalar(ty, "v8:Type") != Some("xs:string") {
@@ -401,7 +415,7 @@ pub fn managed_form_load_equal(expected: &[u8], actual: &[u8]) -> bool {
     }
     if let Some(updated) = project_path(
         projected.as_ref().unwrap_or(root),
-        back.root(),
+        back,
         &["ChildItems", "Table", "ChildItems", "InputField"],
         &|input, _| {
             let title = unique_element(input, "Title", |_| true)?;
@@ -456,7 +470,7 @@ pub fn managed_form_load_equal(expected: &[u8], actual: &[u8]) -> bool {
     {
         projected = Some(updated);
     }
-    projected.is_some_and(|updated| super::documents_equal(&source.with_root(updated), &back))
+    projected
 }
 
 /// Project the exact native readback spelling for a known form field. Every

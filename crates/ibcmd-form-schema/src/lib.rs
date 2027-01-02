@@ -92,15 +92,34 @@ pub mod appearance {
     pub const SECTION_NAME: &[u8] = b"ConditionalAppearance";
     pub const FILTER_NAME: &[u8] = b"filter";
     pub const VALUE_NAME: &[u8] = b"value";
+    pub const COLOR_TYPE: &[u8] = b"Color";
+    pub const FONT_REF: &str = "ref";
     pub const LEFT: &[u8] = b"left";
     pub const RIGHT: &[u8] = b"right";
+
+    /// A filter operand can be a scalar or contain typed ValueListType entries.
+    pub fn is_filter_value(ns: &[u8], local: &[u8]) -> bool {
+        matches!(
+            (ns, local),
+            (DCS_SETTINGS_NS, LEFT | RIGHT) | (DATA_CORE_NS, VALUE_NAME)
+        )
+    }
+
+    /// The zero in a stored reference is an index. A removed style item
+    /// can retain this spelling in the form XML, including the UUID's case.
+    pub fn physical_reference_uuid(value: &str) -> Option<&str> {
+        value
+            .trim()
+            .strip_prefix("0:")
+            .filter(|id| ibcmd_format_schema::form::is_canonical_uuid(id))
+    }
 
     pub fn field_type(ns: &[u8], local: &[u8]) -> Option<bool> {
         match (ns, local) {
             (DCS_CORE_NS, b"Field") => Some(true),
             (DCS_CORE_NS, b"DesignTimeValue")
             | (XS_NS, b"boolean" | b"string" | b"decimal" | b"dateTime" | b"date" | b"time")
-            | (DATA_UI_NS, b"Color" | b"Font" | b"HorizontalAlign" | b"VerticalAlign")
+            | (DATA_UI_NS, COLOR_TYPE | b"Font" | b"HorizontalAlign" | b"VerticalAlign")
             | (DCS_SETTINGS_NS, b"ComparisonType")
             | (
                 DATA_CORE_NS,
@@ -157,7 +176,9 @@ pub use ibcmd_format_schema::form::{
     FormRootV85TrailerSchema, FormTableHierarchyPanelLocationSchema,
     FormTableMarkRequiredCompleteSchema, is_form_child_item_xml_tag,
 };
-pub use ibcmd_format_schema::form_v85_rules::TableCommandBar;
+pub use ibcmd_format_schema::form_v85_rules::{
+    TableCommandBar, is_form_collection, is_property_container,
+};
 pub use ibcmd_format_schema::form_xml_order::child_order_2_21;
 
 /// Fresh attribute titles with measured UTF-16 escapes.

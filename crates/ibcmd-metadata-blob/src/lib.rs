@@ -377,6 +377,8 @@ pub struct MetadataSourceWithReader<'reader> {
     external_common_form_types: Arc<BTreeMap<String, &'static str>>,
     edt_form_projection: bool,
     fresh_import_2_21: bool,
+    partial_descriptors: bool,
+    previous_form_styles: Arc<BTreeSet<String>>,
     external_metadata_source: Option<Arc<MetadataSourceContext>>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
     ///
@@ -464,6 +466,8 @@ impl<'reader> MetadataSourceWithReader<'reader> {
             external_common_form_types: Arc::default(),
             edt_form_projection: false,
             fresh_import_2_21: false,
+            partial_descriptors: false,
+            previous_form_styles: Arc::default(),
             external_metadata_source: None,
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
@@ -693,6 +697,51 @@ impl<'reader> MetadataSourceWithReader<'reader> {
         }
     }
 
+    /// Build the auxiliary indexes from the same closed descriptor census
+    /// used for generated types and form data paths. No directory scans.
+    #[doc(hidden)]
+    pub fn with_partial_descriptors(
+        source: Arc<dyn OriginalSourceTree>,
+        kind_of_collection: impl Fn(&str) -> Option<&'static str>,
+    ) -> Result<Self> {
+        use ibcmd_schema::metadata_kind::{COMMON_PICTURE_KIND, STYLE_ITEM_KIND};
+        let mut files = HashMap::new();
+        let mut styles = BTreeMap::new();
+        let mut refs = BTreeMap::new();
+        for (name, _) in source
+            .original_digests()
+            .context("missing partial descriptor census")?
+        {
+            let path = source.canonical_root().join(name);
+            let xml = source.read_original_path(&path)?;
+            if let Some((folder, _)) = name.split_once('/')
+                && let Some(kind @ (STYLE_ITEM_KIND | COMMON_PICTURE_KIND)) =
+                    kind_of_collection(folder)
+            {
+                let props = parse_simple_metadata_xml_properties(&xml)?;
+                ensure!(props.kind == kind, "unexpected descriptor kind at {name}");
+                if kind == STYLE_ITEM_KIND {
+                    styles.insert(props.uuid.to_ascii_lowercase(), props.name.clone());
+                }
+                refs.insert(props.uuid, format!("{}.{}", props.kind, props.name));
+            }
+            files.insert(path, xml);
+        }
+        let mut context = Self::from_container(source.canonical_root().to_owned(), files);
+        context.original_source = Some(source);
+        context.partial_descriptors = true;
+        context.style_items = Arc::new(std::sync::OnceLock::from(styles));
+        context.moxel_object_refs = Arc::new(std::sync::OnceLock::from(Ok(refs)));
+        Ok(context)
+    }
+
+    /// Limit the literal-style exception to one partial form rebuild.
+    pub fn with_previous_form_styles(&self, styles: BTreeSet<String>) -> Self {
+        let mut context = self.clone();
+        context.previous_form_styles = Arc::new(styles);
+        context
+    }
+
     #[doc(hidden)]
     pub fn original_source(&self) -> Option<&dyn OriginalSourceTree> {
         self.original_source.as_deref()
@@ -721,7 +770,14 @@ impl<'reader> MetadataSourceWithReader<'reader> {
             return source
                 .read_original_path(path)
                 .map(SourceBytes::Shared)
-                .map_err(|error| std::io::Error::other(error.to_string()));
+                .map_err(|error| {
+                    let kind = if is_not_found(&error) {
+                        std::io::ErrorKind::NotFound
+                    } else {
+                        std::io::ErrorKind::Other
+                    };
+                    std::io::Error::new(kind, error.to_string())
+                });
         }
         match self.preloaded.0.get(path) {
             Some(bytes) => Ok(SourceBytes::Shared(bytes.clone())),
@@ -817,29 +873,35 @@ impl<'reader> MetadataSourceWithReader<'reader> {
         {
             return found.clone();
         }
-        let built = self.read_configuration_object(key);
+        let built = self.read_configuration_object(key).ok().flatten();
         if let Ok(mut cache) = self.configuration_objects.lock() {
             cache.insert(key.to_string(), built.clone());
         }
         built
     }
 
-    fn read_configuration_object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
-        let (class, name) = key.split_once('.')?;
-        let folder = configuration_object_source_folder(class)?;
+    fn read_configuration_object(&self, key: &str) -> Result<Option<Arc<ConfigurationObject>>> {
+        let Some((class, name)) = key.split_once('.') else {
+            return Ok(None);
+        };
+        let Some(folder) = configuration_object_source_folder(class) else {
+            return Ok(None);
+        };
         let path = self.source_root.join(folder).join(format!("{name}.xml"));
         let xml = match self.read_source(&path) {
             Ok(xml) => xml,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return self.external_configuration_object(key, self.external_objects.get(key)?);
+                if let Some(uuid) = self.external_objects.get(key) {
+                    return Ok(self.external_configuration_object(key, uuid));
+                }
+                return Err(error).with_context(|| format!("missing {key} at {}", path.display()));
             }
-            Err(_) => return None,
+            Err(error) => return Err(error).with_context(|| format!("cannot read {key}")),
         };
-        let declaration = parse_configuration_object_xml(&xml).ok().flatten()?;
+        let declaration = parse_configuration_object_xml(&xml)?
+            .with_context(|| format!("invalid descriptor for {key}"))?;
         let mut local = declaration.object;
-        if local.class != class {
-            return None;
-        }
+        anyhow::ensure!(local.class == class, "wrong descriptor class for {key}");
         if let Some(base_uuid) = declaration.extended_object_uuid {
             let mut names = self.external_objects.iter().filter(|(reference, uuid)| {
                 uuid.eq_ignore_ascii_case(&base_uuid)
@@ -858,7 +920,7 @@ impl<'reader> MetadataSourceWithReader<'reader> {
                 inherit_configuration_fields(&mut local.fields, &base.fields);
             }
         }
-        Some(Arc::new(local))
+        Ok(Some(Arc::new(local)))
     }
 
     fn external_configuration_object(
@@ -942,17 +1004,14 @@ impl<'reader> MetadataSourceWithReader<'reader> {
             .join(format!("{name}.xml"));
         // Preserve the reason a common picture could not be read so that
         // a caller can distinguish an absent picture from a damaged tree.
-        let xml = match &self.original_source {
-            Some(source) => source.read_original_path(&path).map(SourceBytes::Shared),
-            None => match self.read_source(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(id) = self.external_objects.get(reference.trim()) {
-                        return Ok(id.clone());
-                    }
-                    Err(anyhow::Error::from(error))
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_objects.get(reference.trim()) {
+                    return Ok(id.clone());
                 }
-                other => other.map_err(anyhow::Error::from),
-            },
+                Err(error)
+            }
+            other => other,
         }
         .with_context(|| format!("failed to read CommonPicture XML {}", path.display()))?;
         let properties = parse_simple_metadata_xml_properties(&xml)?;
@@ -1464,6 +1523,14 @@ impl<'reader> MetadataSourceWithReader<'reader> {
 /// trait's), so a writer that reads the tree through the trait gets the very
 /// answers, errors and memoised values a call on the context gives.
 impl MetadataSource for MetadataSourceWithReader<'_> {
+    fn requires_resolved_names(&self) -> bool {
+        self.partial_descriptors
+    }
+
+    fn previous_form_style(&self, name: &str) -> bool {
+        self.previous_form_styles.contains(name)
+    }
+
     fn source_root(&self) -> &Path {
         &self.source_root
     }
@@ -1492,6 +1559,21 @@ impl MetadataSource for MetadataSourceWithReader<'_> {
 
     fn configuration_object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
         MetadataSourceWithReader::configuration_object(self, key)
+    }
+
+    fn configuration_owner(&self, key: &str) -> Result<Option<Arc<ConfigurationObject>>> {
+        if let Ok(cache) = self.configuration_objects.lock()
+            && let Some(Some(found)) = cache.get(key)
+        {
+            return Ok(Some(found.clone()));
+        }
+        // The optional lookup also caches negative probes for common
+        // attributes. A cached miss alone cannot establish NotFound.
+        let object = self.read_configuration_object(key)?;
+        if let Ok(mut cache) = self.configuration_objects.lock() {
+            cache.insert(key.to_owned(), object.clone());
+        }
+        Ok(object)
     }
 
     fn resolve_metadata_type_id(&self, reference: &str) -> Result<String> {
@@ -2979,25 +3061,17 @@ pub fn pack_form_body_blob_from_module_text(
     ibcmd_form_writer::replace_form_module(base_blob, module_text)
 }
 
-pub fn pack_form_body_blob_from_form_xml(
+#[cfg(test)]
+fn pack_form_body_blob_from_form_xml(
     base_blob: &[u8],
     form_xml: &[u8],
     module_text: Option<&[u8]>,
-) -> Result<PackedRawDeflatedBlob> {
-    pack_form_body_blob_from_form_xml_with_source(base_blob, form_xml, module_text, None)
-}
-
-pub fn pack_form_body_blob_from_form_xml_with_source(
-    base_blob: &[u8],
-    form_xml: &[u8],
-    module_text: Option<&[u8]>,
-    source: Option<&MetadataSourceContext>,
 ) -> Result<PackedRawDeflatedBlob> {
     pack_form_body_blob_from_form_xml_with_source_and_assets(
         base_blob,
         form_xml,
         module_text,
-        source,
+        None,
         None,
     )
 }

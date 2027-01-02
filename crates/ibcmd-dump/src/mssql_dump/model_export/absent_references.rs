@@ -1627,7 +1627,22 @@ fn overlay_and_full_names_resolve_the_same_copied_values() -> Result<()> {
             })
         },
     )));
+    const DEFINED: &str = "90000000-0000-4000-8000-000000000009";
+    const STRING: &str = "90000000-0000-4000-8000-000000000010";
     for (version, profile) in DIALECTS {
+        let xml = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="{}">
+            <DefinedType uuid="{DEFINED}"><InternalInfo>
+            <xr:GeneratedType name="DefinedType.Label" category="DefinedType"><xr:TypeId>{STRING}</xr:TypeId><xr:ValueId>90000000-0000-4000-8000-000000000011</xr:ValueId></xr:GeneratedType>
+            </InternalInfo><Properties><Name>Label</Name><Synonym/><Comment/><Type><v8:Type>xs:string</v8:Type></Type></Properties></DefinedType></MetaDataObject>"#,
+            version.as_str()
+        );
+        let defined = compile_descriptor(
+            "DefinedType",
+            Path::new("DefinedTypes/Label.xml"),
+            xml.as_bytes(),
+            &DescriptorContext::standalone(version.as_str()),
+        )?;
         let (first, targets) = value_owner(profile, Kind::Enum)?;
         let (second, states) = named_value_owner(profile, Kind::Enum, COPY, "States", "Ready")?;
         for (ty, value, expected, extension) in [
@@ -1639,11 +1654,13 @@ fn overlay_and_full_names_resolve_the_same_copied_values() -> Result<()> {
                 configuration(
                     version,
                     &[
+                        ("DefinedType", "Label", DEFINED),
                         ("Enum", "Targets", OTHER),
                         ("Enum", "States", COPY),
                         ("Catalog", "Items", CATALOG),
                     ],
                 )?,
+                descriptor_row(DEFINED.into(), &parse_row(&defined)?),
                 descriptor_row(OTHER.into(), &targets),
                 descriptor_row(COPY.into(), &states),
                 catalog(profile, ty, value)?,
@@ -1678,6 +1695,8 @@ fn overlay_and_full_names_resolve_the_same_copied_values() -> Result<()> {
             let full = ModelExport::build(plan, &rows, texts, &bodies, None, None, extension)?;
             let (a, b) = (light.names(), full.names());
             assert_eq!(b.name(LIVE), Some("Enum.Targets.EnumValue.Open"));
+            assert!(b.type_has_string(STRING));
+            assert!(a.type_has_string(STRING));
             assert_eq!(a.sizes(), b.sizes());
             assert_eq!(a.name_pass_diagnostic(), b.name_pass_diagnostic());
             assert_eq!(a.raw_unresolved_refs(), b.raw_unresolved_refs());

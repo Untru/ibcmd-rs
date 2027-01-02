@@ -143,7 +143,8 @@ mod form_body_entry;
 mod form_extension;
 mod form_overlay;
 pub use form_overlay::{
-    OverlayForms, is_overlay_form_reference, rebuild_overlay_forms_with_packed,
+    OverlayForms, is_overlay_form_reference, rebuild_overlay_form_row,
+    rebuild_overlay_forms_with_packed,
 };
 #[doc(hidden)]
 pub use refs::constant_row_always_used;
@@ -277,7 +278,8 @@ pub(crate) use form_body_entry::render_form_body_xml_offline;
 pub use form_body_entry::trace_form_body_with_context;
 #[doc(hidden)]
 pub use form_body_entry::{
-    extract_form_body_xml, extract_form_body_xml_strict, unpack_form_body_module_text,
+    extract_form_body_xml, extract_form_body_xml_strict, extract_import_form_xml,
+    unpack_form_body_module_text,
 };
 
 #[doc(hidden)]
@@ -322,7 +324,7 @@ pub use moxel_entry::{
     try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy,
 };
 #[doc(hidden)]
-pub use source_assets::write_source_xml_file;
+pub use source_assets::{source_xml_file_bytes, write_source_xml_file};
 
 use timing::MssqlDumpTimingReportExt;
 pub use timing::{

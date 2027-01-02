@@ -984,12 +984,19 @@ impl SourceWatchFingerprint {
     }
 }
 
-// This is a proof for the fast path only. An ordinary export can contain
-// two live handlers with the same name and no call types. If the template
-// cannot represent it, let the full exporter read the original body.
-fn can_repack_active_form(body: &[u8], xml: &[u8], module: &[u8]) -> bool {
-    crate::module_blob::pack_form_body_blob_from_form_xml(body, xml, Some(module))
-        .is_ok_and(|packed| packed.blob == body)
+// A strict export can hide non-default call types. Require the same
+// default-slot proof as staging and compare the actual bytes to publish.
+// A dialect change that needs a different export selects the full dump.
+fn active_form_no_op_xml(
+    body: &[u8],
+    version: crate::cli::InfobaseConfigSourceVersion,
+) -> Option<Vec<u8>> {
+    if !crate::mssql::default_handler_slots(body) {
+        return None;
+    }
+    let strict = crate::mssql_dump::extract_form_body_xml_strict(body, &Default::default())?;
+    let xml = crate::mssql_dump::source_xml_file_bytes(&strict, version);
+    ibcmd_form_writer::overlay_form_xml_equal(strict.as_bytes(), &xml).then_some(xml)
 }
 
 fn export_active_managed_form_fast(
@@ -1081,15 +1088,10 @@ fn export_active_managed_form_body(
     source_version: crate::cli::InfobaseConfigSourceVersion,
     generation: Option<String>,
 ) -> Result<Option<Option<String>>> {
-    let Some(form_xml) =
-        crate::mssql_dump::extract_form_body_xml_strict(body, &std::collections::BTreeMap::new())
-    else {
+    let Some(form_xml) = active_form_no_op_xml(body, source_version) else {
         return Ok(None);
     };
     let parsed = crate::module_blob::parse_form_body_blob(body)?;
-    if !can_repack_active_form(body, form_xml.as_bytes(), parsed.module_text.as_bytes()) {
-        return Ok(None);
-    }
 
     let descriptor_path = active_root.join(path_from_slashes(&format!("{form_root}.xml")));
     if let Some(parent) = descriptor_path.parent() {
@@ -1100,7 +1102,8 @@ fn export_active_managed_form_body(
     if let Some(parent) = form_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::mssql_dump::write_source_xml_file(&form_path, form_xml, source_version)?;
+    fs::write(&form_path, form_xml)
+        .with_context(|| format!("failed to write {}", form_path.display()))?;
     if !parsed.module_text.is_empty() {
         let module_path = active_root.join(path_from_slashes(&format!(
             "{form_root}/Ext/Form/Module.bsl"
@@ -2382,6 +2385,50 @@ mod tests {
     const OLD: &str = "719baa18-69ed-439a-8962-1de53d98e05e";
     const NEW: &str = "968a0bc0-969b-4bf2-b9ef-19d0e8bf8ce4";
     const OWNER: &str = "ab132638-5188-470d-9432-de85f2b2c7d8";
+
+    #[test]
+    fn active_form_no_op_checks_the_published_xml_independently_of_deflate() -> Result<()> {
+        use crate::cli::InfobaseConfigSourceVersion as Version;
+        use flate2::{Compression, write::DeflateEncoder};
+        use std::io::Write;
+
+        let source = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+            <AutoCommandBar name="Bar" id="-1"/><Attributes/></Form>"#;
+        let body =
+            crate::module_blob::pack_native_form_body_blob(source, Some(b"// active"), None, None)?;
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::none());
+        encoder.write_all(&crate::module_blob::inflate_raw(&body.blob)?)?;
+        let original = encoder.finish()?;
+        assert_ne!(original, body.blob);
+        let root = crate::test_scratch::TestScratch::new("active-no-op");
+        let export = |version| {
+            export_active_managed_form_body(
+                &root,
+                "CommonForms/Probe",
+                b"<MetaDataObject/>",
+                &original,
+                version,
+                Some("generation".to_owned()),
+            )
+        };
+        assert_eq!(export(Version::V2_21)?, None);
+        assert!(!root.join("CommonForms").exists());
+        assert_eq!(export(Version::V2_20)?, Some(Some("generation".to_owned())));
+        let path = root.join("CommonForms/Probe/Ext");
+        let xml = fs::read(path.join("Form.xml"))?;
+        let strict =
+            crate::mssql_dump::extract_form_body_xml_strict(&original, &Default::default())
+                .unwrap();
+        assert!(ibcmd_form_writer::overlay_form_xml_equal(
+            strict.as_bytes(),
+            &xml
+        ));
+        assert_eq!(
+            fs::read(path.join("Form/Module.bsl"))?,
+            form_module_source_bytes("// active")
+        );
+        Ok(())
+    }
 
     #[test]
     fn two_slot_active_form_requires_full_export() -> Result<()> {

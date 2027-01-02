@@ -2415,7 +2415,7 @@ pub fn write_source_xml_file(
 
 /// The bytes a source XML file gets: the dialect's version attribute, and on
 /// 2.21 the palette namespace beside every style one.
-pub(crate) fn source_xml_file_bytes(
+pub fn source_xml_file_bytes(
     xml: impl AsRef<[u8]>,
     source_version: InfobaseConfigSourceVersion,
 ) -> Vec<u8> {

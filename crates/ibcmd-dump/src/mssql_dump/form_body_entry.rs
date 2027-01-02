@@ -38,6 +38,90 @@ pub fn extract_form_body_xml_strict(
     extract_form_body_xml_with_profile(bytes, object_refs, true)
 }
 
+/// Read a stored compatibility edit without a configuration export. A
+/// modern request needs the appended 8.5 properties as well as the layout.
+#[doc(hidden)]
+pub fn extract_import_form_xml(bytes: &[u8], xml_2_21: bool, adopted: bool) -> Result<Vec<u8>> {
+    use ibcmd_form_body::form_body::{
+        DetailedFormBodyExtraction, extract_form_body_xml_for_dialect,
+    };
+    use ibcmd_form_body::layout_8_5_1::{down_convert_form_body_8_5_1, is_form_body_8_5_1};
+
+    let refs = BTreeMap::new();
+    let version = if xml_2_21 {
+        InfobaseConfigSourceVersion::V2_21
+    } else {
+        InfobaseConfigSourceVersion::V2_20
+    };
+    let body = ibcmd_compiler::compiler::bodies::form::decode_compatible_managed_form(bytes)?;
+    let converted = is_form_body_8_5_1(body.parsed())
+        .then(|| down_convert_form_body_8_5_1(body.parsed()))
+        .transpose()?;
+    let layout = converted
+        .as_ref()
+        .map_or(body.parsed(), |(layout, _)| layout);
+    let collisions = BTreeSet::new();
+    let types = DcsTypeIndex::new();
+    let fields = Arc::new(BTreeMap::new());
+    let registers = BTreeMap::new();
+    let dimensions = Arc::new(InformationRegisterMasterDimensionIndex::new());
+    let adapter = MssqlLegacyAdapter::from_legacy_selector(version);
+    let target = ProfileId::parse(&format!("xml-{}", version.as_str()))
+        .expect("source version has an XML profile");
+    let context = FormParseContext::new(
+        &refs,
+        &collisions,
+        &types,
+        &refs,
+        &fields,
+        &registers,
+        &dimensions,
+        None,
+        active_form_extension_export(),
+    )
+    .with_dcs_profiles(adapter.provider_id().clone(), target);
+    let (adoption_body, export_8_5) =
+        super::form_extension::form_export_layout(version, body.parsed(), layout);
+    let adoption = super::form_extension::form_adoption(
+        adoption_body,
+        &context,
+        version,
+        &refs,
+        adopted,
+        None,
+    )?;
+    let result =
+        extract_form_body_xml_for_dialect(layout, &context, adoption.as_ref(), None, |xml| {
+            match &converted {
+                _ if !export_8_5 => Ok(xml),
+                Some((_, facts)) => super::form::apply_form_facts_8_5_1_for_export(
+                    xml,
+                    facts,
+                    &refs,
+                    adoption.as_ref(),
+                    version,
+                    None,
+                )
+                .map(|(xml, _)| xml),
+                None => super::form::upgrade_legacy_form(&xml, version),
+            }
+        })?;
+    match result {
+        Some(DetailedFormBodyExtraction::Emitted { xml, .. }) => Ok(if xml_2_21 {
+            super::source_assets::source_xml_file_bytes(xml, version)
+        } else {
+            xml.into_bytes()
+        }),
+        Some(DetailedFormBodyExtraction::Rejected { error, .. }) => {
+            anyhow::bail!("cannot export stored Form.xml: {error:?}")
+        }
+        Some(DetailedFormBodyExtraction::OpaqueNotEmitted { .. }) => {
+            anyhow::bail!("cannot export stored Form.xml: opaque choice list")
+        }
+        None => anyhow::bail!("cannot export stored Form.xml: form reader returned no result"),
+    }
+}
+
 fn extract_form_body_xml_with_profile(
     bytes: &[u8],
     object_refs: &BTreeMap<String, String>,

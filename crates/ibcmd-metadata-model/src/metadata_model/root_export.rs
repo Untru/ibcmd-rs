@@ -1083,11 +1083,18 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
         && shape == ConfigurationShape::V67
         && platform.compatibility_packed() == 80327
         && (compat_26, compat_43) == (80312, 80310);
+    // V79 can retain the 8.5.4 extension mode on an 8.3.27 base.
+    // The 2.21 reader accepts the shape directly. The 2.20 reader
+    // still requires the interface, window and caption checks above.
+    let retained_v79 = v79
+        && compat_43 == 80504
+        && (legacy_projection
+            || compat_26 == 80327 && (projected || platform.compatibility_packed() == 80501));
     if compat_26 != compat_43
         && !split_v67
         && shape != ConfigurationShape::V68
         && !(projected && compat_43 == 80501)
-        && !(legacy_projection && compat_43 == 80504)
+        && !retained_v79
         && !(shape == ConfigurationShape::V76 && shape == own_shape && compat_43 > compat_26)
     {
         bail!("unexpected split compatibility {compat_26}/{compat_43} for {shape:?}");
@@ -1095,7 +1102,7 @@ fn decode_parts(parsed: &RootRow<impl AsRef<[Brace]>>, context: &ExportContext) 
     // A V68 configuration staged by 8.5.1 for 8.3.27 retains the
     // writer's extension mode. The complete native 2.20 root projects
     // that mode to the reader's edition (corpus-group-behavior-combinations).
-    let retained_extension = (legacy_projection && compat_43 == 80504)
+    let retained_extension = retained_v79
         || promoted.is_none()
             && (shape == ConfigurationShape::V68 || projected)
             && (compat_26, compat_43) == (80327, 80501)

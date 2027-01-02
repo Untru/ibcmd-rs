@@ -2537,12 +2537,14 @@ fn transliterated_appearance_resolves_style_item_font_references() {
         &BTreeMap::new(),
     )
     .expect("present Appearance must not collapse to absence");
+    // The platform exports the stored reference verbatim when the style is
+    // gone, in the list appearance as in the form appearance.
+    let FormListSettingsConditionalAppearance::Transliterated(fragment) = &unresolved else {
+        panic!("expected the stored reference, got {unresolved:?}");
+    };
     assert!(
-        matches!(
-            &unresolved,
-            FormListSettingsConditionalAppearance::OpaqueStorage { .. }
-        ),
-        "{unresolved:?}"
+        fragment.contains("ref=\"0:4a6c2c50-ce27-4fc2-bd95-d719c0a331be\" kind=\"StyleItem\"/>"),
+        "{fragment}"
     );
 }
 

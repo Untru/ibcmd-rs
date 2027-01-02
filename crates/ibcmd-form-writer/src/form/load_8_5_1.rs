@@ -45,6 +45,7 @@ use ibcmd_format_schema::form_v85_slots as sweep;
 use ibcmd_metadata_source::MetadataSource;
 use ibcmd_schema::form_slots;
 use ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant;
+use ibcmd_xml::edits::borrowed_span;
 
 const FORM_ITEM_CLASS_UUID: &str = form_schema::FORM_ITEM_CLASS_UUID;
 const FORM_COMMAND_CLASS_UUID: &str = form_schema::FORM_COMMAND_CLASS_UUID;
@@ -198,19 +199,6 @@ fn version_attribute(
         }
     }
     Ok(None)
-}
-
-fn borrowed_span(xml: &[u8], token: &[u8]) -> Result<std::ops::Range<usize>> {
-    let start = token
-        .as_ptr()
-        .addr()
-        .checked_sub(xml.as_ptr().addr())
-        .context("missing Form root span")?;
-    let end = start
-        .checked_add(token.len())
-        .context("invalid Form root span")?;
-    anyhow::ensure!(xml.get(start..end) == Some(token), "invalid Form root span");
-    Ok(start..end)
 }
 
 /// Supply the owning descriptor's dialect before dispatching to any writer.
@@ -503,7 +491,7 @@ fn picture_member(
 }
 
 fn color_member(value: &str, what: &str, source: Option<&dyn MetadataSource>) -> Result<String> {
-    crate::native_item_color(Some(value), source)
+    crate::native_item_color(Some(value), source)?
         .ok_or_else(|| anyhow!("{what}: the writer cannot place the colour {value}"))
 }
 
@@ -569,6 +557,7 @@ fn down_convert_xml_2_21_form_as(
 // A standalone Form.xml has no descriptor name. A tree import supplies
 // the owning folder through the optional sidecar directory.
 fn form_error(items_root: Option<&Path>, error: anyhow::Error) -> anyhow::Error {
+    let error = crate::classify_form_input(error);
     let suffix = Path::new(form_schema::FORM_ITEMS_SUFFIX);
     let name = items_root
         .filter(|path| path.ends_with(suffix))
@@ -576,15 +565,7 @@ fn form_error(items_root: Option<&Path>, error: anyhow::Error) -> anyhow::Error 
         .and_then(Path::file_name)
         .and_then(|name| name.to_str());
     match name {
-        // The import path distinguishes a missing service from a stored
-        // root that would lose state by downcasting the original error.
-        Some(name)
-            if error.is::<crate::MissingFormService>()
-                || error.is::<crate::StoredFormRootAdmissionError>() =>
-        {
-            error.context(format!("8.5 Form.xml {name}"))
-        }
-        Some(name) => anyhow!("8.5 Form.xml {name}: {error:#}"),
+        Some(name) => error.context(format!("8.5 Form.xml {name}")),
         None => error,
     }
 }
@@ -609,8 +590,7 @@ fn project_form(
         .with_context(|| format!("unsupported 8.5 Form XML dialect {version:?}"))?;
     validate_strict_scalar_elements(xml)?;
     // Check source facets before the projection can remove an unsupported one.
-    crate::validate_form_xml_document(xml.as_bytes())
-        .map_err(|error| anyhow!("8.5 Form.xml {error:#}"))?;
+    crate::validate_form_xml_document(xml.as_bytes()).context("8.5 Form.xml")?;
     let mut facts = FormLoadFactsV8_5_1 {
         xml_2_22: profile == ProfileId::V8_5_4,
         ..Default::default()
@@ -653,7 +633,7 @@ fn project_form(
         facts.report_state = report_state_of(&edits, root, source, items_root)?;
     }
     load_root(&mut edits, root, &mut facts, layout, profile)
-        .map_err(|error| anyhow!("{version} Form.xml root {error:#}"))?;
+        .with_context(|| format!("{version} Form.xml root"))?;
 
     // Items by id outside the attribute, command and parameter sections,
     // whose ids number different spaces; commands by id inside theirs.
@@ -711,7 +691,7 @@ fn project_form(
         load_item(
             &mut edits, element, &tag, &name, &mut item, source, assets, layout,
         )
-        .map_err(|error| anyhow!("{version} Form.xml item <{tag}> {name} (id {id}) {error:#}"))?;
+        .with_context(|| format!("{version} Form.xml item <{tag}> {name} (id {id})"))?;
         // Revision 14 mirrors TextColor. Decoration revision 8 has a
         // constant black tuple even when TextColor is absent.
         if facts.xml_2_22
@@ -750,7 +730,7 @@ fn project_form(
             assets,
             layout,
         )
-        .map_err(|error| anyhow!("{version} Form.xml Command id {id} {error:#}"))?;
+        .with_context(|| format!("{version} Form.xml Command id {id}"))?;
         facts.commands.insert(id, tail);
     }
     load_choice_value_pictures(&mut edits, &mut facts, source, assets)
@@ -3107,6 +3087,22 @@ mod tests {
     }
 
     #[test]
+    fn form_context_preserves_missing_input_but_never_allows_damaged_metadata() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::NotFound, ErrorKind::InvalidData] {
+            let error = form_error(
+                Some(Path::new("Item/Ext/Form/Items")),
+                std::io::Error::new(kind, "Role.Reader").into(),
+            );
+            assert_eq!(
+                crate::permits_stored_form_import_patch(&error),
+                kind == ErrorKind::NotFound
+            );
+            assert!(format!("{error:#}").contains("Role.Reader"));
+        }
+    }
+
+    #[test]
     fn named_forms_keep_the_missing_service_refusal_for_compact_fallback() {
         let items = Path::new("Item/Ext/Form/Items");
         for dialect in ["2.21", "2.22"] {
@@ -3162,7 +3158,7 @@ mod tests {
             let xml = hierarchy_table(property).replace("Table", "TrackBarField");
             let items = Path::new("Example/Ext/Form/Items");
             let error = down_convert_xml_2_21_form(&xml, None, Some(items)).unwrap_err();
-            let message = error.to_string();
+            let message = format!("{error:#}");
             for part in [
                 "Form.xml",
                 "Example",

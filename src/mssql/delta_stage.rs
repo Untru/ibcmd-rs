@@ -556,9 +556,16 @@ pub(super) fn slot_warning(path: &str, stored: &[u8], compiled: Option<&[u8]>) -
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormWarningKind {
+    Retained,
+    Compatibility,
+    Reset,
+}
+
 struct FormWarning {
     message: String,
-    retained: bool,
+    kind: FormWarningKind,
 }
 
 /// Evidence from the export comparison, scoped to one compilation attempt.
@@ -567,6 +574,8 @@ pub(crate) struct FormImports {
     root: std::path::PathBuf,
     matching: HashMap<String, (String, bool)>,
     warnings: std::sync::Mutex<BTreeMap<String, FormWarning>>,
+    // Verified SQL and file loads compare the complete export with names.
+    pub(crate) staged_readback: Option<std::sync::Mutex<BTreeMap<String, String>>>,
 }
 
 impl FormImports {
@@ -575,6 +584,7 @@ impl FormImports {
             root: root.into(),
             matching: HashMap::new(),
             warnings: Default::default(),
+            staged_readback: None,
         }
     }
 
@@ -636,12 +646,29 @@ impl FormImports {
                     path,
                     FormWarning {
                         message,
-                        retained: true,
+                        kind: FormWarningKind::Retained,
                     },
                 );
                 Ok(blob)
             }
         }
+    }
+
+    pub(super) fn record_compatibility(&self, path: &Path, detail: &str) {
+        let path = super::source_relative_path(&self.root, path);
+        if let Some(paths) = &self.staged_readback {
+            paths
+                .lock()
+                .unwrap()
+                .insert(path.clone(), detail.to_owned());
+        }
+        self.warnings.lock().unwrap().insert(
+            path.clone(),
+            FormWarning {
+                message: format!("{path}: {detail}"),
+                kind: FormWarningKind::Compatibility,
+            },
+        );
     }
 
     pub(crate) fn record_reset(&self, path: &str, stored: &[u8], compiled: &[u8]) {
@@ -653,7 +680,7 @@ impl FormImports {
                 path.to_owned(),
                 FormWarning {
                     message,
-                    retained: false,
+                    kind: FormWarningKind::Reset,
                 },
             );
         }
@@ -664,9 +691,16 @@ impl FormImports {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, warning)| warning.retained)
+            .filter(|(_, warning)| warning.kind == FormWarningKind::Retained)
             .map(|(path, _)| path.clone())
             .collect()
+    }
+
+    pub(crate) fn take_staged_readback(&self) -> BTreeMap<String, String> {
+        self.staged_readback
+            .as_ref()
+            .map(|paths| std::mem::take(&mut *paths.lock().unwrap()))
+            .unwrap_or_default()
     }
 
     pub(crate) fn warnings_for(&self, include: impl Fn(&str) -> bool) -> Vec<String> {

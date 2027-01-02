@@ -195,7 +195,9 @@ fn compile_tree_edit_from_export(
         true,
         |path| prefixes.is_empty() || under_prefixes(path, &prefixes),
     )?;
-    let forms = crate::load::include_hidden_forms(input_dir, &mut diff, hidden)?;
+    let mut forms = crate::load::include_hidden_forms(input_dir, &mut diff, hidden)?;
+    // Every proposal goes through verify_export with the extension's names.
+    forms.staged_readback = Some(Default::default());
     add_side_file_keys(
         &mut keys,
         diff.changed.iter().chain(&diff.added).chain(&diff.removed),
@@ -218,6 +220,7 @@ fn compile_tree_edit_from_export(
         tree: input_dir,
         active_export: base_export,
         prefixes: &prefixes,
+        stored_forms: BTreeMap::new(),
         preserved_common_forms: BTreeMap::new(),
         register_updates: BTreeMap::new(),
     };
@@ -333,6 +336,7 @@ fn compile_tree_edit_from_export(
     }
 
     let image = proposed_image(active, &edit.rows, &edit.dropped)?;
+    expected.stored_forms = forms.take_staged_readback();
     let mut warnings = verify(&image, &expected)?;
     crate::mssql::merge_form_warnings(&mut warnings, edit.warnings);
     if edit.rows.is_empty() && edit.dropped.is_empty() {
@@ -832,6 +836,7 @@ struct Expected<'a> {
     tree: &'a Path,
     active_export: &'a Path,
     prefixes: &'a [String],
+    stored_forms: BTreeMap<String, String>,
     preserved_common_forms: BTreeMap<String, String>,
     register_updates: BTreeMap<String, RegisterUpdate>,
 }
@@ -1133,7 +1138,13 @@ fn verify_export(
         source_version,
         base_provider,
     )
-    .context("failed to export the proposed extension image")?;
+    .with_context(|| {
+        let mut message = String::from("failed to export the proposed extension image");
+        for (path, reason) in &expected.stored_forms {
+            message.push_str(&format!("\n{path}: {reason}"));
+        }
+        message
+    })?;
     let back = relative_files(&scratch.0)?;
     let mut paths = back.clone();
     paths.extend(relative_files(expected.tree)?);
@@ -1247,10 +1258,11 @@ fn verify_export(
             }
         };
         if !same {
-            differ.push(format!(
-                "{path} [{}]",
-                detail.expect("rejection has a reason")
-            ));
+            let mut detail = detail.expect("rejection has a reason");
+            if let Some(reason) = expected.stored_forms.get(path) {
+                detail.push_str(&format!(" -- {reason}"));
+            }
+            differ.push(format!("{path} [{detail}]"));
         }
     }
     if differ.is_empty() {
@@ -1764,6 +1776,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stored_extension_form_defers_to_the_named_export() -> Result<()> {
+        let _export = crate::test_scratch::extension_export_lock();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/external/form_events/input.cfe");
+        let version = InfobaseConfigSourceVersion::V2_20;
+        let initial = Scratch::new("stored-initial");
+        let report = crate::load::export_base(&base, &initial.0, version)?;
+        let path = "CommonForms/ТестРасширение_ФормаСобытий/Ext/Form.xml";
+        let key = keys_by_output(&report)[path].clone();
+        let (original, edited) = crate::mssql::stored_form_edit();
+        let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+            original.as_bytes(),
+            None,
+            None,
+            None,
+        )?;
+        let (archive, _) = crate::load::compiled::decode_base(&base)?;
+        let active = proposed_image(
+            archive.image(),
+            &BTreeMap::from([(key, stored.blob)]),
+            &BTreeSet::from(["configinfo".to_owned()]),
+        )?;
+        let export = Scratch::new("stored-base");
+        let report = crate::mssql_dump::extension::export_extension_image_to_source(
+            &active, &export.0, version, None,
+        )?;
+        let input = Scratch::new("stored-input");
+        crate::mssql_dump::extension::export_extension_image_to_source(
+            &active, &input.0, version, None,
+        )?;
+        std::fs::write(input.0.join(path), edited)?;
+        let refusal = compile_tree_edit_from_export(
+            &input.0,
+            &active,
+            &[path.to_owned()],
+            &export.0,
+            keys_by_output(&report),
+            None,
+            |image, expected| verify_export(image, expected, version, None, None),
+        )
+        .unwrap_err()
+        .to_string();
+        for detail in [
+            path,
+            "source_byte=",
+            "retained stored layout",
+            "Missing.xml",
+        ] {
+            assert!(refusal.contains(detail), "{refusal}");
+        }
+        for diagnostic in [
+            "could not compare",
+            "not checked, no names",
+            "Form.xml differs on readback",
+        ] {
+            assert!(!refusal.contains(diagnostic), "{refusal}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_a_selected_own_form_resets_the_active_after_slot() -> Result<()> {
         let _export = crate::test_scratch::extension_export_lock();
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1931,6 +2004,7 @@ mod tests {
             tree: &scratch.0,
             active_export: &scratch.0,
             prefixes: &[],
+            stored_forms: BTreeMap::new(),
             preserved_common_forms: BTreeMap::new(),
             register_updates: BTreeMap::new(),
         };
@@ -1975,6 +2049,7 @@ mod tests {
                 tree: root,
                 active_export: root,
                 prefixes: &[prefix.to_owned()],
+                stored_forms: BTreeMap::new(),
                 preserved_common_forms: BTreeMap::new(),
                 register_updates: BTreeMap::new(),
             };
@@ -2018,6 +2093,7 @@ mod tests {
             tree: &scratch.0,
             active_export: &scratch.0,
             prefixes: &[],
+            stored_forms: BTreeMap::new(),
             preserved_common_forms: BTreeMap::new(),
             register_updates: BTreeMap::new(),
         };

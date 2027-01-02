@@ -477,8 +477,15 @@ fn prepare_locked(
     let mut warnings = Vec::new();
     let rows = if ready {
         let output = scratch.join("staged.cf");
-        let loaded = crate::load::load_file_edit(&tree, &base, &output, version, Some(hidden))
-            .map_err(|error| anyhow!("{error}"))?;
+        let loaded = crate::load::load_file_edit(
+            &tree,
+            &base,
+            &output,
+            version,
+            Some(platform),
+            Some(hidden),
+        )
+        .map_err(|error| anyhow!("{error}"))?;
         let mut entries = crate::file_infobase::read_cf_entries(&output)?;
         entries.remove("deleted");
         let staged = entries

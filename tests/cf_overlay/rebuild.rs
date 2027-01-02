@@ -80,6 +80,27 @@ fn overlay_batch(
     command.output().unwrap()
 }
 
+fn rows_overlay(
+    rows: &Path,
+    out: &Path,
+    xml: &Path,
+    platform: &str,
+    base: Option<&Path>,
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
+        .args(["rows", "overlay", "--rows-dir"])
+        .arg(rows)
+        .arg("--rows-out")
+        .arg(out)
+        .args(["--platform", platform, "--form-xml"])
+        .arg(format!("{KEY}={}", xml.display()));
+    if let Some(base) = base {
+        command.arg("--base-cf").arg(base);
+    }
+    command.output().unwrap()
+}
+
 fn check_upgrade(output: Output, key: &str) {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     success(output);
@@ -889,6 +910,30 @@ fn modern_form_versions_build_root_59() {
             None,
         ));
         assert_eq!(body(&out, KEY), body(&expected, KEY), "{version}");
+        let rows = dir.join("rows");
+        let delta = dir.join("delta");
+        fs::create_dir(&rows).unwrap();
+        let name = format!("{KEY}__part0.bin");
+        let selected = decode(&fs::read(&carried).unwrap(), "modern");
+        fs::write(
+            rows.join(&name),
+            selected.entry(KEY).unwrap().packed_payload(),
+        )
+        .unwrap();
+        rejected(
+            rows_overlay(&rows, &delta, &src.join(FORM), platform, None),
+            &delta,
+            "--base-cf",
+        );
+        success(rows_overlay(
+            &rows,
+            &delta,
+            &src.join(FORM),
+            platform,
+            Some(&carried),
+        ));
+        let rebuilt = ibcmd_module_blob::inflate_raw(&fs::read(delta.join(name)).unwrap()).unwrap();
+        assert_eq!(rebuilt, body(&expected, KEY), "{version}");
         let body = layout(&out, KEY);
         assert!(
             body.contains("AfterTitle") && body.starts_with("{59,"),
@@ -1111,6 +1156,21 @@ fn only_the_requested_body_is_rendered_and_supplies_its_own_picture() {
     tree(&src, "2.20", "Version8_3_27");
     add_other(&src);
 
+    // The selected Config row has no picture. Only the later container
+    // can provide the requested bytes and the role binding.
+    let before = dir.join("before.cf");
+    bootstrap(&src, &before, platform);
+    let rows = dir.join("rows");
+    fs::create_dir(&rows).unwrap();
+    let file = format!("{KEY}__part0.bin");
+    let initial = decode(&fs::read(&before).unwrap(), "original");
+    let selected = ibcmd_form_writer::replace_form_module(
+        initial.entry(KEY).unwrap().packed_payload(),
+        b"// selected",
+    )
+    .unwrap();
+    fs::write(rows.join(&file), &selected.blob).unwrap();
+
     let picture = Path::new("CommonForms/Probe/Ext/Form/Items/Press/Picture.png");
     fs::create_dir_all(src.join(picture).parent().unwrap()).unwrap();
     let png = super::decode_base64(
@@ -1146,6 +1206,19 @@ fn only_the_requested_body_is_rendered_and_supplies_its_own_picture() {
         "Items/Press/Missing.png",
     );
     fs::write(&detached, edit).unwrap();
+    let rows_out = dir.join("changed");
+    let run = |base: Option<&Path>| rows_overlay(&rows, &rows_out, &detached, platform, base);
+    rejected(run(None), &rows_out, "--base-cf");
+    rejected(run(Some(&before)), &rows_out, "Items/Press/Picture.png");
+    success(run(Some(&stored)));
+    let rebuilt = decode(&fs::read(&expected).unwrap(), "expected");
+    let with_module = ibcmd_form_writer::replace_form_module(
+        rebuilt.entry(KEY).unwrap().packed_payload(),
+        b"// selected",
+    )
+    .unwrap();
+    assert_eq!(fs::read(rows_out.join(&file)).unwrap(), with_module.blob);
+    assert_eq!(fs::read(rows.join(&file)).unwrap(), selected.blob);
     success(overlay(&stored, &result, &detached, KEY, platform));
     assert_eq!(body(&result, KEY), body(&expected, KEY));
     assert_eq!(

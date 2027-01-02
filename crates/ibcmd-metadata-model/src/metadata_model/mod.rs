@@ -55,17 +55,175 @@ pub mod standard_pictures {
 #[cfg(test)]
 mod descriptor_patch_tests;
 #[cfg(test)]
+mod record_layout_tests;
+#[cfg(test)]
 mod slot_evidence_tests;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use self::brace::{Brace, serialize_row};
 use self::index::ConfigIndex;
 use self::xml::{Element, MetadataXml};
 use ibcmd_metadata_blob::MetadataSourceContext;
 use ibcmd_restructure::brace_list;
+
+use ibcmd_format_schema::{
+    ObjectKind, ProfileId, ResolvedSchema, SlotAccounting, md_object::MdHeaderRevision,
+};
+use ibcmd_ir::md_header::MdObjectHeader;
+use ibcmd_schema::metadata_kind::{ENUM_KIND, REPORT_KIND};
+
+/// The record and the shared header have independent revisions. An older
+/// record can survive in a configuration saved with V4 headers.
+#[derive(Clone, Copy)]
+pub struct RecordLayout {
+    kind: ObjectKind,
+    profile: ProfileId,
+    header: MdHeaderRevision,
+}
+
+impl RecordLayout {
+    fn fresh(kind: &str, profile: ProfileId) -> Option<Self> {
+        let kind = match kind {
+            ENUM_KIND => ObjectKind::Enum,
+            REPORT_KIND => ObjectKind::Report,
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            profile,
+            header: MdHeaderRevision::for_profile(profile),
+        })
+    }
+
+    pub fn from_blob(kind: &str, blob: &[u8]) -> Result<Option<Self>> {
+        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(blob)?;
+        Self::stored(kind, &brace::parse_row_strict(&plain)?)
+    }
+
+    /// Only the stored owner and the complete counted value collection can
+    /// select a retained revision. Never infer it from the edited XML.
+    pub fn stored(kind: &str, row: &Brace) -> Result<Option<Self>> {
+        let Some([version, owner, count, collections @ ..]) = row.as_list() else {
+            bail!("invalid {kind} descriptor envelope");
+        };
+        ensure!(
+            version == &Brace::num(1) && count == &Brace::atom(collections.len()),
+            "invalid {kind} descriptor version or collection count"
+        );
+        let fields = owner.as_list().context("invalid descriptor owner")?;
+        let tag = fields.first().and_then(Brace::as_atom);
+        let revisions = match kind {
+            ENUM_KIND => ibcmd_format_schema::enum_object::OWNER_REVISIONS,
+            REPORT_KIND => ibcmd_format_schema::report::OWNER_REVISIONS,
+            _ => bail!("unsupported descriptor kind {kind}"),
+        };
+        let revision = revisions
+            .iter()
+            .find(|rev| tag == Some(rev.revision_tag) && fields.len() == rev.arity)
+            .with_context(|| format!("unsupported {kind} owner revision or width"))?;
+        let header = revision
+            .slot(fields, SlotAccounting::WrappedHeader)
+            .context("missing descriptor header")?;
+        let Some([wrapper, header]) = header.as_list() else {
+            bail!("invalid {kind} header wrapper");
+        };
+        ensure!(
+            wrapper == &Brace::num(0),
+            "unsupported {kind} header wrapper"
+        );
+        let header = MdObjectHeader::decode_with_revision(header)?.0;
+        // A recognized historical row without a current writer follows
+        // the ordinary XML rebuild. Unknown widths and headers still fail.
+        if header < MdHeaderRevision::V3 {
+            return Ok(None);
+        }
+        let Some(mut layout) = ProfileId::ALL
+            .iter()
+            .filter_map(|&profile| Self::fresh(kind, profile))
+            .find(|layout| {
+                let writer = &ResolvedSchema::resolve_cached(layout.kind, layout.profile).revision;
+                writer.revision_tag == revision.revision_tag && writer.arity == revision.arity
+            })
+        else {
+            return Ok(None);
+        };
+        layout.header = header;
+        if layout.kind == ObjectKind::Enum {
+            let values = ibcmd_restructure::descriptor::layout(kind)
+                .context("missing enumeration layout")?
+                .enumeration_value_profile(row)?;
+            // With no retained value, V4 still identifies the 8.5.4 writer.
+            // V3 alone cannot distinguish 8.3.27 from 8.5.1.
+            layout.profile = match (values, layout.header) {
+                (Some(profile), _) => profile,
+                (None, MdHeaderRevision::V4) => ProfileId::V8_5_4,
+                _ => return Ok(None),
+            };
+        }
+        ensure!(
+            layout.header >= MdHeaderRevision::for_profile(layout.profile),
+            "inconsistent {kind} record and header"
+        );
+        Ok(Some(layout))
+    }
+
+    fn header_profile(self) -> ProfileId {
+        if self.header == MdHeaderRevision::V4 {
+            ProfileId::V8_5_4
+        } else {
+            self.profile
+        }
+    }
+
+    pub fn compile(self, path: &Path, xml: &[u8], context: &DescriptorContext) -> Result<Vec<u8>> {
+        self.compile_for_target(path, xml, context, None)
+    }
+
+    /// Keep the stored revision until a non-default field requires a newer
+    /// one. A named platform takes precedence over the configuration mode.
+    pub fn compile_for_target(
+        self,
+        path: &Path,
+        xml: &[u8],
+        context: &DescriptorContext,
+        target: Option<ProfileId>,
+    ) -> Result<Vec<u8>> {
+        let limit = target.unwrap_or_else(|| match context.index.compatibility_version() {
+            Some((8, 5, 4)) => ProfileId::V8_5_4,
+            Some((8, 5, 1)) => ProfileId::V8_5_1,
+            _ => self.profile,
+        });
+        compile_descriptor_with_layout(
+            self.kind.xml_name(),
+            path,
+            xml,
+            context,
+            Layout::Record(self, limit),
+        )
+    }
+}
+
+/// A retained descriptor cannot represent a requested non-default field.
+#[derive(Debug)]
+pub struct RecordFieldError {
+    target: ProfileId,
+    field: ibcmd_format_schema::FieldId,
+}
+
+impl std::fmt::Display for RecordFieldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "record for {:?} cannot store {}",
+            self.target, self.field.0
+        )
+    }
+}
+
+impl std::error::Error for RecordFieldError {}
 
 /// What a kind compiler may read besides its own XML.
 pub struct DescriptorContext {
@@ -880,6 +1038,68 @@ pub fn compile_descriptor(
     compile_descriptor_with_layout(kind, xml_path, xml, context, Layout::Normal)
 }
 
+/// Compile a new main configuration for an empty base or CF bootstrap.
+/// The context carries the target writer dialect, even for an older XML tree.
+pub fn compile_fresh_descriptor(
+    kind: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    context: &DescriptorContext,
+) -> Result<Vec<u8>> {
+    compile_target_descriptor(
+        kind,
+        xml_path,
+        xml,
+        context,
+        profile_for_version(&context.version)?,
+    )
+}
+
+/// Select the measured record independently of the XML input dialect.
+pub fn compile_target_descriptor(
+    kind: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    context: &DescriptorContext,
+    target: ProfileId,
+) -> Result<Vec<u8>> {
+    use ibcmd_format_schema::ProfileId::{V8_3_27, V8_5_1, V8_5_4};
+    use ibcmd_schema::metadata_kind::CONFIGURATION_KIND;
+    use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout as Mode;
+
+    let mode = context.index.compatibility_mode.as_deref();
+    let elevated = mode == Some(Mode::ELEVATED_CONFIGURATION_MODE);
+    if kind == CONFIGURATION_KIND
+        && elevated
+        && target != V8_3_27
+        && target.xml_version() == context.version
+    {
+        return compile_descriptor_with_layout(kind, xml_path, xml, context, Layout::Writer);
+    }
+    let Some(layout) = RecordLayout::fresh(kind, target) else {
+        return compile_descriptor(kind, xml_path, xml, context);
+    };
+    // Both 8.5 writers used the same records for every measured main mode.
+    let compatibility = context.index.compatibility_version();
+    // Earlier modes never select an 8.5 record in the ordinary writer.
+    if let Some((major, minor, patch)) = compatibility
+        && (major, minor, patch) >= (8, 5, 1)
+        && [major, minor, patch] > ibcmd_platform::of_xml_dialect(target.xml_version()).release()
+    {
+        bail!("configuration mode {mode:?} is newer than the target {target:?}");
+    }
+    let measured = elevated
+        || match (target, compatibility) {
+            (V8_5_1 | V8_5_4, Some((8, 5, 1))) | (V8_5_4, Some((8, 5, 4))) => true,
+            (V8_5_1 | V8_5_4, _) => mode == Some(Mode::DISABLED_CONFIGURATION_MODE),
+            _ => false,
+        };
+    if measured {
+        return compile_descriptor_with_layout(kind, xml_path, xml, context, Layout::Fresh(layout));
+    }
+    compile_descriptor(kind, xml_path, xml, context)
+}
+
 /// Compiles a descriptor for an import over an existing main configuration.
 /// In the 2.20 patch route, the writer uses its own Catalog and Document
 /// record layout even when the configuration runs in an older mode.
@@ -923,32 +1143,26 @@ pub fn compile_changed_descriptor(
     }
 }
 
-/// A 2.21 CF can keep a writer-layout Report even under Version8_3_27.
-/// Reconstruct that exact revision with the regular writer. All fields and
-/// child collections must still match, including AuxiliaryVariantForm.
+/// Reconstruct exactly the stored Report revision, including all references
+/// and owned collections. The closed graph can contain an older writer's row.
 pub fn matches_report_writer_layout(
     stored: &Brace,
     xml_path: &Path,
     xml: &[u8],
     context: &DescriptorContext,
 ) -> Result<bool> {
-    if !context.is_xml_2_21()
-        || objects::parts::compatibility(context) != objects::parts::Compat(8, 3, 27)
-    {
+    let layout = RecordLayout::stored(REPORT_KIND, stored)?.context("missing Report revision")?;
+    if layout.header_profile() > profile_for_version(&context.version)? {
         return Ok(false);
     }
-    let encoded = compile_descriptor_with_layout(
-        ibcmd_schema::metadata_kind::REPORT_KIND,
-        xml_path,
-        xml,
-        context,
-        Layout::Writer,
-    )?;
+    let encoded = layout.compile(xml_path, xml, context)?;
     Ok(&brace::parse_row_strict(&encoded)? == stored)
 }
 
 enum Layout {
     Normal,
+    Fresh(RecordLayout),
+    Record(RecordLayout, ProfileId),
     Writer,
     ImportChart,
     InitialExternalSource { dimension_ids: Option<[String; 2]> },
@@ -988,10 +1202,13 @@ fn compile_descriptor_with_layout(
     validate_orphan_characteristics_source(kind, xml, context)?;
     if let Some(codec) = ir_codec::for_kind(kind) {
         let tree = ir_codec::compile_row_from_xml(codec, xml, context, &layout)?;
-        return Ok(serialize_row(&descriptor_for_dialect(
-            tree,
-            &context.version,
-        )));
+        let version = match layout {
+            Layout::Fresh(record) | Layout::Record(record, _) => {
+                record.header_profile().xml_version()
+            }
+            _ => &context.version,
+        };
+        return Ok(serialize_row(&descriptor_for_dialect(tree, version)));
     }
     let configuration_document = if kind == "Configuration" {
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;
@@ -1069,6 +1286,8 @@ fn compile_descriptor_with_layout(
             )?;
         }
         external_data_source::compile_admitted(&object, canonical, context)?
+    } else if is_configuration && matches!(layout, Layout::Writer) {
+        root::configuration(&object, context, true)?
     } else if let Layout::InitialExternalSource { dimension_ids } = layout {
         use external_data_source_children_compile as inverse;
         use ibcmd_schema::external_data_source_children as child;

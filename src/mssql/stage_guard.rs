@@ -94,7 +94,7 @@ pub struct StageVerification {
     pub checked_files: usize,
     /// Of them, identical to the byte.
     pub identical_files: usize,
-    /// One entry per form that lost handlers, changed slots or retained a hidden slot.
+    /// Form slot changes and help attachments removed by a partial import.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Rows of the staged state (stored and staged).
@@ -173,6 +173,12 @@ pub(crate) enum TreeFiles<'a> {
     /// Immutable source bytes held by a sparse operation. A differing output
     /// is compared to those bytes, never to a reopened mutable path.
     Held(&'a BTreeMap<String, Arc<Vec<u8>>>),
+    /// Full expected export and the subset rebuilt from the user's inputs.
+    /// Everything outside that subset must survive byte for byte.
+    Partial(
+        &'a BTreeMap<String, Arc<Vec<u8>>>,
+        &'a BTreeMap<String, Arc<Vec<u8>>>,
+    ),
     /// The stage knows nothing: the guard lists the tree itself.
     Unlisted,
 }
@@ -212,7 +218,7 @@ fn wanted_with(environment: Option<&str>, verify: bool) -> bool {
 /// reads its base rows from one (`IBCMD_RS_BASE_ROWS_DIR`), else the
 /// database's Config table when there is one to read -- from the rows the
 /// stage has already read, when it has -- else nothing.
-fn state_base<'a>(
+pub(super) fn state_base<'a>(
     base_dir: Option<&'a Path>,
     sql: Option<&'a SqlExec>,
     database: &'a str,
@@ -234,20 +240,28 @@ fn state_base<'a>(
 pub(super) fn verify_patch_stage(
     kind: StageKind,
     args: &MssqlStageSourceObjectsArgs,
-    sql: &SqlExec,
+    base: StateBase<'_>,
     manifest: &SourceManifest,
     original: Option<&MetadataSourceContext>,
     rows: &[super::BulkStageRow<'_>],
-    changes: (&[String], &[String]),
+    changes: (&[String], &[String], BTreeMap<String, String>),
 ) -> Result<StageVerification> {
-    let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
-    let (removed, added) = changes;
+    let (removed, added, stored_forms) = changes;
     let added_forms = added
         .iter()
         .filter_map(|descriptor| descriptor.strip_suffix(".xml"))
         .map(|stem| format!("{stem}/Ext/Form.xml"))
         .collect::<Vec<_>>();
-    verify_staged_state(
+    let _engine = ibcmd_cancel::engine();
+    let comparison = Comparison::Patch {
+        added: if kind == StageKind::SparsePatch {
+            HashSet::new()
+        } else {
+            added_forms.iter().cloned().collect()
+        },
+        stored: Arc::new(stored_forms),
+    };
+    verify_comparison(
         &GuardRequest {
             kind,
             source_root: &args.source_root,
@@ -264,13 +278,9 @@ pub(super) fn verify_patch_stage(
             },
             source_version: args.source_version,
         },
-        state_base(
-            base_dir.as_deref(),
-            Some(sql),
-            &args.database,
-            super::prefetched_base_rows(&args.database),
-        ),
+        base,
         &staged_rows(rows),
+        comparison,
     )
 }
 
@@ -284,7 +294,10 @@ enum Comparison {
     Live(Arc<Bindings>),
     /// Verify the export of the finished stage, including native import rewrites.
     Verify,
-    Patch(HashSet<String>),
+    Patch {
+        added: HashSet<String>,
+        stored: Arc<BTreeMap<String, String>>,
+    },
     BaseFree,
     FreshImport,
     Retained(Arc<Bindings>),
@@ -382,7 +395,10 @@ pub(crate) fn verify_staged_state_locked(
     let comparison = match request.kind {
         StageKind::FreshImport => Comparison::FreshImport,
         StageKind::BaseFree => Comparison::BaseFree,
-        StageKind::Patch => Comparison::Patch(request.added_forms.iter().cloned().collect()),
+        StageKind::Patch => Comparison::Patch {
+            added: request.added_forms.iter().cloned().collect(),
+            stored: Arc::default(),
+        },
         StageKind::SparsePatch => Comparison::Verify,
     };
     verify_comparison(request, base, staged, comparison)
@@ -395,14 +411,22 @@ fn verify_comparison(
     comparison: Comparison,
 ) -> Result<StageVerification> {
     let started = Instant::now();
-    let (outcome, export) = compare_state(request, base, staged,comparison).map_err(|error| {
+    let stored = match &comparison {
+        Comparison::Patch { stored, .. } => stored.clone(),
+        _ => Arc::default(),
+    };
+    let (outcome, export) = compare_state(request, base, staged, comparison).map_err(|error| {
         let advice = if request.kind == StageKind::SparsePatch {
             SPARSE_PATCH_ADVICE
         } else {
             "Проверку можно отключить ключом --no-verify (тогда расхождения с деревом не обнаруживаются)."
         };
+        let mut reasons = String::new();
+        for (path, detail) in stored.iter() {
+            reasons.push_str(&format!("\n  {path}: {detail}"));
+        }
         anyhow!(
-            "Не удалось проверить результат загрузки: {error:#}\nЗагрузка не выполнена, в ConfigSave ничего не записано. {advice}"
+            "Не удалось проверить результат загрузки: {error:#}{reasons}\nЗагрузка не выполнена, в ConfigSave ничего не записано. {advice}"
         )
     })?;
     let total_seconds = started.elapsed().as_secs_f64();
@@ -412,6 +436,7 @@ fn verify_comparison(
             request.source_root,
             &outcome.differences,
             outcome.compared,
+            &stored,
         );
         return Err(anyhow::Error::new(
             StageRefused::new(message).with_differences(outcome.differences),
@@ -512,6 +537,11 @@ fn compare_state(
             files,
             request.path_prefix,
         ),
+        TreeFiles::Partial(files, inputs) => {
+            let mut comparer = TreeComparer::held(&output_root, request.source_root, files, &[]);
+            comparer.partial_inputs = Some(inputs.keys().cloned().collect());
+            comparer
+        }
         TreeFiles::Unlisted => TreeComparer::hashing(
             &output_root,
             request.source_root,
@@ -637,6 +667,7 @@ struct Outcome {
 /// The sink of the verification export: each file the export would write is
 /// compared with the tree's file of the same relative path.
 struct TreeComparer {
+    partial_inputs: Option<HashSet<String>>,
     allow_reader_edition: bool,
     comparison: Comparison,
     output_root: PathBuf,
@@ -688,6 +719,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            partial_inputs: None,
             allow_reader_edition: false,
             comparison: Comparison::Verify,
             original: None,
@@ -745,6 +777,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            partial_inputs: None,
             allow_reader_edition: false,
             comparison: Comparison::Verify,
             original: None,
@@ -911,12 +944,39 @@ impl FileSink for TreeComparer {
         }
         let mut warning = None;
         let mut compare = |source: &[u8]| {
+            // The indexed comparison below is for diagnostics. It can erase
+            // scalar whitespace or collapse elements in different namespaces.
+            if self.partial_inputs.is_some() {
+                let form = relative.ends_with("/Ext/Form.xml");
+                let matches = if form {
+                    self.stored_form_import_equal(&relative, bytes, source, &mut warning)
+                } else {
+                    strict_import_content_equal(&relative, bytes, source, &mut warning)
+                };
+                // Partial edits must carry every requested handler.
+                if let Some(loss) = warning.take() {
+                    return Some(Difference::Changed { leaves: vec![loss] });
+                }
+                if matches
+                    || partial_help_doctype_matches(&relative, bytes, source)
+                    || (relative.ends_with("/Ext/Template.xml")
+                        && ibcmd_xml::dcs_template_source_equivalent(source, bytes))
+                {
+                    return None;
+                }
+                if form {
+                    return Some(self.stored_form_difference(&relative, bytes, source));
+                }
+                return Some(Difference::Changed {
+                    leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
+                });
+            }
             let generated = if relative.ends_with("/Ext/Form.xml")
                 && match &self.comparison {
                     Comparison::BaseFree | Comparison::FreshImport | Comparison::Retained(_) => {
                         true
                     }
-                    Comparison::Patch(added) => added.contains(&relative),
+                    Comparison::Patch { added, .. } => added.contains(&relative),
                     Comparison::Verify | Comparison::Select | Comparison::Live(_) => false,
                 } {
                 ibcmd_xml::source_defaults::project_generated_table_bars(source, || {
@@ -956,7 +1016,7 @@ impl FileSink for TreeComparer {
                     });
                 }
                 Comparison::Verify
-                | Comparison::Patch(_)
+                | Comparison::Patch { .. }
                 | Comparison::BaseFree
                 | Comparison::FreshImport => {}
             }
@@ -973,6 +1033,12 @@ impl FileSink for TreeComparer {
                 None
             };
             let source = normalized.as_deref().unwrap_or(source);
+            if let Comparison::Patch { stored, .. } = &self.comparison
+                && stored.contains_key(&relative)
+            {
+                return (!self.stored_form_import_equal(&relative, bytes, source, &mut warning))
+                    .then(|| self.stored_form_difference(&relative, bytes, source));
+            }
             // The patch comparison may omit an empty-language section synonym.
             // A fresh chart must retain it when the translation has content.
             let leaves = if descriptor && relative.starts_with("ChartsOfAccounts/") {
@@ -1003,6 +1069,14 @@ impl FileSink for TreeComparer {
                     proof.record_form(&relative, known.clone(), true);
                 }
                 None
+            }
+            Some(_)
+                if self
+                    .partial_inputs
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&relative)) =>
+            {
+                Some(Difference::Changed { leaves: Vec::new() })
             }
             Some(TreeFile {
                 held_bytes: Some(original),
@@ -1091,6 +1165,19 @@ enum ContentKind {
     Binary,
 }
 
+fn partial_help_doctype_matches(relative: &str, state: &[u8], source: &[u8]) -> bool {
+    let Some((_, page)) = relative.rsplit_once("/Ext/Help/") else {
+        return false;
+    };
+    if page.contains('/') || !page.ends_with(".html") {
+        return false;
+    }
+    let bare = source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source);
+    bare.starts_with(b"<html")
+        && state.ends_with(bare)
+        && crate::mssql_dump::normalize_help_html(source.to_vec(), |_| false) == state
+}
+
 fn content_kind(relative: &str) -> ContentKind {
     let extension = relative
         .rsplit_once('.')
@@ -1145,6 +1232,22 @@ pub(crate) fn projected_form_matches(
     source: &[u8],
     warning: &mut Option<String>,
 ) -> bool {
+    projected_form_matches_with(
+        relative,
+        state,
+        source,
+        warning,
+        ibcmd_xml::equal_ignoring_source_formatting,
+    )
+}
+
+fn projected_form_matches_with(
+    relative: &str,
+    state: &[u8],
+    source: &[u8],
+    warning: &mut Option<String>,
+    matches: impl Fn(&[u8], &[u8]) -> bool,
+) -> bool {
     let mut parts = relative.rsplit(['/', '\\']);
     if !parts
         .next()
@@ -1161,16 +1264,65 @@ pub(crate) fn projected_form_matches(
     else {
         return false;
     };
-    if !ibcmd_xml::equal_ignoring_source_formatting(state, &projection.xml) {
+    if !matches(state, &projection.xml) {
         let normalized = normalize_import_xml(relative, &projection.xml, None);
-        if matches!(normalized, std::borrow::Cow::Borrowed(_))
-            || !ibcmd_xml::equal_ignoring_source_formatting(state, &normalized)
-        {
+        if matches!(normalized, std::borrow::Cow::Borrowed(_)) || !matches(state, &normalized) {
             return false;
         }
     }
     *warning = handler_warning(relative, &projection.dropped);
     true
+}
+
+impl TreeComparer {
+    // Keep each route's ordering rules through style and handler projection.
+    fn stored_form_import_equal(
+        &self,
+        relative: &str,
+        state: &[u8],
+        source: &[u8],
+        warning: &mut Option<String>,
+    ) -> bool {
+        let equal = if self.partial_inputs.is_some() {
+            ibcmd_xml::partial_form_equal
+        } else {
+            ibcmd_xml::stored_form_equal
+        };
+        let matches = |a: &[u8], b: &[u8]| {
+            equal(a, b) || ibcmd_xml::appearance_styles::equivalent_with(a, b, equal)
+        };
+        matches(state, source) || import_xml_matches(relative, state, source, warning, matches)
+    }
+
+    fn stored_form_difference(&self, relative: &str, state: &[u8], source: &[u8]) -> Difference {
+        let differences = if self.partial_inputs.is_some() {
+            ibcmd_xml::partial_form_differences
+        } else {
+            ibcmd_xml::stored_form_differences
+        };
+        Difference::Changed {
+            leaves: stored_form_details(relative, state, source, None, differences),
+        }
+    }
+}
+
+pub(crate) fn stored_form_details(
+    relative: &str,
+    state: &[u8],
+    source: &[u8],
+    package_root: Option<&Path>,
+    differences: fn(&[u8], &[u8]) -> Result<Vec<String>, ibcmd_xml::XmlError>,
+) -> Vec<String> {
+    let projected = match package_root {
+        Some(root) => {
+            crate::extension::build::project_extension_handler_slots(root, relative, source)
+        }
+        None => ibcmd_form_writer::project_form_handler_slots_with_losses(source, false),
+    };
+    let request = projected.as_ref().map_or(source, |p| p.xml.as_slice());
+    let normalized = normalize_import_xml(relative, request, None);
+    // Keep scalar whitespace as the strict node comparison sees it.
+    differences(&normalized, state).unwrap_or_else(|error| vec![format!("Form.xml: {error}")])
 }
 
 fn compare_import_content(
@@ -1255,12 +1407,28 @@ fn strict_content_equal(
         let normalized = normalize_native_import_tree_xml(relative, tree);
         return ibcmd_xml::equal_ignoring_source_formatting(state, &normalized);
     };
-    if projected_form_matches(relative, state, tree, out) {
+    import_xml_matches(
+        relative,
+        state,
+        tree,
+        out,
+        ibcmd_xml::equal_ignoring_source_formatting,
+    )
+}
+
+fn import_xml_matches(
+    relative: &str,
+    state: &[u8],
+    tree: &[u8],
+    out: &mut Option<String>,
+    matches: impl Fn(&[u8], &[u8]) -> bool + Copy,
+) -> bool {
+    if projected_form_matches_with(relative, state, tree, out, matches) {
         return true;
     }
     let mut losses = Vec::new();
     let normalized = normalize_import_xml(relative, tree, Some(&mut losses));
-    let equal = ibcmd_xml::equal_ignoring_source_formatting(state, &normalized);
+    let equal = matches(state, &normalized);
     if equal {
         *out = handler_warning(relative, &losses);
     }
@@ -1695,13 +1863,14 @@ fn compare_text(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
 
 const SPARSE_PATCH_ADVICE: &str = "Для сборки изменённых описаний укажите в --base-dir полное дерево конфигурации и повторите загрузку тех же файлов.";
 
-/// The message of a refused import: a headline, the files (at most
-/// [`LISTED_FILES`]), what the stage can carry and what to do.
+/// Limit ordinary files to the first page. Always show a compatibility
+/// edit, including the input the full writer needed.
 fn refusal_text(
     kind: StageKind,
     tree: &Path,
     differences: &[FileDifference],
     compared: usize,
+    stored: &BTreeMap<String, String>,
 ) -> String {
     let mut lines = vec![format!(
         "Загрузка отменена: конфигурация базы после неё не совпала бы с деревом {} (файлов с расхождениями: {} из {}). В ConfigSave ничего не записано.",
@@ -1709,7 +1878,12 @@ fn refusal_text(
         differences.len(),
         compared.max(differences.len())
     )];
-    for difference in differences.iter().take(LISTED_FILES) {
+    let mut omitted = 0;
+    for (index, difference) in differences.iter().enumerate() {
+        if index >= LISTED_FILES && !stored.contains_key(&difference.path) {
+            omitted += 1;
+            continue;
+        }
         match &difference.difference {
             Difference::Changed { leaves } => {
                 if leaves.len() == 1 {
@@ -1730,12 +1904,12 @@ fn refusal_text(
                 difference.path
             )),
         }
+        if let Some(reason) = stored.get(&difference.path) {
+            lines.push(format!("    {reason}"));
+        }
     }
-    if differences.len() > LISTED_FILES {
-        lines.push(format!(
-            "  ... и ещё файлов: {}",
-            differences.len() - LISTED_FILES
-        ));
+    if omitted > 0 {
+        lines.push(format!("  ... и ещё файлов: {omitted}"));
     }
     match kind {
         StageKind::SparsePatch => {
@@ -2104,6 +2278,315 @@ mod tests {
         comparer.accept(&path, bytes).unwrap();
     }
 
+    fn compare_stored_form(source: &str, back: &str) -> Result<Compared> {
+        let path = "CommonForms/Item/Ext/Form.xml";
+        let (_root, mut target) = comparer(&[(path, source.as_bytes())], &[]);
+        target.comparison = Comparison::Patch {
+            added: HashSet::new(),
+            stored: Arc::new([(path.to_owned(), "missing input".to_owned())].into()),
+        };
+        produce(&target, path, back.as_bytes());
+        target.finish()
+    }
+
+    fn compare_partial_form(source: &str, back: &str) -> Result<Compared> {
+        let path = "CommonForms/Item/Ext/Form.xml";
+        let (_root, mut target) = comparer(&[(path, source.as_bytes())], &[]);
+        target.partial_inputs = Some(HashSet::from([path.to_owned()]));
+        produce(&target, path, back.as_bytes());
+        target.finish()
+    }
+
+    #[test]
+    fn stored_and_partial_forms_resolve_typed_style_aliases() -> Result<()> {
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"
+            xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core"
+            xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings"
+            xmlns:xs="http://www.w3.org/2001/XMLSchema"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xmlns:v8ui="http://v8.1c.ru/8.1/data/ui"
+            xmlns:p="http://v8.1c.ru/8.1/data/ui/style">
+            <Attributes><ConditionalAppearance>
+            <dcsset:filter><dcsset:right xsi:type="xs:string">Text</dcsset:right></dcsset:filter>
+            <dcscor:value xsi:type="v8ui:Color">p:Accent</dcscor:value>
+            <dcscor:value xsi:type="v8ui:Font" ref="p:Caption"/>
+            </ConditionalAppearance></Attributes></Form>"#;
+        let back = source
+            .replace("xmlns:p=", "xmlns:style=")
+            .replace(">p:", ">style:")
+            .replace("ref=\"p:", "ref=\"style:");
+        let crlf = source.replace(">Text<", ">A\r\nB<");
+        let lf = back.replace(">Text<", ">A\nB<");
+        assert!(ibcmd_xml::appearance_styles::equivalent(
+            crlf.as_bytes(),
+            lf.as_bytes()
+        ));
+        for compare in [compare_stored_form, compare_partial_form] {
+            assert!(compare(source, &back)?.differences.is_empty());
+            assert!(compare(&crlf, &lf)?.differences.is_empty());
+            let explicit = crlf.replace("\r\n", "&#13;\n");
+            assert_eq!(compare(&explicit, &lf)?.differences.len(), 1);
+            for changed in ["Caption", "Accent", "/ui/style"] {
+                let result = compare(source, &back.replace(changed, "Other"))?;
+                assert_eq!(result.differences.len(), 1, "{changed}");
+            }
+        }
+        let input = source.replace(
+            "</Form>",
+            "<Events><Event name='OnOpen'>Old</Event><Event name='OnOpen'>Open</Event></Events></Form>",
+        );
+        let output = back.replace(
+            "</Form>",
+            "<Events><Event name='OnOpen'>Open</Event></Events></Form>",
+        );
+        let stored = compare_stored_form(&input, &output)?;
+        assert!(stored.differences.is_empty());
+        assert!(stored.warnings.join("\n").contains("Old"));
+        let partial = compare_partial_form(&input, &output)?;
+        assert!(matches!(&partial.differences[0].difference,
+            Difference::Changed { leaves } if leaves.iter().any(|leaf| leaf.contains("Old"))));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_and_stored_forms_share_property_order_before_and_after_rewrites() -> Result<()> {
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Button name="Run" id="1"><Title> Run </Title><Enabled>true</Enabled></Button><InputField name="Cell" id="2"/></ChildItems></Form>"#;
+        let back = source.replace(
+            "<Title> Run </Title><Enabled>true</Enabled>",
+            "<Enabled>true</Enabled><Title> Run </Title>",
+        );
+        let automatic = source.replace("<Title>", "<BackColor>auto</BackColor><Title>");
+        let duplicate = |xml: &str| xml.replace("</Title>", "</Title><Title> Run </Title>");
+        let field = r#"<InputField name="Cell" id="2"/>"#;
+        let moved = back
+            .replace(field, "")
+            .replace("<ChildItems>", &format!("<ChildItems>{field}"));
+        for compare in [compare_stored_form, compare_partial_form] {
+            assert!(compare(source, &back)?.differences.is_empty());
+            assert!(compare(&automatic, &back)?.differences.is_empty());
+            for changed in [
+                moved.clone(),
+                duplicate(&back),
+                back.replace(" Run ", "Run"),
+                back.replace("<Enabled>true</Enabled>", ""),
+            ] {
+                assert_eq!(compare(source, &changed)?.differences.len(), 1);
+            }
+            let refused = compare(&duplicate(source), &duplicate(&back))?;
+            assert_eq!(refused.differences.len(), 1);
+        }
+        let events =
+            "<Events><Event name='OnOpen'>Old</Event><Event name='OnOpen'>Open</Event></Events>";
+        let input = source.replace("</Form>", &format!("{events}</Form>"));
+        let output = back.replace(
+            "</Form>",
+            "<Events><Event name='OnOpen'>Open</Event></Events></Form>",
+        );
+        let stored = compare_stored_form(&input, &output)?;
+        assert!(stored.differences.is_empty());
+        assert!(stored.warnings.join("\n").contains("Old"));
+        let refused = compare_partial_form(&input, &output)?;
+        assert!(matches!(&refused.differences[0].difference,
+            Difference::Changed { leaves } if leaves.iter().any(|leaf| leaf.contains("Old"))));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_form_query_normalizes_physical_crlf_only() -> Result<()> {
+        let source = "<Form version='2.20'><Attributes><Attribute name='Rows' id='1'><Settings><QueryText>A\r\nB</QueryText><DynamicDataRead>true</DynamicDataRead></Settings></Attribute></Attributes></Form>";
+        let back = source.replace("\r\n", "\n");
+        for (a, b) in [(source, back.as_str()), (back.as_str(), source)] {
+            assert!(compare_stored_form(a, b)?.differences.is_empty());
+        }
+        let changed = compare_stored_form(source, &back.replace("true", "false"))?;
+        let Difference::Changed { leaves } = &changed.differences[0].difference else {
+            anyhow::bail!("changed setting must be refused");
+        };
+        assert_eq!(leaves.len(), 1, "{leaves:?}");
+        assert!(leaves[0].ends_with("/DynamicDataRead"));
+        for other in ["&#13;", "&#13;\n", "\n "] {
+            let changed = compare_stored_form(&source.replace("\r\n", other), &back)?;
+            let Difference::Changed { leaves } = &changed.differences[0].difference else {
+                anyhow::bail!("changed query must be refused");
+            };
+            assert!(leaves.iter().any(|leaf| leaf.ends_with("/QueryText")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_form_compares_properties_by_name_and_keeps_every_occurrence() -> Result<()> {
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
+            <ChildItems><Table name="Rows" id="1"><ChildItems><InputField name="Cell" id="2">
+            <Title>value</Title><ReadOnly>true</ReadOnly>
+            </InputField></ChildItems></Table></ChildItems></Form>"#;
+        let back = source.replace(
+            "<Title>value</Title><ReadOnly>true</ReadOnly>",
+            "<ReadOnly>true</ReadOnly><Title>value</Title>",
+        );
+        assert!(compare_stored_form(source, &back)?.differences.is_empty());
+        let duplicate = source.replace("</Title>", "</Title><Title>value</Title>");
+        assert_eq!(compare_stored_form(&duplicate, &back)?.differences.len(), 1);
+        let changed = compare_stored_form(source, &back.replace("value", "other"))?;
+        let Difference::Changed { leaves } = &changed.differences[0].difference else {
+            anyhow::bail!("changed title must be refused");
+        };
+        assert_eq!(leaves.len(), 1, "{leaves:?}");
+        assert!(leaves[0].ends_with("/Title"));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_forms_keep_unclassified_children_in_document_order() -> Result<()> {
+        for tail in ["", "<X>2</X>"] {
+            let source = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"
+                xmlns:c="http://v8.1c.ru/8.1/data-composition-system/core"
+                xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                xmlns:ui="http://v8.1c.ru/8.1/data/ui"
+                xmlns:p="http://v8.1c.ru/8.1/data/ui/style">
+                <Unknown><X>1</X><Y/>{tail}</Unknown>
+                <Attributes><ConditionalAppearance>
+                <c:value xsi:type="ui:Color">p:Accent</c:value>
+                </ConditionalAppearance></Attributes></Form>"#
+            );
+            let moved = source.replace("<X>1</X><Y/>", "<Y/><X>1</X>");
+            for back in [
+                moved.clone(),
+                moved
+                    .replace("xmlns:p=", "xmlns:style=")
+                    .replace("p:Accent", "style:Accent"),
+            ] {
+                let compared = compare_partial_form(&source, &back)?;
+                let Difference::Changed { leaves } = &compared.differences[0].difference else {
+                    anyhow::bail!("unexpected difference");
+                };
+                assert!(
+                    leaves
+                        .iter()
+                        .any(|leaf| leaf.starts_with("order Form/Unknown/"))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_form_preserves_list_order_and_per_tag_indices() -> Result<()> {
+        for (parent, first, second) in [
+            ("ChildItems", "<InputField name='A'/>", "<Button name='B'/>"),
+            (
+                "Attributes",
+                "<Attribute name='A'/>",
+                "<Attribute name='B'/>",
+            ),
+            ("Commands", "<Command name='A'/>", "<Command name='B'/>"),
+            (
+                "Columns",
+                "<Column name='A'/>",
+                "<AdditionalColumns table='B'/>",
+            ),
+            ("ChoiceList", "<Item>A</Item>", "<Item>B</Item>"),
+            ("Unknown", "<Value>A</Value>", "<Value>B</Value>"),
+        ] {
+            let form = |a: &str, b: &str| {
+                format!("<Form version='2.20'><{parent}>{a}{b}</{parent}></Form>")
+            };
+            let lost = compare_stored_form(&form(first, second), &form(second, first))?;
+            assert_eq!(lost.differences.len(), 1, "{parent}");
+        }
+        let a = "<Form><Unknown><X>1</X><Y/><X>2</X></Unknown></Form>";
+        let b = "<Form><Unknown><Y/><X>1</X><X>2</X></Unknown></Form>";
+        assert!(compare_stored_form(a, b)?.differences.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stored_forms_accept_native_rewrites_and_list_only_remaining_losses() -> Result<()> {
+        let field = r#"<InputField name="Editor" id="2"/>"#;
+        let source = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Events><Event name="OnOpen">Earlier</Event><Event name="OnOpen">Open</Event></Events><ChildItems>{field}<Button name="Run" id="1"><BackColor>auto</BackColor><TextColor>#112233</TextColor></Button></ChildItems></Form>"#
+        );
+        let native = source
+            .replace(r#"<Event name="OnOpen">Earlier</Event>"#, "")
+            .replace("<BackColor>auto</BackColor>", "");
+        let accepted = compare_stored_form(&source, &native)?;
+        assert!(accepted.differences.is_empty());
+        assert!(accepted.warnings.join("\n").contains("Earlier"));
+        let events = r#"<Events><Event name="OnOpen">Open</Event></Events>"#;
+        let moved = native
+            .replace(events, "")
+            .replace("</Form>", &format!("{events}</Form>"));
+        let projected = compare_stored_form(&source, &moved)?;
+        assert!(projected.differences.is_empty());
+        assert!(projected.warnings.join("\n").contains("Earlier"));
+        let lost = compare_stored_form(
+            &source,
+            &native.replace("<TextColor>#112233</TextColor>", ""),
+        )?;
+        let Difference::Changed { leaves } = &lost.differences[0].difference else {
+            anyhow::bail!("missing property must be a changed file");
+        };
+        assert_eq!(leaves.len(), 1, "{leaves:?}");
+        assert!(leaves[0].contains("TextColor"));
+        // Per-tag indices are unchanged when different controls trade places.
+        let reordered = native
+            .replace(field, "")
+            .replace("</ChildItems>", &format!("{field}</ChildItems>"));
+        let lost = compare_stored_form(&native, &reordered)?;
+        let Difference::Changed { leaves } = &lost.differences[0].difference else {
+            anyhow::bail!("reordered controls must be a changed file");
+        };
+        assert!(leaves.iter().any(|leaf| leaf.starts_with("order ")));
+        let title = native.replace("<TextColor>#112233</TextColor>", "<Title> Run </Title>");
+        let trimmed = compare_stored_form(&title, &title.replace("> Run <", ">Run<"))?;
+        let Difference::Changed { leaves } = &trimmed.differences[0].difference else {
+            anyhow::bail!("trimmed title must be a changed file");
+        };
+        assert!(leaves.iter().any(|leaf| leaf.ends_with("/Title")));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_patch_guard_refuses_all_differences_with_the_existing_advice() -> Result<()> {
+        let path = "CommonForms/Item/Ext/Form.xml";
+        let source = br#"<Form><ChildItems><InputField name="Editor" id="1">
+            <DataPath>Object.Code</DataPath><TextColor>#112233</TextColor><Font bold="true"/>
+            </InputField><LabelDecoration name="Added" id="4"/></ChildItems></Form>"#;
+        let back = br#"<Form><ChildItems><InputField name="Editor" id="1">
+            <DataPath>Object</DataPath><BackColor>#334455</BackColor></InputField></ChildItems></Form>"#;
+        let (root, mut target) = comparer(&[(path, source)], &[]);
+        let mut forms = super::super::FormImports::new(&root);
+        forms.staged_readback = Some(Default::default());
+        forms.record_compatibility(
+            &root.join(path),
+            "retained stored layout: Roles/Missing.xml",
+        );
+        let stored = Arc::new(forms.staged_readback.unwrap().into_inner().unwrap());
+        target.comparison = Comparison::Patch {
+            added: HashSet::new(),
+            stored: stored.clone(),
+        };
+        produce(&target, path, back);
+        let result = target.finish()?;
+        for kind in [StageKind::Patch, StageKind::SparsePatch] {
+            let text = refusal_text(kind, &root, &result.differences, result.compared, &stored);
+            for detail in [
+                "Roles/Missing.xml",
+                "Editor",
+                "DataPath",
+                "TextColor",
+                "Font",
+                "BackColor",
+                "Added",
+            ] {
+                assert!(text.contains(detail), "missing {detail} in {text}");
+            }
+            assert_eq!(text.contains("--no-verify"), kind == StageKind::Patch);
+        }
+        Ok(())
+    }
+
     #[test]
     fn fresh_verification_matches_an_emptied_section_synonym_and_omitted_form_title() {
         let item = "\n  <v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>\n";
@@ -2300,6 +2783,7 @@ mod tests {
         let built = override_stage::build(
             &override_stage::Tree {
                 root: &root,
+                platform: None,
                 version: Some("2.20"),
                 database: "",
             },
@@ -2663,8 +3147,20 @@ mod tests {
         for (mode, accepted) in [
             (Comparison::BaseFree, true),
             (Comparison::Retained(Arc::new(Bindings::default())), true),
-            (Comparison::Patch(HashSet::from([PATH.to_owned()])), true),
-            (Comparison::Patch(HashSet::new()), false),
+            (
+                Comparison::Patch {
+                    added: HashSet::from([PATH.to_owned()]),
+                    stored: Arc::default(),
+                },
+                true,
+            ),
+            (
+                Comparison::Patch {
+                    added: HashSet::new(),
+                    stored: Arc::default(),
+                },
+                false,
+            ),
             (Comparison::Select, false),
             (Comparison::Verify, false),
         ] {
@@ -2699,6 +3195,36 @@ mod tests {
     }
 
     #[test]
+    fn partial_form_compares_the_title_in_export_order_without_losing_data() {
+        const PATH: &str = "Catalogs/Items/Forms/Edit/Ext/Form.xml";
+        let scope = "<UseForFoldersAndItems>Items</UseForFoldersAndItems>";
+        let title = "<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Edited</v8:content></v8:item></Title>";
+        for version in ["2.20", "2.21", "2.22"] {
+            let form = |properties: &str| {
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="{version}">{properties}<AutoCommandBar name="Bar" id="-1"/></Form>"#
+                )
+            };
+            let source = form(&format!("{scope}\r\n\t{title}"));
+            let state = form(&format!("{title}{scope}"));
+            let accepted = |input: &str, output: &str| {
+                let (_root, mut partial) = comparer(&[(PATH, input.as_bytes())], &[]);
+                partial.partial_inputs = Some(HashSet::from([PATH.to_owned()]));
+                produce(&partial, PATH, output.as_bytes());
+                partial.finish().unwrap().differences.is_empty()
+            };
+            assert!(accepted(&source, &state));
+            assert!(!accepted(&source, &state.replace("Edited", "Edited ")));
+            assert!(!accepted(&source, &state.replace(">Items<", ">Folders<")));
+            assert!(!accepted(&source, &state.replace(title, "")));
+            assert!(!accepted(
+                &form(&format!("{scope}{title}{title}")),
+                &form(&format!("{title}{scope}{title}")),
+            ));
+        }
+    }
+
+    #[test]
     fn managed_form_slots_only_project_the_source_and_report_each_loss_once() {
         const PATH: &str = "CommonForms/Test/Ext/Form.xml";
         let form = |actions: &str, events: &str| {
@@ -2720,6 +3246,13 @@ mod tests {
         };
         let source = form("<Action>Old</Action><Action>New</Action>", "");
         let state = form("<Action>New</Action>", "");
+        let (_root, mut partial) = comparer(&[(PATH, &source)], &[]);
+        partial.partial_inputs = Some(HashSet::from([PATH.to_owned()]));
+        produce(&partial, PATH, &state);
+        let refused = partial.finish().unwrap();
+        assert_eq!(refused.differences.len(), 1);
+        assert!(matches!(&refused.differences[0].difference,
+            Difference::Changed { leaves } if leaves.iter().any(|s| s.contains("Old"))));
         let result = check(&source, &state);
         assert!(result.differences.is_empty());
         assert_eq!(result.warnings.len(), 1);
@@ -3150,7 +3683,13 @@ mod tests {
                 difference: Difference::OnlyInState,
             },
         ];
-        let text = refusal_text(StageKind::Patch, Path::new("C:\\tree"), &differences, 100);
+        let text = refusal_text(
+            StageKind::Patch,
+            Path::new("C:\\tree"),
+            &differences,
+            100,
+            &BTreeMap::new(),
+        );
         let lines = text.lines().collect::<Vec<_>>();
         assert!(lines[0].starts_with("Загрузка отменена:"), "{text}");
         assert!(
@@ -3174,6 +3713,27 @@ mod tests {
     }
 
     #[test]
+    fn only_stored_forms_escape_the_refusal_limit() {
+        let differences = (0..LISTED_FILES + 2)
+            .map(|index| FileDifference {
+                path: format!("CommonForms/F{index:03}/Ext/Form.xml"),
+                difference: Difference::OnlyInTree,
+            })
+            .collect::<Vec<_>>();
+        let stored = differences.last().unwrap().path.clone();
+        let reasons = [(stored.clone(), "Roles/Missing.xml".to_owned())].into();
+        let text = refusal_text(
+            StageKind::Patch,
+            Path::new("t"),
+            &differences,
+            100,
+            &reasons,
+        );
+        assert!(text.contains(&stored) && text.contains("Roles/Missing.xml"));
+        assert!(!text.contains(&differences[LISTED_FILES].path));
+    }
+
+    #[test]
     fn a_long_list_of_files_is_cut() {
         let differences = (0..LISTED_FILES + 7)
             .map(|index| FileDifference {
@@ -3181,7 +3741,13 @@ mod tests {
                 difference: Difference::OnlyInTree,
             })
             .collect::<Vec<_>>();
-        let text = refusal_text(StageKind::Patch, Path::new("t"), &differences, 1000);
+        let text = refusal_text(
+            StageKind::Patch,
+            Path::new("t"),
+            &differences,
+            1000,
+            &BTreeMap::new(),
+        );
         assert!(text.contains("  Catalogs/C024.xml"), "{text}");
         assert!(!text.contains("Catalogs/C025.xml"), "{text}");
         assert!(text.contains("... и ещё файлов: 7"), "{text}");
@@ -3347,7 +3913,7 @@ mod tests {
         )
         .unwrap();
         let code = "chart_section_synonym_conflict";
-        let equal = prepare_fresh_import(&tree, "2.20").unwrap();
+        let equal = prepare_fresh_import(&tree, "2.20", None).unwrap();
         let failures = equal.failures().collect::<Vec<_>>();
         assert!(failures.is_empty(), "{failures:#?}");
         assert!(equal.warnings().all(|w| w.code != code));
@@ -3358,8 +3924,8 @@ mod tests {
         other.replace_range(start..end, "<xr:Synonym/>");
         fs::write(&second, &other).unwrap();
         for stage in [
-            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
-            prepare_fresh_import(&tree, "2.20").unwrap(),
+            prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20", None).unwrap(),
         ] {
             assert_eq!(stage.warnings().filter(|w| w.code == code).count(), 1);
             for (name, expected) in [("CorpusAccounts.xml", true), ("OtherAccounts.xml", false)] {
@@ -3401,8 +3967,8 @@ mod tests {
         assert_ne!(expected, input);
         fs::write(&path, &input).unwrap();
         for stage in [
-            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
-            prepare_fresh_import(&tree, "2.20").unwrap(),
+            prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20", None).unwrap(),
         ] {
             let owner = stage.objects.iter().find(|o| o.xml == path).unwrap();
             assert!(owner.failures.is_empty(), "{:?}", owner.failures);
@@ -3441,8 +4007,8 @@ mod tests {
         );
         fs::write(path, xml).unwrap();
         for stage in [
-            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
-            prepare_fresh_import(&tree, "2.20").unwrap(),
+            prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20", None).unwrap(),
         ] {
             let failures = stage.failures().collect::<Vec<_>>();
             assert!(failures.is_empty(), "{failures:#?}");
@@ -3480,6 +4046,133 @@ mod tests {
         assert!(checked.checked_files >= 15, "{checked:?}");
         assert_eq!(checked.checked_files, checked.identical_files);
         assert_eq!(checked.state_rows, rows.len());
+    }
+
+    fn check_stored_file_refusal(
+        work: &Path,
+        rows: &BTreeMap<String, Vec<u8>>,
+        path: &str,
+        edited: &str,
+    ) -> Result<()> {
+        let version = InfobaseConfigSourceVersion::V2_20;
+        let base = work.join("base.cf");
+        let tree = work.join("export");
+        let output = work.join("rejected.cf");
+        crate::mssql_dump::config_save::write_rows_cf(rows.clone(), &base, false)?;
+        crate::load::export_base(&base, &tree, version)?;
+        fs::write(tree.join(path), edited)?;
+
+        // Only the verified loader can carry the writer's cause through
+        // FormImports into the per-file refusal from the candidate export.
+        let refusal = crate::load::load_onto_base(&tree, &base, &output, version)
+            .unwrap_err()
+            .to_string();
+        for detail in [
+            "the loaded file does not export back",
+            path,
+            "retained stored layout",
+            "Missing.xml",
+            "Editor",
+            "DataPath",
+        ] {
+            assert!(refusal.contains(detail), "missing {detail} in {refusal}");
+        }
+        assert!(!refusal.contains("Form.xml differs on readback"));
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    fn stored_form_readback_reaches_the_patch_refusal() -> Result<()> {
+        use super::super::{
+            BulkStageRow, FormImports, FormWarnings, mssql_compile_axes_from_metadata_xml,
+            offline_compile, original_source_tests::stored_form_edit,
+            parse_simple_metadata_xml_properties, prepare_form_body_row,
+        };
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        const PATH: &str = "Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml";
+        let work = scratch("stored-readback");
+        let tree = work.join("tree");
+        copy_tree(&fixture(), &tree);
+        let (original, edited) = stored_form_edit();
+        fs::write(at(&tree, PATH), original)?;
+        let mut rows = stage_rows(&tree);
+        check_stored_file_refusal(&work, &rows, PATH, &edited)?;
+        fs::write(at(&tree, PATH), edited)?;
+        let metadata = at(&tree, "Catalogs/CorpusList/Forms/ListForm.xml");
+        let descriptor = fs::read(&metadata)?;
+        let properties = parse_simple_metadata_xml_properties(&descriptor)?;
+        let axes = mssql_compile_axes_from_metadata_xml(&descriptor)?;
+        let key = format!("{}.0", properties.uuid);
+        let base = HashMap::from([(key.clone(), rows[&key].clone())]);
+        let mut forms = FormImports::new(&tree);
+        forms.staged_readback = Some(Default::default());
+        let prepared = offline_compile::with_test_rows(&tree, base, |sql| {
+            prepare_form_body_row(
+                sql,
+                "",
+                &metadata,
+                &descriptor,
+                &properties,
+                Some(&MetadataSourceContext::new(tree.clone())),
+                &axes,
+                Some(FormWarnings::Patch(&forms)),
+            )
+        })?;
+        assert_eq!(prepared.len(), 1);
+        for body in prepared {
+            rows.insert(body.body_id, body.blob);
+        }
+        let args = Cli::try_parse_from([
+            "ibcmd-rs",
+            "mssql-stage-source-objects",
+            "--database",
+            "TestDb",
+            "--source-root",
+            tree.to_str().unwrap(),
+            "--file",
+            PATH,
+        ])?;
+        let Commands::MssqlStageSourceObjects(args) = args.command else {
+            unreachable!();
+        };
+        let manifest = crate::source::scan_sources(&tree)?;
+        let staged = rows
+            .iter()
+            .map(|(file_name, blob)| BulkStageRow {
+                file_name,
+                blob,
+                requires_config_row: false,
+            })
+            .collect::<Vec<_>>();
+        let message = refusal(verify_patch_stage(
+            StageKind::SparsePatch,
+            &args,
+            StateBase::Nothing,
+            &manifest,
+            None,
+            &staged,
+            (
+                &[],
+                &[],
+                forms.staged_readback.unwrap().into_inner().unwrap(),
+            ),
+        ));
+        for detail in [
+            PATH,
+            "Missing.xml",
+            "Editor",
+            "DataPath",
+            "TextColor",
+            "BackColor",
+            "Font",
+            "Added",
+        ] {
+            assert!(message.contains(detail), "missing {detail} in {message}");
+        }
+        assert!(!message.contains("--no-verify"));
+        Ok(())
     }
 
     fn a_change_the_stage_does_not_carry_is_refused_and_named() {
@@ -3786,7 +4479,7 @@ mod tests {
                 crate::load::write_tree_index(&tree, &base, &export, version, &BTreeMap::new())?;
                 crate::load::load_onto_base(&tree, &base, &output, version)
             } else {
-                crate::load::load_file_edit(&tree, &base, &output, version, None)
+                crate::load::load_file_edit(&tree, &base, &output, version, None, None)
             }
             .map_err(|error| anyhow!("{error}"))?;
             assert_eq!(report.base_export, if indexed { "index" } else { "full" });
@@ -3819,6 +4512,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(INNER, "1")
+                .env_remove("IBCMD_RS_LOAD_NO_VERIFY")
                 .output()
                 .unwrap();
             assert!(
@@ -3832,6 +4526,7 @@ mod tests {
         fresh_charts_keep_separate_section_synonyms();
         fresh_import_omits_only_the_empty_translation();
         fresh_stages_verify_a_formatted_empty_catalog_synonym();
+        stored_form_readback_reaches_the_patch_refusal().unwrap();
         a_stage_that_exports_back_to_its_tree_passes();
         a_change_the_stage_does_not_carry_is_refused_and_named();
         a_change_the_stage_carries_passes();

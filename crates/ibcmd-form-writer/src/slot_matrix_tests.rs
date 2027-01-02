@@ -825,9 +825,28 @@ fn stored_period_min_width_rejects_invalid_or_duplicate_values() -> Result<()> {
 }
 
 #[test]
-fn rows_accepts_explicit_period_min_width() -> Result<()> {
-    let xml = form("PeriodField", "MinWidth", "<MinWidth>300</MinWidth>");
-    validate_stored_form_xml_document(xml.as_bytes())
+fn replacement_rebuilds_explicit_period_min_width() -> Result<()> {
+    let xml = form("PeriodField", "MinWidth", "<MinWidth>17</MinWidth>");
+    let stored = pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;
+    let render =
+        |blob: &[u8]| -> Result<Vec<u8>> { Ok(export(&parse_form_body_blob(blob)?)?.into_bytes()) };
+    let before = String::from_utf8(render(&stored.blob)?)?;
+    let edit = before.replace("<MinWidth>17</MinWidth>", "<MinWidth>300</MinWidth>");
+    assert_ne!(before, edit);
+    let rebuilt = replace_form_body(
+        &stored.blob,
+        edit.as_bytes(),
+        FormModule::Keep,
+        None,
+        None,
+        false,
+        render,
+    )?;
+    assert!(overlay_form_xml_equal(
+        &render(&rebuilt.blob)?,
+        edit.as_bytes()
+    ));
+    Ok(())
 }
 
 #[test]
@@ -1938,11 +1957,7 @@ fn representable_document_has_its_own_kind_and_no_html_border() -> Result<()> {
         "<Output>Disable</Output><Width>52</Width>",
         "2.22",
     );
-    let error = validate_stored_form_xml_document(source.as_bytes()).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Form overlay does not support RepresentableDocumentField"
-    );
+    validate_form_xml_document(source.as_bytes())?;
     let xml = round_trip_control(&source, "2.22")?;
     assert!(xml.contains("<RepresentableDocumentField "), "{xml}");
     assert!(xml.contains("</RepresentableDocumentField>"));

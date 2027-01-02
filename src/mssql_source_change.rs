@@ -273,6 +273,11 @@ impl SourceInventory {
         Ok(self.by_windows_key.get(&windows_path_key(&path)))
     }
 
+    pub(crate) fn directory_absent(&self, relative: &str) -> bool {
+        matches!(&self.directories, DirectoryCensus::Filesystem(dirs)
+            if !dirs.contains_key(&windows_path_key(relative)))
+    }
+
     fn require_same_directories(&self, other: &Self) -> Result<(), SourceChangeError> {
         match (&self.directories, &other.directories) {
             (DirectoryCensus::Filesystem(before), DirectoryCensus::Filesystem(after))

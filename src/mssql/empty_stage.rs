@@ -27,6 +27,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
+use ibcmd_format_schema::ProfileId;
+use ibcmd_metadata_model::metadata_model::RecordLayout;
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -102,6 +104,8 @@ pub(crate) struct EmptyStageContext {
     pub extension: bool,
     patch: bool,
     fresh_import: bool,
+    descriptor_target: Option<ProfileId>,
+    pub(super) retained_layouts: HashMap<PathBuf, (RecordLayout, Option<ProfileId>)>,
     /// Existing descriptors the override may compile separately or as
     /// part of a whole object. Incremental additions also use patch mode.
     pub(super) existing_descriptors: HashSet<PathBuf>,
@@ -199,6 +203,8 @@ impl EmptyStageContext {
             extension: false,
             patch: true,
             fresh_import: false,
+            descriptor_target: None,
+            retained_layouts: HashMap::new(),
             existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
@@ -270,6 +276,8 @@ impl EmptyStageContext {
             extension,
             patch: !initial,
             fresh_import: false,
+            descriptor_target: None,
+            retained_layouts: HashMap::new(),
             existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
@@ -302,7 +310,9 @@ impl EmptyStageContext {
                 dimension_ids,
             );
         }
-        if !self.extension && self.existing_descriptors.contains(path) {
+        if let Some((layout, target)) = self.retained_layouts.get(path) {
+            layout.compile_for_target(path, xml, &self.descriptors, *target)
+        } else if !self.extension && self.existing_descriptors.contains(path) {
             ibcmd_metadata_model::metadata_model::compile_changed_descriptor(
                 kind,
                 path,
@@ -311,6 +321,14 @@ impl EmptyStageContext {
             )
         } else if self.patch && !self.extension {
             compile_patch_descriptor(kind, path, xml, &self.descriptors)
+        } else if let Some(target) = self.descriptor_target {
+            ibcmd_metadata_model::metadata_model::compile_target_descriptor(
+                kind,
+                path,
+                xml,
+                &self.descriptors,
+                target,
+            )
         } else {
             compile_descriptor(kind, path, xml, &self.descriptors)
         }
@@ -702,9 +720,25 @@ pub(super) fn prepare_object(
                 &relative,
             )
         } else {
-            context
-                .compile_descriptor(&properties.kind, path, &xml)
-                .map(|plain| (plain, Vec::new()))
+            let plain = context.compile_descriptor(&properties.kind, path, &xml)?;
+            let mut warnings = Vec::new();
+            if properties.kind == ibcmd_schema::metadata_kind::CONFIGURATION_KIND
+                && context
+                    .descriptor_target
+                    .is_some_and(|profile| profile.xml_version() == context.version)
+                && let Some(message) =
+                    ibcmd_metadata_model::metadata_model::root::fresh_extension_mode_warning(
+                        &xml,
+                        &context.descriptors,
+                    )?
+            {
+                warnings.push(crate::extension::build::BuildIssue {
+                    code: "unsupported_extension_compatibility",
+                    element: relative.clone(),
+                    message,
+                });
+            }
+            Ok((plain, warnings))
         }
     })
     .and_then(|(plain, warnings)| Ok((deflate_raw(&plain)?, plain, warnings)));
@@ -930,6 +964,7 @@ pub(crate) fn prepare_empty_objects_with_base(
     selected: &[PathBuf],
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     register_descriptors: &crate::extension::adopted_type_witness::DescriptorOverrides,
+    retained_layouts: HashMap<PathBuf, (RecordLayout, Option<ProfileId>)>,
 ) -> Result<Vec<EmptyStageObject>> {
     let walked = source_listing::walk(root)?;
     let paths = descriptor_xmls_of(root, &walked.files);
@@ -940,6 +975,9 @@ pub(crate) fn prepare_empty_objects_with_base(
         }
     }
     let mut context = EmptyStageContext::for_objects(root, None, &files, walked.listing, true)?;
+    if !context.extension {
+        context.retained_layouts = retained_layouts;
+    }
     if let Some(base) = base {
         if !context.extension {
             bail!("a main-configuration reference context is only for extensions");
@@ -988,17 +1026,37 @@ pub(crate) fn prepare_empty_stage_with_source_origin(
 enum Origin {
     Xml,
     Edt,
-    FreshImport,
+    FreshImport(Option<ProfileId>),
+    Target(ProfileId),
 }
 
-pub(super) fn prepare_fresh_import(root: &Path, version: &str) -> Result<EmptyStage> {
+/// Keep the caller's normalization and file inventory rules independent
+/// of the physical record target.
+pub(super) fn prepare_target_stage(
+    root: &Path,
+    version: Option<&str>,
+    target: Option<&str>,
+) -> Result<EmptyStage> {
+    let origin = match target.and_then(ProfileId::from_xml_version) {
+        Some(profile) => Origin::Target(profile),
+        None => Origin::Xml,
+    };
+    prepare_stage(root, version, None, None, None, origin, None)
+}
+
+pub(super) fn prepare_fresh_import(
+    root: &Path,
+    version: &str,
+    target: Option<&str>,
+) -> Result<EmptyStage> {
     prepare_stage(
         root,
         Some(version),
         None,
         None,
         None,
-        Origin::FreshImport,
+        // An unnamed file import historically used its selected dialect.
+        Origin::FreshImport(ProfileId::from_xml_version(target.unwrap_or(version))),
         None,
     )
 }
@@ -1006,6 +1064,7 @@ pub(super) fn prepare_fresh_import(root: &Path, version: &str) -> Result<EmptySt
 pub(super) fn prepare_cf_bootstrap(
     root: &Path,
     version: &str,
+    target_xml: Option<&str>,
     templates: &BTreeMap<PathBuf, ibcmd_xml::source_tree::BootstrapTemplate>,
 ) -> Result<EmptyStage> {
     prepare_stage(
@@ -1014,7 +1073,7 @@ pub(super) fn prepare_cf_bootstrap(
         None,
         None,
         None,
-        Origin::FreshImport,
+        Origin::FreshImport(target_xml.and_then(ProfileId::from_xml_version)),
         Some(templates),
     )
 }
@@ -1094,7 +1153,16 @@ fn prepare_stage(
     let setup = stage_timing::start();
     let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
     context.reference_cfe = reference_cfe;
-    context.fresh_import = matches!(origin, Origin::FreshImport) && !context.extension;
+    if !context.extension {
+        match origin {
+            Origin::FreshImport(target) => {
+                context.fresh_import = true;
+                context.descriptor_target = target;
+            }
+            Origin::Target(target) => context.descriptor_target = Some(target),
+            Origin::Xml | Origin::Edt => {}
+        }
+    }
     if context.fresh_import && context.version == "2.21" {
         context.descriptors.source.enable_fresh_import_2_21();
     }
@@ -2170,7 +2238,10 @@ fn stage_base_free(
         super::OFFLINE_STAGE.store(true, Ordering::Relaxed);
     }
     let version = args.source_version.map(|version| version.as_str());
-    let mut stage = prepare_empty_stage(&args.source_root, version)?;
+    let target = args
+        .platform
+        .map(|platform| platform.xml_version().as_str());
+    let mut stage = prepare_target_stage(&args.source_root, version, target)?;
     let tail_started = std::time::Instant::now();
     let proof = std::sync::Arc::new(super::stage_guard::Bindings::default());
     let mut slot_warnings = Vec::new();

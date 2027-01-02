@@ -58,8 +58,29 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
     validate_body(plain, type_refs, false)
 }
 
-/// A source-stage overlay keeps the existing envelope and trailing members.
-/// It does not authorize an initial publication of the resulting row.
+/// Container-assisted overlays check the declared frame here. The full
+/// exporter checks the records with its descriptor and extension indexes.
+pub fn validate_overlay_envelope(plain: &str) -> Result<()> {
+    let plain = plain.trim_start_matches('\u{feff}').trim();
+    let envelope = fields(plain)?;
+    let body = crate::blob::parse_declared_form_body(plain)?;
+    checked_root(&body, envelope.len()).map(drop)
+}
+
+fn checked_root(
+    body: &crate::ParsedFormBodyBlob,
+    count: usize,
+) -> Result<(FormBodyEnvelopeSchema, FormBodyRootKind)> {
+    let schema = FormBodyEnvelopeSchema::from_raw(body.revision.declared_marker(), count)
+        .context("unknown or incomplete managed-form envelope")?;
+    let root = fields(&body.layout)?;
+    let kind = schema
+        .root_kind(root.first().context("form has no root revision")?)
+        .context("unknown managed-form root revision")?;
+    Ok((schema, kind))
+}
+
+/// Admission for a standalone source row without an external type index.
 pub fn validate_overlay_body(plain: &str) -> Result<()> {
     validate_body(plain, &BTreeMap::new(), true)
 }
@@ -68,12 +89,7 @@ fn validate_body(plain: &str, type_refs: &BTreeMap<String, String>, overlay: boo
     let plain = plain.trim_start_matches('\u{feff}').trim();
     let envelope = fields(plain)?;
     let body = crate::blob::parse_declared_form_body(plain)?;
-    let schema = FormBodyEnvelopeSchema::from_raw(body.revision.declared_marker(), envelope.len())
-        .context("unknown or incomplete managed-form envelope")?;
-    let root = fields(&body.layout)?;
-    let kind = schema
-        .root_kind(root.first().context("form has no root revision")?)
-        .context("unknown managed-form root revision")?;
+    let (schema, kind) = checked_root(&body, envelope.len())?;
     let converted;
     let layout = match kind {
         FormBodyRootKind::Classic => body.layout.as_str(),
@@ -260,8 +276,8 @@ fn validate_framing(layout: &str, source_controls: bool, source_overlay: bool) -
         .context("managed-form root has an incomplete or unknown required prefix/child list")?;
     let (header, trailer) = root.split_at_mut(prefix.trailer_start());
     if source_overlay {
-        // Only the borrowed validation view changes. The compiler patches
-        // the original stream, including its original root marker.
+        // Only the borrowed validation view changes. A no-op keeps the
+        // original stream, including its original root marker.
         let marker = header.first_mut().context("missing root marker")?;
         *marker = ibcmd_form_schema::source_overlay_trailer_marker(marker, trailer);
     }

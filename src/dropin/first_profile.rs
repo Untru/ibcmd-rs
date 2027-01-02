@@ -9,9 +9,7 @@ use std::borrow::Cow;
 use super::{Common, postgres_apply};
 use crate::infobase::{ConnectionConfig, absolute_path, read_settings, settings_platform_build};
 use crate::platform::PlatformSpec;
-use crate::settings::{
-    DatabaseTarget, PlatformHint, SettingSource, Settings, resolve_platform_with_source,
-};
+use crate::settings::{DatabaseTarget, PlatformHint, Settings, resolve_platform_with_source};
 
 fn named_platform(
     flag: Option<PlatformSpec>,
@@ -23,14 +21,7 @@ fn named_platform(
         return Ok(Some(platform));
     }
     let selected = resolve_platform_with_source(None, &load()?, target, PlatformHint::None)?;
-    // Only declarations of the target count. In particular, the resolver's
-    // default and executable-folder heuristics cannot identify a database.
-    Ok(match selected.source {
-        SettingSource::Database { .. }
-        | SettingSource::Environment { .. }
-        | SettingSource::File { .. } => Some(selected.value),
-        _ => None,
-    })
+    Ok(selected.configured_platform())
 }
 
 fn as_profile(platform: PlatformSpec) -> Result<BootstrapProfile> {

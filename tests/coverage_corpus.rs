@@ -9,6 +9,8 @@
 
 #[path = "common/coverage_compare.rs"]
 mod coverage_compare;
+#[path = "common/coverage_descriptors.rs"]
+mod coverage_descriptors;
 #[path = "common/coverage_own_cf.rs"]
 mod coverage_own_cf;
 #[path = "common/coverage_paths.rs"]
@@ -1174,6 +1176,27 @@ fn period_field_native_xml_compiles_in_both_editions() {
 }
 
 #[test]
+fn period_field_audit_keeps_form_name_and_property_refusal() {
+    let relative = "CommonForms/CovPeriodField/Ext/Form.xml";
+    let native = coverage_paths::root()
+        .join("coverage/8.5.1.1150/corpus-managed-forms/native")
+        .join(relative);
+    let changed = period_field_xml(&fs::read(native).unwrap(), "<BackColor/>");
+    let temp = TempDirectory::new();
+    let form = temp.0.join(relative);
+    fs::create_dir_all(form.parent().unwrap()).unwrap();
+    fs::write(form, changed).unwrap();
+
+    let report = ibcmd_rs::source_audit::audit_native_form_writer(&temp.0, &temp.0).unwrap();
+    let reason = &report.refused_forms[relative];
+    assert!(reason.contains("8.5 Form.xml CovPeriodField"), "{reason}");
+    assert!(
+        reason.contains("PeriodField property <BackColor> is not measured"),
+        "{reason}"
+    );
+}
+
+#[test]
 fn period_field_unmeasured_xml_properties_refuse() {
     for build in ["8.3.27.2214", "8.5.1.1150"] {
         let path = coverage_paths::root()
@@ -1193,9 +1216,10 @@ fn period_field_unmeasured_xml_properties_refuse() {
                 None,
             )
             .unwrap_err();
-            assert!(
-                error.to_string().contains("not measured"),
-                "{build}: {property}: {error:#}"
+            assert_eq!(
+                error.root_cause().to_string(),
+                format!("PeriodField property <{property}> is not measured"),
+                "{build}: {error:#}"
             );
         }
         for malformed in [
@@ -1217,7 +1241,7 @@ fn period_field_unmeasured_xml_properties_refuse() {
             )
             .unwrap_err();
             assert!(
-                error.to_string().contains("PeriodField"),
+                error.root_cause().to_string().contains("PeriodField"),
                 "{build}: {error:#}"
             );
         }
@@ -1350,7 +1374,10 @@ fn period_field_inherited_foreign_namespaces_refuse() {
                 changed.as_bytes(), None, None, None,
             ) {
                 Ok(_) => accepted.push(build),
-                Err(error) => assert!(error.to_string().contains("PeriodField"), "{build}: {error:#}"),
+                Err(error) => assert!(
+                    error.root_cause().to_string().contains("PeriodField"),
+                    "{build}: {error:#}"
+                ),
             }
         }
         // Namespace scope is restored by a nearer ancestor declaration.
@@ -1404,7 +1431,7 @@ fn period_field_unmeasured_scalar_shapes_refuse() {
             )
             .unwrap_err();
             assert!(
-                error.to_string().contains("PeriodField"),
+                error.root_cause().to_string().contains("PeriodField"),
                 "{build}: {scalar}: {error:#}"
             );
         }

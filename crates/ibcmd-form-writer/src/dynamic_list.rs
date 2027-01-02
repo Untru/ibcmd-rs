@@ -649,7 +649,7 @@ pub(crate) struct ListConfiguration<'a> {
     /// type set when the flag says it is one.
     pub(crate) type_id: &'a dyn Fn(&str, bool) -> Result<String>,
     /// The uuid of a style item the configuration declares.
-    pub(crate) style_item: &'a dyn Fn(&str) -> Option<String>,
+    pub(crate) style_item: &'a dyn Fn(&str) -> Result<Option<String>>,
     /// The uuid of a metadata object, `Kind.Name`.
     pub(crate) object: &'a dyn Fn(&str) -> Result<String>,
 }
@@ -788,6 +788,14 @@ fn convert_block(
         if top {
             declare(&mut scope_out, &mut declarations, SCHEMA);
         }
+        let typed = |namespace: &str, local: &str| {
+            attributes.iter().any(|(key, value)| {
+                key == "xsi:type"
+                    && scope_in
+                        .expand(value)
+                        .is_ok_and(|(ns, name)| ns == namespace && name == local)
+            })
+        };
         let mut out_attributes = Vec::new();
         for (key, value) in &attributes {
             if key == "xsi:type" {
@@ -806,16 +814,22 @@ fn convert_block(
                 ));
             } else if key.contains(':') && !key.starts_with("xsi:") {
                 return Err(anyhow!("an attribute {key} is not measured"));
-            } else if key == "ref" && value.contains(':') {
+            } else if key == ibcmd_form_schema::appearance::FONT_REF
+                && typed(UI, "Font")
+                && value.contains(':')
+                && ibcmd_form_schema::appearance::physical_reference_uuid(value).is_none()
+            {
                 let (namespace, local) = scope_in.expand(value)?;
                 let fixed = match namespace.as_str() {
                     STYLE => "style",
                     SYS_FONTS => "sys",
                     _ => return Err(anyhow!("a font reference {value} is not measured")),
                 };
-                let configured = (namespace == STYLE)
-                    .then(|| (configuration.style_item)(&local))
-                    .flatten();
+                let configured = if namespace == STYLE {
+                    (configuration.style_item)(&local)?
+                } else {
+                    None
+                };
                 let prefix = match scope_out.prefix_of(&namespace) {
                     Some(prefix) => prefix,
                     None => {
@@ -837,14 +851,6 @@ fn convert_block(
                 out_attributes.push((key.clone(), value.clone()));
             }
         }
-        let typed = |namespace: &str, local: &str| {
-            attributes.iter().any(|(key, value)| {
-                key == "xsi:type"
-                    && scope_in
-                        .expand(value)
-                        .is_ok_and(|(ns, name)| ns == namespace && name == local)
-            })
-        };
         let next_text = if !tag.self_closing && tag_index + 1 < tags.len() {
             Some(&text[tag.end..tags[tag_index + 1].start])
         } else {
@@ -856,9 +862,12 @@ fn convert_block(
             && let Some(raw) = next_text
         {
             let value = raw.trim();
-            let configured = value
-                .strip_prefix("style:")
-                .and_then(|name| (configuration.style_item)(name));
+            let configured = match value.split_once(':') {
+                Some((prefix, name)) if scope_in.namespace_of(prefix) == Some(STYLE) => {
+                    (configuration.style_item)(name)?
+                }
+                _ => None,
+            };
             if let Some(uuid) = configured {
                 replace_next_text = Some(raw.replace(value, &format!("0:{uuid}")));
             } else if let Some((prefix, _)) = value.split_once(':')
@@ -2083,6 +2092,26 @@ pub(crate) mod available {
     }
 }
 
+/// Diagnostics for a failed binding search. Calculated and manual fields
+/// are supported only when the available-field search proves their IDs.
+pub(crate) fn unresolved_fields_reason(form: Option<&str>, attribute: &str) -> &'static str {
+    let Some(settings) = form
+        .and_then(|form| settings_inner(form, attribute).ok())
+        .and_then(|inner| direct_children(inner).ok())
+    else {
+        return "missing or unreadable list settings";
+    };
+    if scalar(&settings, "AutoFillAvailableFields").as_deref() == Some("false") {
+        "AutoFillAvailableFields=false has no measured field mapping"
+    } else if element(&settings, "CalculatedField").is_some() {
+        "cannot establish field IDs with CalculatedField declarations"
+    } else if scalar(&settings, "ManualQuery").as_deref() == Some("true") {
+        "cannot establish the manual query projection and field IDs"
+    } else {
+        "cannot bind automatic fields to the stored table and common attributes"
+    }
+}
+
 pub(crate) fn native_query_fields(
     form: &str,
     attribute: &str,
@@ -2796,6 +2825,45 @@ mod tests {
     }
 
     #[test]
+    fn list_preserves_physical_style_values_in_storage() -> Result<()> {
+        let configuration = ListConfiguration {
+            type_id: &|_, _| unreachable!(),
+            style_item: &|name| Err(anyhow!("unexpected style lookup: {name}")),
+            object: &|_| unreachable!(),
+        };
+        let id = "0:12345678-9abc-4def-8012-3456789abcde";
+        let raw = format!(
+            r#"<dcscor:value xsi:type="v8ui:Color">{id}</dcscor:value><dcscor:value xsi:type="v8ui:Font" ref="{id}"/>"#
+        );
+        let open = format!(r#"<value xmlns="{DCSCOR}" xmlns:d2p1="{UI}""#);
+        assert_eq!(
+            convert_block(&raw, &configuration, DCSSET, 0, false)?,
+            format!(
+                r#"{open} xsi:type="d2p1:Color">{id}</value>{open} xsi:type="d2p1:Font" ref="{id}"/>"#
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_typed_font_uses_ref_as_a_style() -> Result<()> {
+        let configuration = ListConfiguration {
+            type_id: &|_, _| unreachable!(),
+            style_item: &|name| Err(anyhow!("unexpected style lookup: {name}")),
+            object: &|_| unreachable!(),
+        };
+        let raw =
+            r#"<dcscor:value ref="style:Literal" xsi:type="xs:string">style:Text</dcscor:value>"#;
+        let text = convert_block(raw, &configuration, DCSSET, 0, false)?;
+        assert!(text.contains(r#"ref="style:Literal""#));
+        assert!(text.contains(">style:Text<"));
+        let font = raw.replace("xs:string", "v8ui:Font");
+        let error = convert_block(&font, &configuration, DCSSET, 0, false).unwrap_err();
+        assert!(error.to_string().contains("Literal"));
+        Ok(())
+    }
+
+    #[test]
     fn empty_server_state_matches_native_storage() -> Result<()> {
         let native_body = ibcmd_1c_text::decode_base64_mime_lenient(include_str!(
             "../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/form-body-unpacked.bin.b64"
@@ -2806,7 +2874,7 @@ mod tests {
         let native_value = native_value.trim_start().split_once('}').unwrap().0;
         let configuration = ListConfiguration {
             type_id: &|name, _| Err(anyhow!("unexpected type lookup: {name}")),
-            style_item: &|_| None,
+            style_item: &|_| Ok(None),
             object: &|name| Err(anyhow!("unexpected object lookup: {name}")),
         };
         assert_eq!(
@@ -2862,7 +2930,7 @@ mod tests {
         };
         let configuration = ListConfiguration {
             type_id: &|_, _| Err(anyhow!("unavailable type")),
-            style_item: &|_| None,
+            style_item: &|_| Ok(None),
             object: &resolve,
         };
         let form = r#"<Attribute name="List">

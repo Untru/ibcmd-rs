@@ -279,9 +279,8 @@ pub enum Commands {
     MssqlStageSourceCommonModuleObjects(MssqlStageSourceCommonModuleObjectsArgs),
     /// Stage all supported root XML objects and common modules found under a source tree.
     ///
-    /// Forms are compiled by the native form writer first; set
-    /// IBCMD_RS_NATIVE_FORM_WRITER=never for the older order, which keeps a
-    /// target's unchanged form row when the form has item assets.
+    /// The native form writer reports unsupported changes. A compatibility
+    /// patch for incomplete stored input emits a warning with the reason.
     MssqlStageSourceObjects(MssqlStageSourceObjectsArgs),
     /// Stage one exchange plan object from XML.
     MssqlStageExchangePlanObject(MssqlStageExchangePlanObjectArgs),

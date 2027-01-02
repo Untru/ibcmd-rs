@@ -35,6 +35,16 @@ pub trait MetadataSource: std::fmt::Debug + Send + Sync {
     /// The root of the tree: the folder that holds `Configuration.xml`.
     fn source_root(&self) -> &Path;
 
+    /// A partial write must resolve hidden state against the published graph.
+    fn requires_resolved_names(&self) -> bool {
+        false
+    }
+
+    /// A literal appearance style already exported for the form being rebuilt.
+    fn previous_form_style(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The bytes of a source file, a path under the root: shared when the
     /// source holds them in memory, else read for the caller.
     fn read_source(&self, path: &Path) -> std::io::Result<SourceBytes>;
@@ -52,6 +62,12 @@ pub trait MetadataSource: std::fmt::Debug + Send + Sync {
     /// the tree has no such object, its file does not parse or holds another
     /// class.
     fn configuration_object(&self, key: &str) -> Option<Arc<ConfigurationObject>>;
+
+    /// Required data-path owners need the cause of a failed lookup. Sources
+    /// without that information must not infer a missing file from a miss.
+    fn configuration_owner(&self, key: &str) -> Result<Option<Arc<ConfigurationObject>>> {
+        Ok(self.configuration_object(key))
+    }
 
     /// The storage `TypeId` of a generated or defined type
     /// (`cfg:CatalogRef.X`, `DefinedType.X`), read from the owning object.

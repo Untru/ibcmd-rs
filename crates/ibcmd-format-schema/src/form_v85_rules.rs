@@ -14,24 +14,26 @@ use crate::{EnumEntry, ValueMap};
 /// Property containers of managed form XML. Embedded values (DCS,
 /// spreadsheets, localized strings, etc.) have separate vocabularies.
 pub fn is_property_container(tag: &str) -> bool {
-    form_schema::is_form_child_item_xml_tag(tag)
+    has_item_or_command_facts(tag)
+        || is_form_collection(tag)
         || matches!(
             tag,
-            "ChildItems"
-                | "AdditionSource"
-                | "CommandSet"
-                | "ExtendedTooltip"
+            "AdditionSource" | "Attribute" | "Column" | "Parameter" | "CommandInterface"
+        )
+}
+
+/// The collection entries of the managed-form container table. In particular,
+/// the different control kinds in one layout share a single sequence.
+pub fn is_form_collection(tag: &str) -> bool {
+    requires_child_identity(tag)
+        || matches!(
+            tag,
+            "CommandSet"
                 | "Attributes"
-                | "Attribute"
                 | "Columns"
                 | "AdditionalColumns"
-                | "Column"
-                | "Commands"
-                | "Command"
                 | "Parameters"
-                | "Parameter"
                 | "Events"
-                | "CommandInterface"
                 | "NavigationPanel"
         )
 }

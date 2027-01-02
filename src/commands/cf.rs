@@ -76,7 +76,7 @@ const MEMORY_BUDGET_ENV: &str = "IBCMD_MEMORY_BUDGET_BYTES";
 /// The shape defences (nesting depth, entry count, per-payload compression
 /// ratio, per-entry payload size) are identical at every input scale; only the
 /// aggregate byte budgets follow the input.
-fn input_limits(path: &Path) -> Result<ResourceLimits, String> {
+pub(super) fn input_limits(path: &Path) -> Result<ResourceLimits, String> {
     let input_bytes = fs::metadata(path)
         .map_err(|source| format!("failed to read the size of `{}`: {source}", path.display()))?
         .len();
@@ -784,13 +784,14 @@ fn bootstrap(
             format!("failed to load target profiles: {source:#}"),
         )
     })?;
-    let xml_222 = args.source_version == crate::legacy_version::InfobaseConfigSourceVersion::V2_22;
+    use crate::legacy_version::InfobaseConfigSourceVersion;
+    let xml_222 = args.source_version == InfobaseConfigSourceVersion::V2_22;
     let source_platform = args.platform.or_else(|| {
         (extension || xml_222)
             .then(|| crate::platform::for_xml_version(args.source_version).ok())
             .flatten()
     });
-    if (args.base_free || extension || xml_222)
+    if (args.base_free || extension || args.source_version != InfobaseConfigSourceVersion::V2_20)
         && target_unspecified
         && let Some(platform) = source_platform
         && let Some(profile) = platform_target_profile(&profiles, platform)
@@ -859,8 +860,15 @@ fn bootstrap(
             format!("target profile `{profile_id}` names no storage profile"),
         ));
     };
+    // For source-only 2.20/2.21 the default profile selects the container.
+    // No 8.3.27 writer was requested. Keep the mode-based record selection.
+    let target_xml = if target_unspecified && source_platform.is_none() {
+        None
+    } else {
+        crate::mssql::base_free_cf::descriptor_target(target)
+    };
     if args.base_free {
-        return bootstrap_base_free(args, storage_profile);
+        return bootstrap_base_free(args, storage_profile, target_xml);
     }
     let limits = args.source_limits.reader_limits();
     let (tree, templates) =
@@ -900,6 +908,7 @@ fn bootstrap(
     let (patch, _, bodies) = crate::mssql::base_free_cf::bootstrap_patch(
         &args.source_dir,
         args.source_version,
+        target_xml,
         templates,
         &mut warnings,
     )
@@ -1101,11 +1110,13 @@ fn bootstrap_warnings(issues: Vec<crate::extension::build::BuildIssue>) -> Vec<C
 fn bootstrap_base_free(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
+    target_xml: Option<&str>,
 ) -> Result<CfCommandReport, CfCommandError> {
     let mut warnings = Vec::new();
     let (patch, retained, _) = crate::mssql::base_free_cf::bootstrap_patch(
         &args.source_dir,
         args.source_version,
+        target_xml,
         Vec::new(),
         &mut warnings,
     )

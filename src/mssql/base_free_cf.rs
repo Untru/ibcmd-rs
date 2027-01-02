@@ -27,16 +27,45 @@ pub fn base_free_entries(
     collect_entries(stage)
 }
 
+/// Only a registered platform with a consistent format identifies a writer.
+/// A storage-only profile does not supply that information.
+pub(crate) fn descriptor_target(target: &ibcmd_core::profile::EffectiveProfile) -> Option<&str> {
+    let build = &target.platform_build.as_ref()?.value;
+    let platform = crate::platform::parse(&build.to_string()).ok()?;
+    let version = platform.xml_version().as_str();
+    if let Some(format) = target.constants.get(crate::platform::CONSTANT_XML_FORMAT)
+        && version != format.value
+    {
+        return None;
+    }
+    Some(version)
+}
+
+pub(crate) fn target_entries(
+    root: &Path,
+    source: InfobaseConfigSourceVersion,
+    target: Option<&str>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    collect_entries(super::empty_stage::prepare_target_stage(
+        root,
+        Some(source.as_str()),
+        target,
+    )?)
+}
+
 pub(crate) fn file_import_entries(
     root: &Path,
     version: InfobaseConfigSourceVersion,
+    target: Option<&str>,
     stored: &BTreeMap<String, Vec<u8>>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let stage = if stored.is_empty() {
-        super::empty_stage::prepare_fresh_import(root, version.as_str())?
+        super::empty_stage::prepare_fresh_import(root, version.as_str(), target)?
     } else {
-        super::empty_stage::prepare_empty_stage(root, Some(version.as_str()))?
+        // A base-free rebuild has no edit set. Like SQL, compile the whole
+        // tree independently of any descriptors the target happens to hold.
+        super::empty_stage::prepare_target_stage(root, Some(version.as_str()), target)?
     };
     warnings.extend(stage.warnings().map(|issue| issue.message.clone()));
     for row in stage
@@ -103,10 +132,19 @@ pub fn base_free_patch(
     build_patch(|| base_free_entries(root, source_version))
 }
 
+pub(crate) fn target_patch(
+    root: &Path,
+    source: InfobaseConfigSourceVersion,
+    target: &ibcmd_core::profile::EffectiveProfile,
+) -> Result<(StoragePatch, usize)> {
+    build_patch(|| target_entries(root, source, descriptor_target(target)))
+}
+
 /// Only cf bootstrap treats the root export index as operational data.
 pub(crate) fn bootstrap_patch(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
+    target_xml: Option<&str>,
     templates: Vec<BootstrapTemplate>,
     warnings: &mut Vec<crate::extension::build::BuildIssue>,
 ) -> Result<(StoragePatch, usize, BTreeMap<StorageKey, BootstrapTemplate>)> {
@@ -119,8 +157,12 @@ pub(crate) fn bootstrap_patch(
     }
     let mut bodies = BTreeMap::new();
     let (patch, retained) = build_patch(|| {
-        let mut stage =
-            super::empty_stage::prepare_cf_bootstrap(root, source_version.as_str(), &owners)?;
+        let mut stage = super::empty_stage::prepare_cf_bootstrap(
+            root,
+            source_version.as_str(),
+            target_xml,
+            &owners,
+        )?;
         for object in &mut stage.objects {
             warnings.append(&mut object.warnings);
             if let Some(template) = owners.remove(&object.xml) {

@@ -47,6 +47,7 @@ pub use extension_readback::extension_readback_equal;
 pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{
     managed_form_load_equal, project_form_bound_write_events, project_form_structural_readback,
+    project_managed_form_load,
 };
 pub(crate) use table_bars::project_table_bars;
 pub use table_bars::{
@@ -481,10 +482,35 @@ pub fn overlay_form_readback_equal(expected: &[u8], actual: &[u8]) -> bool {
         Some("2.22") => Build::V854,
         _ => return false,
     };
-    documents_equal(
-        &source.with_root(project(root, back.root(), build, true)),
-        &back,
-    )
+    let mut projected = project(root, back.root(), build, true);
+    // The form exporter always writes an Attributes section. A form
+    // without declarations can omit the final empty section on input.
+    // The overlay writer also verifies identical fresh bodies for both
+    // spellings. Never accept a missing declaration or a duplicate block.
+    if !elements(root).any(|e| e.name().raw() == "Attributes")
+        && let Some(section) = elements(back.root()).last()
+        && section.name().raw() == "Attributes"
+        && section.attributes().is_empty()
+        && section.children().is_empty()
+    {
+        let mut children = projected.children().to_vec();
+        children.push(XmlNode::Element(section.clone()));
+        projected = projected.with_children(children);
+    }
+    documents_equal(&source.with_root(projected), &back)
+}
+
+#[test]
+fn overlay_readback_allows_only_the_empty_final_attribute_section() {
+    let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="Bar" id="-1"/></Form>"#;
+    let matches = |section: &str| {
+        let back = form.replace("</Form>", &format!("{section}</Form>"));
+        overlay_form_readback_equal(form.as_bytes(), back.as_bytes())
+    };
+    assert!(matches("<Attributes/>"));
+    assert!(!matches("<Attributes/><Attributes/>"));
+    assert!(!matches("<Attributes><Attribute/></Attributes>"));
+    assert!(!matches("<Attributes extra='1'/>"));
 }
 
 #[test]
@@ -716,6 +742,103 @@ fn identified_service(kind: &str, name: &str, id: u64, body: Vec<XmlNode>) -> Op
         ],
         body,
     )))
+}
+
+/// The 2.20 usual-group probe has an empty ChildItems and an automatic
+/// list without ListSettings. Complete only those defaults on the input
+/// side, so the writer and the export comparison see the same service ID.
+pub fn partial_form_defaults(xml: &[u8]) -> Option<Vec<u8>> {
+    let document = XmlReader::from_slice(xml).ok()?;
+    let root = document.root();
+    if root.name().raw() != "Form"
+        || namespace(root) != Some("http://v8.1c.ru/8.3/xcf/logform")
+        || attr(root, "version") != Some("2.20")
+    {
+        return None;
+    }
+    let mut next_id = max_item_id(root, false)?;
+    let mut changed = false;
+    let mut sections = root.children().to_vec();
+    for section in &mut sections {
+        let XmlNode::Element(container) = section else {
+            continue;
+        };
+        if !matches!(container.name().raw(), "ChildItems" | "Attributes") {
+            continue;
+        }
+        let mut items = container.children().to_vec();
+        for item in &mut items {
+            let XmlNode::Element(node) = item else {
+                continue;
+            };
+            let mut children = node.children().to_vec();
+            match (container.name().raw(), node.name().raw()) {
+                ("ChildItems", "UsualGroup")
+                    if !elements(node).any(|e| e.name().raw() == "ExtendedTooltip") =>
+                {
+                    let Some(last) = children
+                        .iter_mut()
+                        .rev()
+                        .find(|n| matches!(n, XmlNode::Element(_)))
+                    else {
+                        continue;
+                    };
+                    if !matches!(last, XmlNode::Element(e) if e.name().raw() == "ChildItems"
+                        && e.attributes().is_empty() && e.children().is_empty())
+                    {
+                        continue;
+                    }
+                    let name = attr(node, "name").filter(|s| !s.is_empty())?;
+                    attr(node, "id")?;
+                    *last = service(
+                        "ExtendedTooltip",
+                        &format!("{name}РасширеннаяПодсказка"),
+                        &mut next_id,
+                        Vec::new(),
+                    )?;
+                }
+                ("Attributes", "Attribute")
+                    if elements(node).any(|e| {
+                        e.name().raw() == "Type" && scalar(e, "v8:Type") == Some("cfg:DynamicList")
+                    }) =>
+                {
+                    let Some(XmlNode::Element(settings)) = children.iter_mut().find(|n| {
+                        matches!(n,
+                            XmlNode::Element(e) if e.name().raw() == "Settings"
+                        )
+                    }) else {
+                        continue;
+                    };
+                    if attr(settings, "xsi:type") != Some("DynamicList")
+                        || scalar(settings, "ManualQuery") != Some("false")
+                        || scalar(settings, "MainTable").is_none()
+                        || elements(settings).any(|e| e.name().raw() == "ListSettings")
+                    {
+                        continue;
+                    }
+                    let mut fields = settings.children().to_vec();
+                    fields.push(XmlNode::Element(XmlElement::with_parts(
+                        QName::new("ListSettings").ok()?,
+                        Vec::new(),
+                        Vec::new(),
+                    )));
+                    *settings = settings.with_children(fields);
+                }
+                _ => continue,
+            }
+            *node = node.with_children(children);
+            changed = true;
+        }
+        *container = container.with_children(items);
+    }
+    if !changed {
+        return None;
+    }
+    crate::XmlWriter::to_vec(
+        &document.with_root(root.with_children(sections)),
+        crate::LexicalPolicy::Preserve,
+    )
+    .ok()
 }
 
 pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>> {
