@@ -2,7 +2,6 @@
 use super::*;
 
 #[cfg(test)]
-#[path = "replace_tests.rs"]
 mod tests;
 
 #[derive(Clone, Copy)]

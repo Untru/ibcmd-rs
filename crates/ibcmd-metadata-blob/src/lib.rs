@@ -413,6 +413,7 @@ pub struct MetadataSourceContext {
     /// workstation every file open waits in the on-access scanner's queue;
     /// ERP УХ's stage re-read metadata XMLs 150 000 times, about 20 ms each.
     preloaded: PreloadedSourceFiles,
+    preloaded_only: bool,
     /// Explicit operation-local original census, never a path-cache fallback.
     original_source: Option<Arc<dyn OriginalSourceTree>>,
     /// Shared by descriptor compilers for this input snapshot, never by path.
@@ -466,6 +467,7 @@ impl MetadataSourceContext {
             script_variant: Arc::default(),
             moxel_object_refs: Arc::new(std::sync::OnceLock::new()),
             preloaded: PreloadedSourceFiles::default(),
+            preloaded_only: false,
             original_source: None,
             tree_layout_8_5_1: Arc::default(),
             descriptor_context_cache: Arc::new(std::sync::OnceLock::new()),
@@ -636,6 +638,14 @@ impl MetadataSourceContext {
         }
     }
 
+    /// A virtual tree owned by a container. A missing name or Items file
+    /// must never resolve to a file on the host.
+    pub fn from_container(root: PathBuf, files: HashMap<PathBuf, Arc<Vec<u8>>>) -> Self {
+        let mut source = Self::with_preloaded(root, Arc::new(files));
+        source.preloaded_only = true;
+        source
+    }
+
     #[doc(hidden)]
     pub fn with_original_source(source: Arc<dyn OriginalSourceTree>) -> Self {
         Self {
@@ -676,6 +686,7 @@ impl MetadataSourceContext {
         }
         match self.preloaded.0.get(path) {
             Some(bytes) => Ok(SourceBytes::Shared(bytes.clone())),
+            None if self.preloaded_only => Err(std::io::ErrorKind::NotFound.into()),
             None => fs::read(path).map(SourceBytes::Owned),
         }
     }
@@ -720,8 +731,23 @@ impl MetadataSourceContext {
     /// The tree's configuration style items: lowercase uuid -> name. A file
     /// that does not parse contributes nothing rather than failing the scan.
     fn dcs_style_items(&self) -> &BTreeMap<String, String> {
-        self.style_items
-            .get_or_init(|| style_reference_types_from_source_root(&self.source_root))
+        self.style_items.get_or_init(|| {
+            if !self.preloaded_only {
+                return style_reference_types_from_source_root(&self.source_root);
+            }
+            let folder = self.source_root.join("StyleItems");
+            self.preloaded
+                .0
+                .iter()
+                .filter(|(path, _)| path.parent() == Some(folder.as_path()))
+                .filter_map(|(path, bytes)| {
+                    Some((
+                        parse_style_item_root_uuid(bytes)?,
+                        path.file_stem()?.to_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
     }
 
     /// One metadata object of the source tree, by `"<Class>.<Name>"`.
@@ -1028,7 +1054,9 @@ impl MetadataSourceContext {
                     .map(|(path, _)| root.join(path)),
             );
         } else {
-            ibcmd_xml::source_tree::check_overwrite(root)?;
+            if !self.preloaded_only {
+                ibcmd_xml::source_tree::check_overwrite(root)?;
+            }
             paths.extend(
                 self.preloaded
                     .0
@@ -1037,7 +1065,7 @@ impl MetadataSourceContext {
                     .cloned(),
             );
             let mut pending = Vec::new();
-            if root.try_exists()? {
+            if !self.preloaded_only && root.try_exists()? {
                 pending.push(root.to_owned());
             }
             while let Some(dir) = pending.pop() {
@@ -7572,6 +7600,30 @@ pub fn xml_attr_value(event: &BytesStart<'_>, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{deflate_raw, inflate_raw};
+
+    #[test]
+    fn container_source_reads_items_and_styles_without_host_fallback() -> anyhow::Result<()> {
+        use std::{collections::HashMap, path::PathBuf, sync::Arc};
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let id = "10000000-0000-4000-8000-000000000001";
+        let style = format!(
+            r#"<MetaDataObject><StyleItem uuid="{id}"><Properties><Name>Accent</Name></Properties></StyleItem></MetaDataObject>"#
+        );
+        let picture = root.join("Items/Icon/Picture.png");
+        let files = HashMap::from([
+            (
+                root.join("StyleItems/Accent.xml"),
+                Arc::new(style.into_bytes()),
+            ),
+            (picture.clone(), Arc::new(vec![1, 2, 3])),
+        ]);
+        let source = super::MetadataSourceContext::from_container(root.clone(), files);
+        assert_eq!(source.dcs_style_items()[id], "Accent");
+        assert_eq!(source.resolve_style_item_uuid("StyleItem.Accent")?, id);
+        assert_eq!(source.read_source(&picture)?.into_vec(), [1, 2, 3]);
+        assert!(source.read_source(&root.join("Cargo.toml")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn adopted_register_inherits_only_an_omitted_write_mode_from_the_matched_owner() {
