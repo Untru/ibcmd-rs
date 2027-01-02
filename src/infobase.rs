@@ -2319,12 +2319,18 @@ mod tests {
     // The low-level exporter shares process-wide offline rows with editor
     // operations. An ordinary command must wait for an existing owner,
     // including inventory-only and selected-object reads.
-    fn assert_ordinary_export_waits_for_engine(action: &str) {
+    fn assert_ordinary_export_waits_for_engine(action: &str, test: &str) {
         use std::{sync::mpsc, thread, time::Duration};
 
+        // Extension tests can install a process-wide context without taking
+        // the engine lock. Keep both contenders together in a clean process.
+        if crate::test_process::isolated_engine_test(test) {
+            return;
+        }
         let scratch = crate::test_scratch::TestScratch::new("main-export-engine");
         let mut args = tiny_export_args(&scratch);
         args.source_version = Some(InfobaseConfigSourceVersion::V2_21);
+        let root = args.output_dir.join("Configuration.xml");
 
         let owner = ibcmd_cancel::engine();
         let (started_tx, started_rx) = mpsc::channel();
@@ -2359,21 +2365,48 @@ mod tests {
             "{action} did not wait for the existing engine owner"
         );
         result.unwrap();
+        if action != "info" {
+            assert!(root.is_file(), "{action} did not publish Configuration.xml");
+        }
     }
 
     #[test]
     fn ordinary_main_export_waits_for_engine() {
-        assert_ordinary_export_waits_for_engine("export");
+        assert_ordinary_export_waits_for_engine(
+            "export",
+            "infobase::tests::ordinary_main_export_waits_for_engine",
+        );
     }
 
     #[test]
     fn ordinary_main_export_info_waits_for_engine() {
-        assert_ordinary_export_waits_for_engine("info");
+        assert_ordinary_export_waits_for_engine(
+            "info",
+            "infobase::tests::ordinary_main_export_info_waits_for_engine",
+        );
     }
 
     #[test]
     fn ordinary_main_export_objects_waits_for_engine() {
-        assert_ordinary_export_waits_for_engine("objects");
+        assert_ordinary_export_waits_for_engine(
+            "objects",
+            "infobase::tests::ordinary_main_export_objects_waits_for_engine",
+        );
+    }
+
+    #[test]
+    fn ordinary_main_export_objects_isolated_from_active_extension() {
+        use crate::mssql_dump::extension::{ExtensionContext, activate};
+
+        // Keep the forced overlap out of the parallel harness too. The guard
+        // stays live through model construction and the worker's root write.
+        if crate::test_process::isolated_engine_test(
+            "infobase::tests::ordinary_main_export_objects_isolated_from_active_extension",
+        ) {
+            return;
+        }
+        let _extension = activate(ExtensionContext::default()).unwrap();
+        ordinary_main_export_objects_waits_for_engine();
     }
 
     fn native_pipeline_refuses_stale_preflight_reference(case: &str, existing: bool) {
