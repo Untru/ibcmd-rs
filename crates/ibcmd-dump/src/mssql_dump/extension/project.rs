@@ -391,6 +391,25 @@ impl Projector<'_> {
         });
         let mut states = blocks;
         states.extend(multi_states);
+        // V4 emits these states while visiting Designer properties, even
+        // when the header and manual list use different orders. Keep the
+        // established relative order of trailing blocks without XML values.
+        if self.xml_2_22
+            && states.len() > 1
+            && (!header.manual_check_properties.is_empty()
+                || header
+                    .properties
+                    .iter()
+                    .any(|(_, state)| *state == STATE_NOTIFY))
+        {
+            let mut order = BTreeMap::new();
+            let mut index = properties.1 + 1;
+            while index < properties.2 {
+                order.insert(tag_name(self.lines[index]), index);
+                index = self.element_end(index)? + 1;
+            }
+            states.sort_by_key(|(name, _)| order.get(*name).copied().unwrap_or(usize::MAX));
+        }
 
         output.push(open.to_owned());
         let internal = children.iter().find(|(tag, _, _)| tag == "InternalInfo");
@@ -1682,6 +1701,73 @@ mod tests {
         assert!(sub_out.contains(
             "<xr:Property>CommandInterface</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>"
         ));
+    }
+
+    #[test]
+    fn v4_scalar_states_follow_designer_properties_across_kinds() {
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let id = "ec474baa-f0cd-5632-89fa-f3f111593568";
+        for (kind, names, state) in [
+            ("Catalog", ["CodeLength", "DescriptionLength"], STATE_NOTIFY),
+            (
+                "Catalog",
+                ["CodeLength", "DescriptionLength"],
+                STATE_RECORDED,
+            ),
+            ("CommonModule", ["Global", "Server"], STATE_RECORDED),
+        ] {
+            let [first, second] = names;
+            let [a, b] = names.map(|name| guid_for(kind, name).unwrap());
+            let mut adopted = header(id, &[(b, state), EXTENDED_OBJECT, (a, state)]);
+            if state == STATE_RECORDED {
+                adopted.manual_check_properties = vec![b.into(), a.into()];
+            }
+            let xml = format!(
+                "<MetaDataObject version=\"2.22\">\r\n\t<{kind} uuid=\"{id}\">\r\n\t\t<InternalInfo/>\r\n\t\t<Properties>\r\n\t\t\t<Name>Example</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<{first}/>\r\n\t\t\t<{second}/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+            );
+            let out = project_object_xml(&xml, &context(adopted)).unwrap();
+            let order = out
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("<xr:Property>"))
+                .filter_map(|line| line.strip_suffix("</xr:Property>"))
+                .collect::<Vec<_>>();
+            assert_eq!(order, names);
+        }
+    }
+
+    #[test]
+    fn v4_mixed_checks_and_notifications_precede_the_predefined_block() {
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let id = "ec474baa-f0cd-5632-89fa-f3f111593568";
+        let guid = |name| guid_for("Catalog", name).unwrap();
+        let mut adopted = header(
+            id,
+            &[
+                (guid("DescriptionLength"), STATE_EXTENDED),
+                EXTENDED_OBJECT,
+                (guid("Hierarchical"), STATE_RECORDED),
+                (guid("CodeLength"), STATE_NOTIFY),
+                (guid("CodeType"), STATE_RECORDED),
+                (guid("Predefined"), STATE_EXTENDED),
+            ],
+        );
+        adopted.manual_check_properties =
+            vec![guid("Hierarchical").into(), guid("CodeType").into()];
+        let xml = format!(
+            "<MetaDataObject version=\"2.22\">\r\n\t<Catalog uuid=\"{id}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>C</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Hierarchical>false</Hierarchical>\r\n\t\t\t<CodeLength>15</CodeLength>\r\n\t\t\t<DescriptionLength>50</DescriptionLength>\r\n\t\t\t<CodeType>String</CodeType>\r\n\t\t</Properties>\r\n\t</Catalog>\r\n</MetaDataObject>"
+        );
+        let out = project_object_xml(&xml, &context(adopted)).unwrap();
+        let mut lines = out.lines();
+        for name in [
+            "Hierarchical",
+            "CodeLength",
+            "DescriptionLength",
+            "CodeType",
+            "Predefined",
+        ] {
+            let expected = format!("<xr:Property>{name}</xr:Property>");
+            assert!(lines.any(|line| line.trim() == expected), "{out}");
+        }
     }
 
     #[test]
