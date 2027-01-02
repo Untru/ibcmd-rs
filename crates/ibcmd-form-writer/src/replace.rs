@@ -7,6 +7,8 @@ mod tests;
 #[derive(Clone, Copy)]
 pub enum FormModule<'a> {
     Keep,
+    /// Keep the original token from the verified plaintext of this same row.
+    KeepDecoded(&'a str),
     Set(&'a [u8]),
 }
 
@@ -154,9 +156,12 @@ pub fn replace_form_body_for_target(
     let original = export(stored).context("cannot export stored Form.xml")?;
     if overlay_form_xml_equal(&original, xml) {
         return match module {
-            FormModule::Keep => Ok(PackedRawDeflatedBlob {
+            FormModule::Keep | FormModule::KeepDecoded(_) => Ok(PackedRawDeflatedBlob {
                 blob: stored.to_vec(),
-                plain_bytes: inflate_raw(stored)?.len(),
+                plain_bytes: match module {
+                    FormModule::KeepDecoded(plain) => plain.len(),
+                    _ => inflate_raw(stored)?.len(),
+                },
                 output_sha256: hex_sha256(stored),
             }),
             FormModule::Set(text) => replace_form_module(stored, text),
@@ -213,6 +218,10 @@ pub fn replace_form_body_for_target(
         FormModule::Keep => {
             let plain = unpack(stored)?;
             let range = FormBodyContainer::parse(&plain)?.module_range;
+            plain[range].to_owned()
+        }
+        FormModule::KeepDecoded(plain) => {
+            let range = FormBodyContainer::parse(plain)?.module_range;
             plain[range].to_owned()
         }
         FormModule::Set(text) => module_literal(text)?,

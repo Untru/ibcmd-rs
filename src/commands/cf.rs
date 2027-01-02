@@ -2051,10 +2051,11 @@ struct CliOverlayCodec<'a> {
 }
 
 impl OverlayCodec for CliOverlayCodec<'_> {
-    fn prepare_needs_base(
+    fn prepare_with_packed(
         &mut self,
         target: &StoragePatchTarget,
         entries: &[StorageEntry],
+        packed: &BTreeMap<&str, &[u8]>,
     ) -> Result<(), String> {
         if self.forms.is_none()
             && self
@@ -2068,8 +2069,9 @@ impl OverlayCodec for CliOverlayCodec<'_> {
                 .filter(|(_, input)| input.family == OverlaySourceFamily::FormXml)
                 .map(|(&name, input)| (name, input.bytes.as_slice()))
                 .collect();
-            let rebuilt = crate::mssql_dump::rebuild_overlay_forms(
+            let rebuilt = crate::mssql_dump::rebuild_overlay_forms_with_packed(
                 entries,
+                packed,
                 requests,
                 self.is_extension,
                 self.platform,
@@ -2288,29 +2290,20 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
     })?;
     let provenance = StorageProvenance::new("offline CF CLI overlay base")
         .expect("static CF overlay provenance is valid");
-    let archive = decode_archive_uniform(
-        input,
-        limits,
-        source_profile,
-        provenance,
-        payload_encoding(args.compression),
-    )
-    .map_err(|source| {
+    let started = std::time::Instant::now();
+    let encoding = payload_encoding(args.compression);
+    let packed = encoding == PayloadEncoding::RawDeflate
+        && sources
+            .iter()
+            .any(|source| source.family == OverlaySourceFamily::FormXml);
+    let invalid = |source: &dyn Error| {
         overlay_failure(
             &args,
             profile.clone(),
             "invalid_archive",
             format!("failed to decode base CF archive: {source}"),
         )
-    })?;
-    let has_entry = |name: &str| {
-        archive
-            .image()
-            .entries()
-            .iter()
-            .any(|entry| entry.logical_key().as_str() == name)
     };
-    let is_extension = !has_entry("versions") && has_entry("configinfo") && !has_entry("root");
     let mut codec = CliOverlayCodec {
         forms: None,
         platform: args.platform,
@@ -2320,10 +2313,42 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
             .iter()
             .map(|source| (source.key.as_str(), source))
             .collect(),
-        is_extension,
+        is_extension: false,
     };
-    let published = publish_overlay_new(&archive, &patch, &mut codec, &args.output, limits)
-        .map_err(|source| overlay_publish_failure(&args, profile.clone(), &source))?;
+    let extension = |versions: bool, info: bool, root: bool| !versions && info && !root;
+    let published = if packed {
+        let base = ibcmd_cf::writer::PackedOverlayBase::open(
+            input,
+            limits,
+            source_profile,
+            provenance,
+            &patch,
+            crate::mssql_dump::is_overlay_form_reference,
+        )
+        .map_err(|error| invalid(error.as_ref()))?;
+        codec.is_extension = extension(
+            base.has_service("versions"),
+            base.has_service("configinfo"),
+            base.has_service("root"),
+        );
+        if std::env::var("IBCMD_RS_PROFILE_NATIVE_INVENTORY").is_ok_and(|v| v == "1") {
+            eprintln!(
+                "cf overlay container: read_ms={}",
+                started.elapsed().as_millis()
+            );
+        }
+        base.publish(&patch, &mut codec, &args.output)
+    } else {
+        let archive = decode_archive_uniform(input, limits, source_profile, provenance, encoding)
+            .map_err(|error| invalid(&error))?;
+        codec.is_extension = extension(
+            archive.entry("versions").is_some(),
+            archive.entry("configinfo").is_some(),
+            archive.entry("root").is_some(),
+        );
+        publish_overlay_new(&archive, &patch, &mut codec, &args.output, limits)
+    }
+    .map_err(|source| overlay_publish_failure(&args, profile.clone(), &source))?;
 
     let mut report = published.overlay;
     if !codec.unchanged_forms.is_empty() {

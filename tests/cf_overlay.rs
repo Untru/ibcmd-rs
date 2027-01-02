@@ -622,6 +622,122 @@ impl OverlayCodec for CountingCodec<'_> {
     }
 }
 
+struct FixedOverlay;
+
+impl OverlayCodec for FixedOverlay {
+    fn resolve_needs_base(
+        &mut self,
+        _target: &StoragePatchTarget,
+        _required: &StorageKey,
+        _base: &StorageEntry,
+    ) -> Result<Vec<u8>, String> {
+        Ok(deflate(b"replacement"))
+    }
+
+    fn update_versions(
+        &mut self,
+        _base: &StorageEntry,
+        _keys: &[String],
+    ) -> Result<Vec<u8>, String> {
+        Ok(deflate(b"fixed versions"))
+    }
+}
+
+fn fixed_patch(key: &str) -> StoragePatch {
+    StoragePatch::new(vec![StoragePatchEntry::new(
+        StoragePatchTarget::new(
+            StorageKey::new(key).unwrap(),
+            MultipartIdentity::single(),
+            StorageProvenance::new("packed comparison").unwrap(),
+        ),
+        StoragePatchOutcome::compiled(deflate(b"replacement")).unwrap(),
+    )])
+    .unwrap()
+}
+
+#[test]
+fn packed_overlay_matches_full_publication_byte_for_byte() {
+    for fixture in [
+        include_str!("fixtures/cf/format15-clean-room.cf.b64"),
+        include_str!("fixtures/cf/format16-clean-room.cf.b64"),
+    ] {
+        let temp = crate::common::Scratch::new("packed-overlay");
+        let bytes = decode_base64(fixture);
+        let patch = fixed_patch("11111111-1111-4111-8111-111111111111");
+        let limits = ResourceLimits::default();
+        let old = temp.join("full.cf");
+        let new = temp.join("packed.cf");
+        let full = publish_overlay_new(
+            &decode(&bytes, "fixture"),
+            &patch,
+            &mut FixedOverlay,
+            &old,
+            limits,
+        )
+        .unwrap();
+        let packed = ibcmd_cf::writer::PackedOverlayBase::open(
+            Cursor::new(&bytes),
+            limits,
+            StorageProfileId::parse(PROFILE).unwrap(),
+            StorageProvenance::new("fixture").unwrap(),
+            &patch,
+            |_| false,
+        )
+        .unwrap()
+        .publish(&patch, &mut FixedOverlay, &new)
+        .unwrap();
+        let actual = fs::read(new).unwrap();
+        assert_eq!(actual, fs::read(old).unwrap());
+        assert_eq!(packed.overlay.changes, full.overlay.changes);
+        assert_eq!(
+            packed.overlay.preserved_entries,
+            full.overlay.preserved_entries
+        );
+        assert_eq!(
+            packed.overlay.output_archive_sha256,
+            Some(sha256_hex(&actual))
+        );
+        assert_eq!(packed.publication.validation.entries_validated, 5);
+    }
+}
+
+#[test]
+fn packed_overlay_only_decodes_selected_payloads() {
+    use ibcmd_v8::reader::StreamingReader;
+    let bytes = write_format15_to_vec(&Format15Document::new(
+        7,
+        vec![
+            Format15Element::named("opaque.0", Some(vec![0xff])),
+            Format15Element::named("absent", None),
+            Format15Element::named(MODULE_KEY, Some(deflate(b"old"))),
+            Format15Element::named("versions", Some(deflate(b"versions"))),
+        ],
+    ))
+    .unwrap();
+    let patch = fixed_patch(MODULE_KEY);
+    let limits = ResourceLimits::default();
+    let open = |selected| {
+        ibcmd_cf::writer::PackedOverlayBase::open(
+            Cursor::new(&bytes),
+            limits,
+            StorageProfileId::parse(PROFILE).unwrap(),
+            StorageProvenance::new("fixture").unwrap(),
+            &patch,
+            |name| selected && name == "opaque.0",
+        )
+    };
+    assert!(open(true).is_err());
+    let temp = crate::common::Scratch::new("packed-opaque");
+    let out = temp.join("packed.cf");
+    open(false)
+        .unwrap()
+        .publish(&patch, &mut FixedOverlay, &out)
+        .unwrap();
+    let mut reader = StreamingReader::open(fs::File::open(out).unwrap(), limits).unwrap();
+    assert_eq!(reader.read_entry_data(0).unwrap(), Some(vec![0xff]));
+    assert_eq!(reader.read_entry_data(1).unwrap(), None);
+}
+
 #[test]
 fn unsupported_preflight_never_creates_destination() {
     let temp = TempDirectory::new();

@@ -142,7 +142,10 @@ pub use form_body::{
 mod form_body_entry;
 mod form_extension;
 mod form_overlay;
-pub use form_overlay::{OverlayForms, rebuild_overlay_forms};
+pub use form_overlay::{
+    OverlayForms, is_overlay_form_reference, rebuild_overlay_forms,
+    rebuild_overlay_forms_with_packed,
+};
 #[doc(hidden)]
 pub use refs::constant_row_always_used;
 mod eds_export;
@@ -4487,7 +4490,7 @@ fn prepare_dump_rows(
         .map(|row| row.file_name.clone())
         .collect::<BTreeSet<_>>();
     let overlay_inputs = if let Some(batch) = overlay.as_deref() {
-        let inputs = audit_for_model(&rows, extract_metadata_xml);
+        let inputs = audit_model_rows(&rows, extract_metadata_xml, None, Some(batch));
         batch.add_predefined(&inputs.0.rows, &mut rows, &mut file_names_owned)?;
         Some(inputs)
     } else {
@@ -8249,7 +8252,7 @@ fn audit_for_model(
     rows: &[ConfigRow],
     prepare_xml: bool,
 ) -> (MetadataTextRowsAudit, model_export::DescriptorInputs) {
-    audit_model_rows(rows, prepare_xml, None)
+    audit_model_rows(rows, prepare_xml, None, None)
 }
 
 #[expect(
@@ -8260,6 +8263,7 @@ fn audit_model_rows(
     rows: &[ConfigRow],
     prepare_xml: bool,
     reused: Option<&HashMap<&str, (&ConfigRow, &MetadataTextRow)>>,
+    overlay: Option<&form_overlay::Batch<'_>>,
 ) -> (MetadataTextRowsAudit, model_export::DescriptorInputs) {
     let mut audit = MetadataTextRowsAudit::default();
     let mut descriptor_inputs = model_export::DescriptorInputs::default();
@@ -8284,6 +8288,15 @@ fn audit_model_rows(
                     && previous == row
                 {
                     return Some((MetadataTextRowAudit::Extracted(text.clone()), None));
+                }
+                if let Some(plain) = overlay.and_then(|batch| batch.plain(&row.file_name, &bytes)) {
+                    return Some(metadata::audit_plain(
+                        &row.file_name,
+                        bytes,
+                        prepare_xml,
+                        true,
+                        plain.to_vec(),
+                    ));
                 }
                 Some(metadata::audit_with_original(
                     &row.file_name,
@@ -8413,7 +8426,7 @@ fn metadata_for_index<'a>(
             }
         }
     }
-    let (index, dependencies) = audit_model_rows(rows, true, Some(&reused));
+    let (index, dependencies) = audit_model_rows(rows, true, Some(&reused), None);
     inputs.extend(dependencies);
     Cow::Owned(index.rows)
 }

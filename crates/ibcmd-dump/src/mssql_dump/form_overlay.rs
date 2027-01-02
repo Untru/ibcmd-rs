@@ -176,7 +176,11 @@ impl Evidence {
             let tag = element.name().local();
             let base = base || tag == ibcmd_form_schema::FORM_BASE_ELEMENT;
             // Chart attribute diagnostics identify the attribute by name.
-            let key = if tag == "Attribute" { "name" } else { "id" };
+            let key = if tag == ibcmd_form_schema::appearance::ATTRIBUTE {
+                "name"
+            } else {
+                "id"
+            };
             for child in children(element) {
                 if let Some(id) = attribute(element, key) {
                     properties.insert((base, tag, id, child.name().local()));
@@ -280,6 +284,7 @@ type Requests<'a> = BTreeMap<&'a str, &'a [u8]>;
 
 pub(super) struct Batch<'a> {
     entries: BTreeMap<&'a str, &'a StorageEntry>,
+    packed: &'a BTreeMap<&'a str, &'a [u8]>,
     groups: Vec<(Version, Requests<'a>)>,
     files: Arc<MemoryFiles>,
     result: OverlayForms,
@@ -311,6 +316,20 @@ pub fn rebuild_overlay_forms(
     extension: bool,
     platform: Option<PlatformSpec>,
 ) -> Result<OverlayForms> {
+    rebuild_overlay_forms_with_packed(entries, &BTreeMap::new(), requests, extension, platform)
+}
+
+pub fn is_overlay_form_reference(name: &str) -> bool {
+    is_uuid_like_ascii(name.as_bytes())
+}
+
+pub fn rebuild_overlay_forms_with_packed(
+    entries: &[StorageEntry],
+    packed: &BTreeMap<&str, &[u8]>,
+    requests: BTreeMap<&str, &[u8]>,
+    extension: bool,
+    platform: Option<PlatformSpec>,
+) -> Result<OverlayForms> {
     use ibcmd_form_writer::form::load_8_5_1::form_root_declares_version;
 
     anyhow::ensure!(!requests.is_empty(), "missing Form.xml request");
@@ -332,6 +351,7 @@ pub fn rebuild_overlay_forms(
         group.insert(name, xml);
     }
     let mut batch = Batch {
+        packed,
         entries: BTreeMap::new(),
         groups: groups
             .into_iter()
@@ -355,7 +375,7 @@ pub fn rebuild_overlay_forms(
         }
     }
     let _extension = extension
-        .then(|| extension::overlay_descriptors(&mut descriptors))
+        .then(|| extension::overlay_descriptors(&mut descriptors, &batch))
         .transpose()?;
     let mut rows = descriptors
         .into_iter()
@@ -399,6 +419,15 @@ impl Batch<'_> {
             .get(name)
             .copied()
             .with_context(|| format!("missing container row {name}"))
+    }
+
+    // A normalized CFE descriptor has different packed bytes. Only an
+    // exact match may reuse the container reader's verified plaintext.
+    pub(super) fn plain(&self, name: &str, packed: &[u8]) -> Option<&[u8]> {
+        let entry = self.entries.get(name)?;
+        (entry.compression() == &ibcmd_core::storage::CompressionKind::raw_deflate()
+            && entry.packed_payload() == packed)
+            .then(|| entry.unpacked_payload())
     }
 
     fn row(&self, name: &str) -> Result<ConfigRow> {
@@ -455,9 +484,18 @@ impl Batch<'_> {
     ) -> Result<()> {
         let owners = build_body_owner_source_index_from_texts(metadata, &BTreeMap::new());
         for name in predefined_data_body_file_names(&owners) {
-            if self.entries.contains_key(name.as_str()) && names.insert(name.clone()) {
-                rows.push(self.row(&name)?);
+            if names.contains(&name) {
+                continue;
             }
+            let bytes = if let Some(entry) = self.entries.get(name.as_str()) {
+                entry.packed_payload()
+            } else if let Some(&bytes) = self.packed.get(name.as_str()) {
+                bytes
+            } else {
+                continue;
+            };
+            rows.push(row(&name, bytes.to_vec())?);
+            names.insert(name);
         }
         Ok(())
     }
@@ -473,10 +511,19 @@ impl Batch<'_> {
 
     fn compare(&mut self, context: &DumpRowContext<'_>, requests: &mut Requests<'_>) -> Result<()> {
         for (name, xml) in std::mem::take(requests) {
-            let stored = self.entry(name)?.packed_payload();
+            let entry = self.entry(name)?;
+            let stored = entry.packed_payload();
             let matches = |importance| -> Result<bool> {
-                let (path, _) = render(context, name, stored, &self.files, true, importance)
-                    .with_context(|| failure_context(name))?;
+                let (path, _) = render(
+                    context,
+                    name,
+                    stored,
+                    Some(entry.unpacked_payload()),
+                    &self.files,
+                    true,
+                    importance,
+                )
+                .with_context(|| failure_context(name))?;
                 let original = self.files.xml(&path)?;
                 Ok(ibcmd_form_writer::overlay_form_xml_equal(&original, xml))
             };
@@ -588,6 +635,7 @@ impl Batch<'_> {
                 context,
                 name,
                 entry.packed_payload(),
+                Some(entry.unpacked_payload()),
                 &self.files,
                 false,
                 self.default_importance(),
@@ -622,10 +670,11 @@ impl Batch<'_> {
             let adopted = adopted_form(name);
             let mut before = Some(original.clone());
             let mut warnings = Vec::new();
+            let entry = self.entry(name)?;
             let result = replace_form_body_for_target(
-                self.entry(name)?.packed_payload(),
+                entry.packed_payload(),
                 xml,
-                FormModule::Keep,
+                FormModule::KeepDecoded(std::str::from_utf8(entry.unpacked_payload())?),
                 Some(&source),
                 Some(&items),
                 FormTarget {
@@ -640,6 +689,7 @@ impl Batch<'_> {
                         context,
                         name,
                         blob,
+                        None,
                         &self.files,
                         false,
                         self.default_importance(),
@@ -667,19 +717,21 @@ impl Batch<'_> {
                             source_version,
                             ..*context
                         };
-                        let modern = |bytes| {
+                        let modern = |bytes, plain| {
                             let (path, evidence) = render(
                                 &modern_context,
                                 name,
                                 bytes,
+                                plain,
                                 &self.files,
                                 true,
                                 self.default_importance(),
                             )?;
                             Ok::<_, anyhow::Error>((self.files.xml(&path)?, evidence))
                         };
-                        let (old, baseline) = modern(self.entry(name)?.packed_payload())?;
-                        let (new, after) = modern(blob)?;
+                        let (old, baseline) =
+                            modern(entry.packed_payload(), Some(entry.unpacked_payload()))?;
+                        let (new, after) = modern(blob, None)?;
                         warnings.extend(
                             after
                                 .check_diagnostics(&baseline, xml)?
@@ -1060,6 +1112,7 @@ fn render(
     context: &DumpRowContext<'_>,
     name: &str,
     bytes: &[u8],
+    plain: Option<&[u8]>,
     files: &MemoryFiles,
     xml_only: bool,
     default_importance: bool,
@@ -1074,12 +1127,15 @@ fn render(
         default_importance,
         ..Evidence::default()
     };
+    let parsed = plain
+        .map(|bytes| ibcmd_form_body::parse_form_body_plain(std::str::from_utf8(bytes)?))
+        .transpose()?;
     match source_assets::write_source_asset_inner(
         context,
         name,
         asset,
         bytes,
-        None,
+        parsed.as_ref(),
         &mut Default::default(),
         Some(&mut evidence),
     )? {

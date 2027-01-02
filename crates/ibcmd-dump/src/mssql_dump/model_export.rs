@@ -2578,11 +2578,9 @@ mod tests {
 
     #[test]
     fn overlay_indexes_headers_without_exporting_descriptor_values() -> Result<()> {
-        let rows = ["Reader", "Broken"].map(|name| {
-            let end = if name == "Reader" { "1" } else { "2" };
+        let rows = [("Reader", 1, 0), ("Broken", 2, 1)].map(|(name, end, terminal)| {
             let id = format!("11111111-1111-4111-8111-11111111111{end}");
             let header = owner_header(&id, name);
-            let terminal = if name == "Reader" { 0 } else { 1 };
             let text = format!("{{1,{{6,{header},1,0,0}},{terminal}}}");
             descriptor_row(id, &parse_row(text.as_bytes()).unwrap())
         });

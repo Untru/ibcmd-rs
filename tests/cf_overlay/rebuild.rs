@@ -696,7 +696,14 @@ fn mixed_dialects_share_one_preparation() {
     }
     let output = command.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     success(output);
+    assert_eq!(report["overlay"]["schema_version"], 2);
+    assert!(report["overlay"].get("output_image_sha256").is_none());
+    assert_eq!(
+        report["overlay"]["output_archive_sha256"],
+        super::sha256_hex(&fs::read(&out).unwrap())
+    );
     assert_eq!(stderr.matches("cf overlay forms:").count(), 1, "{stderr}");
     assert!(stderr.contains("changed=2"), "{stderr}");
     for (key, marker) in [(KEY, "{50,"), (OTHER, "{59,")] {
