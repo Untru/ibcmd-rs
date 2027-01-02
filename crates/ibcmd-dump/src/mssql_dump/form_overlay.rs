@@ -71,6 +71,7 @@ fn requested_items(xml: &[u8]) -> Result<BTreeSet<Item>> {
 #[derive(Default)]
 pub(super) struct Evidence {
     pub(super) xml_only: bool,
+    pub(super) default_importance: bool,
     items: Vec<(bool, FormItemAsset)>,
     pub(super) handlers: FormHandlerBindings,
     diagnostics: Vec<FormSourceAssetDiagnostic>,
@@ -492,13 +493,27 @@ impl Batch<'_> {
         OutputWriter::inline_to_sink(self.files.clone())
     }
 
+    fn default_importance(&self) -> bool {
+        self.platform
+            .is_some_and(|platform| platform.writes_default_button_importance())
+    }
+
     fn compare(&mut self, context: &DumpRowContext<'_>) -> Result<()> {
         for (name, xml) in std::mem::take(&mut self.requests) {
             let stored = self.entry(name)?.packed_payload();
-            let (path, _) = render(context, name, stored, &self.files, true)
-                .with_context(|| failure_context(name))?;
-            let original = self.files.xml(&path)?;
-            if ibcmd_form_writer::overlay_form_xml_equal(&original, xml) {
+            let matches = |importance| -> Result<bool> {
+                let (path, _) = render(context, name, stored, &self.files, true, importance)
+                    .with_context(|| failure_context(name))?;
+                let original = self.files.xml(&path)?;
+                Ok(ibcmd_form_writer::overlay_form_xml_equal(&original, xml))
+            };
+            // Compare complete exports, never strip a requested property.
+            // The same spelling applies to the form and its snapshot.
+            if matches(self.default_importance())?
+                || (context.source_version != Version::V2_20
+                    && self.platform.is_none_or(|p| !p.is_exact_build())
+                    && matches(!self.default_importance())?)
+            {
                 let packed = stored.to_vec();
                 self.result.rows.insert(name.to_owned(), packed);
             } else {
@@ -526,9 +541,15 @@ impl Batch<'_> {
                 self.platform,
             )
             .with_context(|| failure_context(name))?;
-            let (path, evidence) =
-                render(context, name, entry.packed_payload(), &self.files, false)
-                    .with_context(|| failure_context(name))?;
+            let (path, evidence) = render(
+                context,
+                name,
+                entry.packed_payload(),
+                &self.files,
+                false,
+                self.default_importance(),
+            )
+            .with_context(|| failure_context(name))?;
             let original = self
                 .files
                 .0
@@ -584,7 +605,14 @@ impl Batch<'_> {
                     if let Some(original) = before.take() {
                         return Ok(original.as_ref().clone());
                     }
-                    let (path, rebuilt) = render(context, name, blob, &self.files, false)?;
+                    let (path, rebuilt) = render(
+                        context,
+                        name,
+                        blob,
+                        &self.files,
+                        false,
+                        self.default_importance(),
+                    )?;
                     let reset = |reason: String| format!("{name}: {reason}");
                     warnings.extend(
                         rebuilt
@@ -609,8 +637,14 @@ impl Batch<'_> {
                             ..*context
                         };
                         let modern = |bytes| {
-                            let (path, evidence) =
-                                render(&modern_context, name, bytes, &self.files, true)?;
+                            let (path, evidence) = render(
+                                &modern_context,
+                                name,
+                                bytes,
+                                &self.files,
+                                true,
+                                self.default_importance(),
+                            )?;
                             Ok::<_, anyhow::Error>((self.files.xml(&path)?, evidence))
                         };
                         let (old, baseline) = modern(self.entry(name)?.packed_payload())?;
@@ -862,6 +896,7 @@ fn render(
     bytes: &[u8],
     files: &MemoryFiles,
     xml_only: bool,
+    default_importance: bool,
 ) -> Result<(PathBuf, Evidence)> {
     let asset = context
         .source_assets
@@ -870,6 +905,7 @@ fn render(
         .with_context(|| format!("no managed form descriptor for {name}"))?;
     let mut evidence = Evidence {
         xml_only,
+        default_importance,
         ..Evidence::default()
     };
     match source_assets::write_source_asset_inner(

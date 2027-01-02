@@ -2953,6 +2953,7 @@ pub(super) fn write_source_asset_inner(
                             context.object_refs,
                             adoption.as_ref(),
                             context.source_version,
+                            overlay.as_deref().map(|e| e.default_importance),
                         )
                             .map_err(|error| {
                                 anyhow::Error::new(SourceAssetRefusal::new(

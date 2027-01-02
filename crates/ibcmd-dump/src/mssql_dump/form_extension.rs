@@ -128,6 +128,7 @@ pub(super) fn form_adoption(
                 object_refs,
                 Some(&base_adoption),
                 source_version,
+                overlay.as_deref().map(|e| e.default_importance),
             )
             .map(|(xml, assets)| {
                 extra = assets;

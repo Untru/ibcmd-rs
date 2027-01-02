@@ -723,6 +723,44 @@ fn mixed_roots_under_tuple_68_keep_their_own_layout_for_xml_2_20() {
 }
 
 #[test]
+fn unchanged_default_button_accepts_both_supported_build_spellings() {
+    let dir = common::Scratch::new("overlay-default-button");
+    let src = dir.join("src");
+    let fresh = dir.join("fresh.cf");
+    let marked = dir.join("marked.cf");
+    tree(&src, "2.21", "Version8_5_1");
+    let file = src.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        xml.replace(
+            "</Type>\n<UserVisible>",
+            "</Type><DefaultButton>true</DefaultButton>\n<UserVisible>",
+        ),
+    )
+    .unwrap();
+    bootstrap(&src, &fresh, "8.5.1");
+    mark(&fresh, &marked);
+    assert!(layout(&marked, KEY).starts_with("{59,"));
+    for (build, main) in [("8.5.1.1150", false), ("8.5.1.1529", true)] {
+        let back = dir.join(build);
+        export(&marked, &back, build);
+        let file = back.join(FORM);
+        let xml = fs::read_to_string(&file).unwrap();
+        assert!(xml.contains("<DefaultButton>true</DefaultButton>"));
+        assert_eq!(
+            xml.contains("<ButtonImportance>Main</ButtonImportance>"),
+            main
+        );
+        for platform in [None, Some("8.5.1"), Some(build)] {
+            let out = dir.join(format!("{build}-{}.cf", platform.unwrap_or("auto")));
+            unchanged(overlay_batch(&marked, &out, &[(KEY, &file)], platform));
+            assert_retained(&marked, &out, KEY);
+        }
+    }
+}
+
+#[test]
 fn modern_form_versions_build_root_59() {
     for (platform, version, mode) in [
         ("8.5.1", "2.21", "Version8_5_1"),
