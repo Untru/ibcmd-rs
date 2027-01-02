@@ -34,6 +34,16 @@ fn compile(root: &Path) -> Result<Rows> {
 }
 
 fn partial(root: &Path, files: &[&str], published: &Rows) -> Result<BTreeMap<String, Vec<u8>>> {
+    let stage = partial_stage(root, files, published)?;
+    let mut rows = BTreeMap::new();
+    for row in stage.rows {
+        assert_eq!(row.part_no, 0);
+        assert!(rows.insert(row.file_name, row.binary).is_none());
+    }
+    Ok(rows)
+}
+
+fn partial_stage(root: &Path, files: &[&str], published: &Rows) -> Result<Stage> {
     let files = files.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let held = Arc::new(HeldSourceRoot::open_compiler_operation(root)?);
     let source = SelectedSource {
@@ -42,18 +52,12 @@ fn partial(root: &Path, files: &[&str], published: &Rows) -> Result<BTreeMap<Str
         version: InfobaseConfigSourceVersion::V2_20,
         partial: true,
     };
-    let stage = plan_published(
+    plan_published(
         crate::platform::parse("8.3.27.2214")?,
         true,
         &source,
         published.clone(),
-    )?;
-    let mut rows = BTreeMap::new();
-    for row in stage.rows {
-        assert_eq!(row.part_no, 0);
-        assert!(rows.insert(row.file_name, row.binary).is_none());
-    }
-    Ok(rows)
+    )
 }
 
 fn edit(root: &Path, path: &str, old: &str, new: &str) -> Result<()> {
@@ -494,5 +498,47 @@ fn partial_guard_rejects_an_unrequested_loss_even_outside_the_selected_owner() -
     .err()
     .context("unselected descriptor change was accepted")?;
     assert!(error.to_string().contains(path), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn partial_help_warns_for_a_missing_attachment_directory_only_on_the_rebuilt_row() -> Result<()> {
+    let root = fixture()?;
+    let folder = "Catalogs/CorpusList/Forms/ListForm/Ext/Help";
+    let page = format!("{folder}/ru.html");
+    let image = format!("{folder}/_files/Probe.png");
+    fs::create_dir_all(root.join(&image).parent().unwrap())?;
+    fs::write(
+        root.join(format!("{folder}.xml")),
+        r#"<Help xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" version="2.20"><Page>ru</Page></Help>"#,
+    )?;
+    fs::write(
+        root.join(&page),
+        r#"<html><body><img src="_files/Probe.png"></body></html>"#,
+    )?;
+    fs::write(root.join(&image), b"probe")?;
+    let before = compile(&root)?;
+    let sparse = copy_except(&root, &image)?;
+    let stage = partial_stage(&sparse, &[&page], &before)?;
+    assert!(
+        stage
+            .verification
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains(&image))
+    );
+    let untouched = partial_stage(&sparse, &[FORM], &before)?;
+    assert!(
+        !untouched
+            .verification
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains(&image))
+    );
+    fs::create_dir_all(sparse.join(&image).parent().unwrap())?;
+    let error = partial(&sparse, &[&page], &before).unwrap_err();
+    assert!(error.to_string().contains(&image), "{error:#}");
     Ok(())
 }

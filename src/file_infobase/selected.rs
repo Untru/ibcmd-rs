@@ -591,7 +591,9 @@ fn plan_published(
     // A body can consume peers the user did not have to list. Verify
     // the entire input of each rebuilt row against its exported state.
     let checked = originals.keys().cloned().collect::<Vec<_>>();
+    let mut warnings = Vec::new();
     let (tree, expected_files) = if let Some(files) = &mut before {
+        warnings = partial::missing_help_attachments(files, &originals, source.held.baseline());
         files.extend(originals.clone());
         (
             crate::mssql::TreeFiles::Partial(files, &originals),
@@ -600,7 +602,7 @@ fn plan_published(
     } else {
         (crate::mssql::TreeFiles::Held(&originals), originals.len())
     };
-    let verification = crate::mssql::verify_staged_state(
+    let mut verification = crate::mssql::verify_staged_state(
         &crate::mssql::GuardRequest {
             original: None,
             kind: crate::mssql::StageKind::SparsePatch,
@@ -614,6 +616,7 @@ fn plan_published(
         crate::mssql_dump::StateBase::Memory(&published),
         &rows,
     )?;
+    verification.warnings.extend(warnings);
     ensure!(
         verification.checked_files == expected_files,
         "selected export did not verify every selected file"

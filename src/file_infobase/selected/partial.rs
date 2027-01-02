@@ -499,3 +499,29 @@ pub(super) fn export_before(
         .map_err(|_| anyhow!("stored export failed"))?;
     Ok(std::mem::take(&mut *files))
 }
+
+/// Native import rebuilds an entire Help row even for one HTML page. When
+/// _files is absent it drops the old attachments and warns about the links.
+/// A present but incomplete directory still has to pass the ordinary guard.
+pub(super) fn missing_help_attachments(
+    before: &mut Files,
+    inputs: &Files,
+    inventory: &crate::mssql_source_change::SourceInventory,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    before.retain(|path, _| {
+        let Some((owner, _)) = path.rsplit_once("/Ext/Help/_files/") else {
+            return true;
+        };
+        if inputs.contains_key(&format!("{owner}/Ext/Help.xml"))
+            && inventory.directory_absent(&format!("{owner}/Ext/Help/_files"))
+        {
+            warnings.push(format!(
+                "Partial import removed help attachment {path} because _files is absent"
+            ));
+            return false;
+        }
+        true
+    });
+    warnings
+}
