@@ -3798,6 +3798,40 @@ mod tests {
         assert_eq!(checked.state_rows, rows.len());
     }
 
+    fn check_stored_file_refusal(
+        work: &Path,
+        rows: &BTreeMap<String, Vec<u8>>,
+        path: &str,
+        edited: &str,
+    ) -> Result<()> {
+        let version = InfobaseConfigSourceVersion::V2_20;
+        let base = work.join("base.cf");
+        let tree = work.join("export");
+        let output = work.join("rejected.cf");
+        crate::mssql_dump::config_save::write_rows_cf(rows.clone(), &base, false)?;
+        crate::load::export_base(&base, &tree, version)?;
+        fs::write(tree.join(path), edited)?;
+
+        // Only the verified loader can carry the writer's cause through
+        // FormImports into the per-file refusal from the candidate export.
+        let refusal = crate::load::load_onto_base(&tree, &base, &output, version)
+            .unwrap_err()
+            .to_string();
+        for detail in [
+            "the loaded file does not export back",
+            path,
+            "retained stored layout",
+            "Missing.xml",
+            "Editor",
+            "DataPath",
+        ] {
+            assert!(refusal.contains(detail), "missing {detail} in {refusal}");
+        }
+        assert!(!refusal.contains("Form.xml differs on readback"));
+        assert!(!output.exists());
+        Ok(())
+    }
+
     fn stored_form_readback_reaches_the_patch_refusal() -> Result<()> {
         use super::super::{
             BulkStageRow, FormImports, FormWarnings, mssql_compile_axes_from_metadata_xml,
@@ -3814,6 +3848,7 @@ mod tests {
         let (original, edited) = stored_form_edit();
         fs::write(at(&tree, PATH), original)?;
         let mut rows = stage_rows(&tree);
+        check_stored_file_refusal(&work, &rows, PATH, &edited)?;
         fs::write(at(&tree, PATH), edited)?;
         let metadata = at(&tree, "Catalogs/CorpusList/Forms/ListForm.xml");
         let descriptor = fs::read(&metadata)?;
@@ -4227,6 +4262,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(INNER, "1")
+                .env_remove("IBCMD_RS_LOAD_NO_VERIFY")
                 .output()
                 .unwrap();
             assert!(
