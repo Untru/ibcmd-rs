@@ -1033,7 +1033,11 @@ impl ModelExport {
                 && ibcmd_1c_text::is_source_path_segment(&header.name)
             {
                 headers.insert(id.as_str(), header.name.as_str());
-                let defines_pattern = matches!(kind, "DefinedType" | "ChartOfCharacteristicTypes");
+                let defines_pattern = matches!(
+                    kind,
+                    ibcmd_schema::metadata_kind::DEFINED_TYPE_KIND
+                        | ibcmd_schema::metadata_kind::CHART_OF_CHARACTERISTIC_TYPES_KIND
+                );
                 if (defines_pattern || partial_types.contains(kind))
                     && let Ok(tree) = metadata::descriptor_tree(&row.text, plan.inputs.get(id))
                     && let Ok(identity) = object_names(kind, &tree)

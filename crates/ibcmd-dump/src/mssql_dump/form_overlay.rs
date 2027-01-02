@@ -305,17 +305,12 @@ impl Evidence {
             let tag = element.name().local();
             let base = base || tag == ibcmd_form_schema::FORM_BASE_ELEMENT;
             // Chart attribute diagnostics identify the attribute by name.
-            let key = if tag == ibcmd_form_schema::appearance::ATTRIBUTE {
-                "name"
-            } else {
-                "id"
-            };
+            let by_name = tag == ibcmd_form_schema::appearance::ATTRIBUTE;
+            let key = if by_name { "name" } else { "id" };
             let id = attribute(element, key);
             if let Some(id) = id {
                 elements.insert((base, tag, id));
-                if key == "id"
-                    && let Some(name) = attribute(element, "name")
-                {
+                if !by_name && let Some(name) = attribute(element, "name") {
                     ids.insert((base, tag, name), id);
                 }
             }
