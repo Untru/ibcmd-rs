@@ -7559,6 +7559,7 @@ impl FormRootPropertyBagSchema {
     ];
     pub const CATALOG_USE_FOR_FOLDERS_KEY: &'static str = "0";
     pub const CATALOG_OBJECT_TYPE: &'static str = "cfg:CatalogObject";
+    pub const EXCHANGE_PLAN_OBJECT_TYPE: &'static str = "cfg:ExchangePlanObject";
     pub const DOCUMENT_AUTO_TIME_KEY: &'static str = "2";
     pub const DOCUMENT_POSTING_MODE_KEY: &'static str = "3";
     pub const DOCUMENT_REPOST_ON_WRITE_KEY: &'static str = "4";
@@ -7654,7 +7655,7 @@ impl FormRootPropertyBagSchema {
         matches!(
             class,
             "cfg:TaskObject"
-                | "cfg:ExchangePlanObject"
+                | Self::EXCHANGE_PLAN_OBJECT_TYPE
                 | "cfg:BusinessProcessObject"
                 | "cfg:ChartOfAccountsObject"
                 | "cfg:ChartOfCalculationTypesObject"

@@ -4758,6 +4758,17 @@ fn native_root_property_bag(
     let write_defaults = defaults.fresh_ordinary
         && !main_attribute_class.is_empty()
         && root_action(properties, main_attribute_class);
+    // An explicit document or exchange plan can have no storage switches.
+    // A command declaration alone does not activate them.
+    let quiet_object = || {
+        defaults.fresh_ordinary
+            && !main_attribute_class.is_empty()
+            && properties.auto_fill_check.is_none()
+            && properties.events.is_empty()
+            && properties.command_set_excluded_commands.is_empty()
+            && properties.command_interface_items.is_empty()
+            && !has_child_action(properties)
+    };
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
     defaults.validate_native_destination(properties, main_attribute_class)?;
     match main_attribute_class {
@@ -4791,9 +4802,13 @@ fn native_root_property_bag(
                     u8::from(properties.repost_on_write.unwrap_or(true))
                 ),
             ));
-            bag.push(("24", "{\"B\",0}".to_string()));
-            bag.push(("25", "{\"U\"}".to_string()));
-            bag.push(("26", "{\"B\",1}".to_string()));
+            if properties.auto_time.is_none()
+                || properties.use_posting_mode.is_none()
+                || properties.repost_on_write.is_none()
+                || !quiet_object()
+            {
+                bag.extend(CATALOG_STORAGE_DEFAULTS.map(|(key, value)| (key, value.to_owned())));
+            }
         }
         CATALOG_OBJECT | CHARACTERISTIC_TYPE_OBJECT => {
             if let Some(folders) = properties.use_for_folders_and_items {
@@ -4830,6 +4845,7 @@ fn native_root_property_bag(
                 }
             }
         }
+        FormRootPropertyBagSchema::EXCHANGE_PLAN_OBJECT_TYPE if quiet_object() => {}
         class if FormRootPropertyBagSchema::uses_fixed_object_storage(class) => {
             // Both the short and complete stored sets have fixed values.
             // validate_destination checked the entire set before this point.
@@ -31646,6 +31662,40 @@ mod tests {
                 assert!(list.is_empty() && catalog.is_empty());
             }
             assert!(bag("cfg:CatalogObject", Default::default())?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_fresh_objects_keep_only_explicit_document_properties() -> anyhow::Result<()> {
+        for (class, head, keys, stored_len) in [
+            (
+                "cfg:DocumentObject",
+                "<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode>\
+                 <RepostOnWrite>true</RepostOnWrite>",
+                vec!["2", "3", "4"],
+                6,
+            ),
+            ("cfg:ExchangePlanObject", "", vec![], 1),
+        ] {
+            let xml = format!(
+                "{FORM_XML_HEAD}{head}<ChildItems><Button name='Blank' id='1'/></ChildItems>\
+                 <Attributes><Attribute name='Data' id='1'><Type><v8:Type>{class}.Probe</v8:Type>\
+                 </Type><MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let bag = |defaults| {
+                super::native_root_property_bag(
+                    &props,
+                    &props.attributes,
+                    &Default::default(),
+                    class,
+                    defaults,
+                )
+            };
+            let fresh = bag(super::RootPatchDefaults::for_new_form(xml.as_bytes()))?;
+            assert_eq!(fresh.iter().map(|pair| pair.0).collect::<Vec<_>>(), keys);
+            assert_eq!(bag(Default::default())?.len(), stored_len);
         }
         Ok(())
     }
