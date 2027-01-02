@@ -400,9 +400,11 @@ impl Batch<'_> {
             .get(&id)
             .with_context(|| format!("missing Configuration descriptor {id}"))?;
         let plain = inflate_raw_deflate(descriptor)?;
+        let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
+        refs::parse_configuration_reference_text_for_row(text, &id)
+            .with_context(|| format!("cannot resolve Configuration descriptor {id}"))?;
         if extension {
             use ibcmd_format_schema::configuration as cfg;
-            let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
             let fields = refs::configuration_root_fields(text)
                 .with_context(|| format!("cannot identify CFE Configuration layout {id}"))?;
             let tag = fields.first().context("empty CFE Configuration")?.trim();
@@ -673,7 +675,9 @@ fn preload(context: &DumpRowContext<'_>, row: &ConfigRow) -> Result<Option<(Path
         })
         .or_else(|| {
             let folder = row?.folder?;
-            Some(PathBuf::from(folder).join(format!("{}.xml", header?.name)))
+            let header = header?;
+            (header.uuid == id && ibcmd_1c_text::is_source_path_segment(&header.name))
+                .then(|| PathBuf::from(folder).join(format!("{}.xml", header.name)))
         });
     let message = format!("cannot export descriptor {id}: {reason}");
     let Some(path) = path else {

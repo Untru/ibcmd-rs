@@ -4573,6 +4573,18 @@ fn prepare_dump_rows(
             (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
         )
     });
+    // Without a unique configuration root the standalone model would seed
+    // top-level names from descriptors that no container owner claimed.
+    if overlay.is_some()
+        && metadata_texts
+            .iter()
+            .filter(|row| is_configuration_metadata_row(row))
+            .take(2)
+            .count()
+            != 1
+    {
+        bail!("cannot determine descriptor ownership without a unique Configuration root");
+    }
     // Detached entries can be a subset. A standalone extension has its own
     // manifest and runs with the extension context active.
     // Overlay selects bodies but has the complete descriptor inventory.
