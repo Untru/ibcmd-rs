@@ -858,8 +858,21 @@ fn bootstrap(
             format!("target profile `{profile_id}` names no storage profile"),
         ));
     };
+    // A CF profile can target a different platform from the source XML.
+    // Only a registered writer with a matching format selects fresh records.
+    let target_xml = target
+        .constants
+        .get(crate::platform::CONSTANT_XML_FORMAT)
+        .map(|format| format.value.as_str())
+        .filter(|format| {
+            target
+                .platform_build
+                .as_ref()
+                .and_then(|build| crate::platform::parse(&build.value.to_string()).ok())
+                .is_some_and(|platform| platform.xml_version().as_str() == *format)
+        });
     if args.base_free {
-        return bootstrap_base_free(args, storage_profile);
+        return bootstrap_base_free(args, storage_profile, target_xml);
     }
     let limits = args.source_limits.reader_limits();
     let (tree, templates) =
@@ -899,6 +912,7 @@ fn bootstrap(
     let (patch, _, bodies) = crate::mssql::base_free_cf::bootstrap_patch(
         &args.source_dir,
         args.source_version,
+        target_xml,
         templates,
         &mut warnings,
     )
@@ -1100,11 +1114,13 @@ fn bootstrap_warnings(issues: Vec<crate::extension::build::BuildIssue>) -> Vec<C
 fn bootstrap_base_free(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
+    target_xml: Option<&str>,
 ) -> Result<CfCommandReport, CfCommandError> {
     let mut warnings = Vec::new();
     let (patch, retained, _) = crate::mssql::base_free_cf::bootstrap_patch(
         &args.source_dir,
         args.source_version,
+        target_xml,
         Vec::new(),
         &mut warnings,
     )

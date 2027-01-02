@@ -3358,7 +3358,7 @@ mod tests {
         other.replace_range(start..end, "<xr:Synonym/>");
         fs::write(&second, &other).unwrap();
         for stage in [
-            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
+            prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
             prepare_fresh_import(&tree, "2.20").unwrap(),
         ] {
             assert_eq!(stage.warnings().filter(|w| w.code == code).count(), 1);
@@ -3401,7 +3401,7 @@ mod tests {
         assert_ne!(expected, input);
         fs::write(&path, &input).unwrap();
         for stage in [
-            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
+            prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
             prepare_fresh_import(&tree, "2.20").unwrap(),
         ] {
             let owner = stage.objects.iter().find(|o| o.xml == path).unwrap();
@@ -3441,7 +3441,7 @@ mod tests {
         );
         fs::write(path, xml).unwrap();
         for stage in [
-            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
+            prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
             prepare_fresh_import(&tree, "2.20").unwrap(),
         ] {
             let failures = stage.failures().collect::<Vec<_>>();

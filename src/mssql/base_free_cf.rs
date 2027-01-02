@@ -107,6 +107,7 @@ pub fn base_free_patch(
 pub(crate) fn bootstrap_patch(
     root: &Path,
     source_version: InfobaseConfigSourceVersion,
+    target_xml: Option<&str>,
     templates: Vec<BootstrapTemplate>,
     warnings: &mut Vec<crate::extension::build::BuildIssue>,
 ) -> Result<(StoragePatch, usize, BTreeMap<StorageKey, BootstrapTemplate>)> {
@@ -119,8 +120,12 @@ pub(crate) fn bootstrap_patch(
     }
     let mut bodies = BTreeMap::new();
     let (patch, retained) = build_patch(|| {
-        let mut stage =
-            super::empty_stage::prepare_cf_bootstrap(root, source_version.as_str(), &owners)?;
+        let mut stage = super::empty_stage::prepare_cf_bootstrap(
+            root,
+            source_version.as_str(),
+            target_xml,
+            &owners,
+        )?;
         for object in &mut stage.objects {
             warnings.append(&mut object.warnings);
             if let Some(template) = owners.remove(&object.xml) {

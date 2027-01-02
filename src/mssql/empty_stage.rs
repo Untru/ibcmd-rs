@@ -102,6 +102,7 @@ pub(crate) struct EmptyStageContext {
     pub extension: bool,
     patch: bool,
     fresh_import: bool,
+    fresh_descriptors: bool,
     /// Existing descriptors the override may compile separately or as
     /// part of a whole object. Incremental additions also use patch mode.
     pub(super) existing_descriptors: HashSet<PathBuf>,
@@ -199,6 +200,7 @@ impl EmptyStageContext {
             extension: false,
             patch: true,
             fresh_import: false,
+            fresh_descriptors: false,
             existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
@@ -270,6 +272,7 @@ impl EmptyStageContext {
             extension,
             patch: !initial,
             fresh_import: false,
+            fresh_descriptors: false,
             existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
@@ -311,7 +314,7 @@ impl EmptyStageContext {
             )
         } else if self.patch && !self.extension {
             compile_patch_descriptor(kind, path, xml, &self.descriptors)
-        } else if self.fresh_import {
+        } else if self.fresh_descriptors {
             ibcmd_metadata_model::metadata_model::compile_fresh_descriptor(
                 kind,
                 path,
@@ -995,7 +998,7 @@ pub(crate) fn prepare_empty_stage_with_source_origin(
 enum Origin {
     Xml,
     Edt,
-    FreshImport,
+    FreshImport { writer_matches: bool },
 }
 
 pub(super) fn prepare_fresh_import(root: &Path, version: &str) -> Result<EmptyStage> {
@@ -1005,7 +1008,9 @@ pub(super) fn prepare_fresh_import(root: &Path, version: &str) -> Result<EmptySt
         None,
         None,
         None,
-        Origin::FreshImport,
+        Origin::FreshImport {
+            writer_matches: true,
+        },
         None,
     )
 }
@@ -1013,6 +1018,7 @@ pub(super) fn prepare_fresh_import(root: &Path, version: &str) -> Result<EmptySt
 pub(super) fn prepare_cf_bootstrap(
     root: &Path,
     version: &str,
+    target_xml: Option<&str>,
     templates: &BTreeMap<PathBuf, ibcmd_xml::source_tree::BootstrapTemplate>,
 ) -> Result<EmptyStage> {
     prepare_stage(
@@ -1021,7 +1027,9 @@ pub(super) fn prepare_cf_bootstrap(
         None,
         None,
         None,
-        Origin::FreshImport,
+        Origin::FreshImport {
+            writer_matches: target_xml == Some(version),
+        },
         Some(templates),
     )
 }
@@ -1101,7 +1109,12 @@ fn prepare_stage(
     let setup = stage_timing::start();
     let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
     context.reference_cfe = reference_cfe;
-    context.fresh_import = matches!(origin, Origin::FreshImport) && !context.extension;
+    if let Origin::FreshImport { writer_matches } = origin
+        && !context.extension
+    {
+        context.fresh_import = true;
+        context.fresh_descriptors = writer_matches;
+    }
     if context.fresh_import && context.version == "2.21" {
         context.descriptors.source.enable_fresh_import_2_21();
     }

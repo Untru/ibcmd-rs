@@ -38,7 +38,7 @@ fn status(version: &str, color: &str) -> String {
     )
 }
 
-fn bootstrap(build: &str, version: &str) -> ibcmd_cf::archive::PackedCfArchive {
+fn bootstrap(build: &str, version: &str, extra: &[&str]) -> ibcmd_cf::archive::PackedCfArchive {
     let temp = TempDirectory::new();
     let input = temp.0.join("input");
     let seed = Path::new("tests/fixtures/native-evidence/8.3.27.2214")
@@ -69,6 +69,7 @@ fn bootstrap(build: &str, version: &str) -> ibcmd_cf::archive::PackedCfArchive {
         .current_dir(&temp.0)
         .args(["cf", "bootstrap", "--base-free", "input", "new.cf"])
         .args(["--platform", build, "--no-prompt"])
+        .args(extra)
         .env("IBCMD_RS_REPORT_ISSUE", "0")
         .env("IBCMD_RS_TELEMETRY", "0")
         .output()
@@ -111,14 +112,40 @@ fn fresh_report_and_enum_use_the_writer_in_version_8_3_27_mode() {
             "d9cd9b0e195e2c97b03537dcc60222d74b8088aa49823d4009acfa837b09b61d",
         ),
     ] {
-        let archive = bootstrap(build, version);
+        let archive = bootstrap(build, version, &[]);
         assert_eq!(sha256_hex(&row(&archive, REPORT)), report, "{build} Report");
         assert_eq!(
             sha256_hex(&row(&archive, ENUM)),
             enumeration,
             "{build} Enum"
         );
+        if version != "2.20" {
+            let older_tree = bootstrap(build, "2.20", &[]);
+            for id in [REPORT, ENUM] {
+                assert_eq!(row(&older_tree, id), row(&archive, id), "{build} {id}");
+            }
+        }
     }
+}
+
+#[test]
+fn explicit_8327_target_keeps_the_previous_profiles_for_85_xml() {
+    let target = ["--target-profile=platform-8.3.27.1989"];
+    let reference = bootstrap("8.3.27.2214", "2.20", &[]);
+    let older = bootstrap("8.5.1.1621", "2.21", &target);
+    for id in [REPORT, ENUM] {
+        assert_eq!(row(&older, id), row(&reference, id));
+    }
+    // XML 2.22 already upgrades the common header in both older records.
+    let upgraded = bootstrap("8.5.4.2145", "2.22", &target);
+    assert_eq!(
+        sha256_hex(&row(&upgraded, REPORT)),
+        "fe702fb4de8fa3dd46929628c41da5f4cc9ea37296845951fae126d2e63789e6"
+    );
+    assert_eq!(
+        sha256_hex(&row(&upgraded, ENUM)),
+        "a049662ef7ddfc664df39a7fb51019524102daeb041ce5d18594ff2e229ceccd"
+    );
 }
 
 #[test]
