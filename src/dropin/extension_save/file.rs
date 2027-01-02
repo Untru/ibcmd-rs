@@ -101,7 +101,7 @@ pub(super) fn capture_classic_export(
     }
     let root = selected_digest(&registry_entries(db)?, name)?;
     let archive = capture_graph(db, root, requested)?;
-    schemas.verify_archive(db, &archive)?;
+    schemas.verify_archive(db, &archive, None)?;
     Ok(archive)
 }
 
@@ -117,8 +117,9 @@ pub(super) fn capture_object_export(
         require_no_dynamic(&row.file_name)?;
     }
     let schemas = check_schemas(db, SchemaAccess::ObjectExport)?;
-    let config = if schemas.extension {
-        db.object_zone_descriptors()?
+    let predefined = schemas.base_predefined_name()?;
+    let mut config = if schemas.extension {
+        db.object_zone_descriptors_with_file(predefined.as_deref())?
     } else {
         db.object_base_descriptors()?
     }
@@ -131,7 +132,8 @@ pub(super) fn capture_object_export(
         let root = selected_digest(&registry_entries(db)?, name)?;
         let headers = db.config_headers("CONFIGCAS")?;
         let archive = read_file_archive_for(db, &headers, root, requested, true)?;
-        schemas.verify_archive(db, &archive)?;
+        let body = predefined.and_then(|name| config.rows.remove(&name));
+        schemas.verify_archive(db, &archive, body)?;
         archive
     } else {
         stage::capture(db, name, requested, Version::V2_22, &schemas)?
@@ -260,28 +262,62 @@ struct FileSchemas {
     lengths: Option<FileLengthOwner>,
 }
 
+fn classic_main_row(db: &mut FileDb, table: &str, name: &str) -> Result<Vec<u8>> {
+    let mut rows = db.config_rows_named(table, &BTreeSet::from([name.to_owned()]))?;
+    let row = rows
+        .pop()
+        .with_context(|| format!("missing main File {name}"))?;
+    ensure!(
+        rows.is_empty()
+            && row.file_name == name
+            && row.part_no == 0
+            && row.attributes == 0
+            && row.data_size == u64::try_from(row.binary.len())?,
+        "unclassified main {name} framing"
+    );
+    Ok(row.binary)
+}
+
 impl FileSchemas {
-    fn verify_archive(&self, db: &mut FileDb, archive: &ActiveArchive) -> Result<()> {
+    fn base_predefined_name(&self) -> Result<Option<String>> {
+        use ibcmd_metadata_model::metadata_model::bodies_predefined::predefined_suffix;
+        let Some(owner) = self
+            .lengths
+            .as_ref()
+            .filter(|owner| owner.predefined_delta.is_some())
+        else {
+            return Ok(None);
+        };
+        let suffix = predefined_suffix(owner.class).context("unknown predefined body")?;
+        Ok(Some(format!("{}.{suffix}", owner.base)))
+    }
+
+    fn verify_archive(
+        &self,
+        db: &mut FileDb,
+        archive: &ActiveArchive,
+        object_body: Option<Vec<u8>>,
+    ) -> Result<()> {
         if let Some(owner) = &self.lengths {
-            let bytes = if archive.version == Version::V2_22 {
-                db.object_zone_db_names()?
+            let (bytes, base) = if archive.version == Version::V2_22 {
+                (db.object_zone_db_names()?, object_body)
             } else {
-                let names = BTreeSet::from(["DBNames".to_owned()]);
-                let rows = db.config_rows_named("PARAMS", &names)?;
-                let [row] = rows.as_slice() else {
-                    bail!("expected one main File DBNames")
-                };
-                ensure!(
-                    row.file_name == "DBNames"
-                        && row.part_no == 0
-                        && row.attributes == 0
-                        && row.data_size == u64::try_from(row.binary.len())?,
-                    "unclassified main DBNames framing"
-                );
-                ibcmd_restructure::configuration_service::inflate_complete_row(&row.binary)?
+                let book = classic_main_row(db, "PARAMS", "DBNames")?;
+                let base = self
+                    .base_predefined_name()?
+                    .map(|name| classic_main_row(db, "CONFIG", &name))
+                    .transpose()?;
+                (
+                    ibcmd_restructure::configuration_service::inflate_complete_row(&book)?,
+                    base,
+                )
             };
             owner.verify_base(&ibcmd_restructure::names::DbNames::parse_strict(&bytes)?)?;
-            crate::mssql_dump::extension::verify_file_length_owner(&archive.rows, owner)?;
+            crate::mssql_dump::extension::verify_file_length_owner(
+                &archive.rows,
+                owner,
+                base.as_deref(),
+            )?;
         }
         Ok(())
     }

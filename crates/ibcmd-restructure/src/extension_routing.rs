@@ -87,6 +87,64 @@ pub struct IdentityMap {
     retained_metadata: Vec<Uuid>,
 }
 
+/// The service holds the merged tree, with unbounded strings. The selected
+/// CAS tree must have the bounded string types from the published schema.
+pub struct FilePredefinedDelta {
+    pub tree: Brace,
+    pub code_length: u64,
+    pub description_length: u64,
+    pub description_extended: bool,
+}
+
+fn catalog_delta<'a>(
+    changes: &'a [Brace],
+    fields: &[crate::schema::FieldEntry],
+) -> Result<(&'a [Brace], Option<FilePredefinedDelta>)> {
+    use ibcmd_format_schema::{builtin_types::builtin_type_id, extension_properties::guid_for};
+    let Some((last, lengths)) = changes.split_last() else {
+        bail!("empty File catalog delta")
+    };
+    let Some([key, value]) = last.as_list() else {
+        bail!("invalid File catalog property")
+    };
+    if key.as_atom() != Some(guid_for("Catalog", "Predefined").context("unknown Predefined")?) {
+        return Ok((changes, None));
+    }
+    let Some([tag, kind, tree]) = value.as_list() else {
+        bail!("invalid File predefined value")
+    };
+    if lengths.len() > 1
+        || tag.as_str() != Some("#")
+        || kind.as_atom() != Some(builtin_type_id("v8:ValueTree").context("unknown ValueTree")?)
+        || tree.as_list().is_none()
+    {
+        bail!("unsupported File predefined delta");
+    }
+    let length = |name: &str| -> Result<u64> {
+        let mut matching = fields.iter().filter(|field| field.name == name);
+        let field = matching.next().context("missing predefined string field")?;
+        let [ty] = field.types.as_slice() else {
+            bail!("ambiguous predefined string type")
+        };
+        if matching.next().is_some()
+            || !(0x8000_0001..=0xffff_ffff).contains(&ty.a)
+            || *ty != crate::schema::TypeEntry::new("S", ty.a, 0, "", 0)
+        {
+            bail!("unsupported predefined string type");
+        }
+        Ok(ty.a - 0x8000_0000)
+    };
+    Ok((
+        lengths,
+        Some(FilePredefinedDelta {
+            tree: tree.clone(),
+            code_length: length("Code")?,
+            description_length: length("Description")?,
+            description_extended: !lengths.is_empty(),
+        }),
+    ))
+}
+
 /// The named File reader must bind these identities to its selected CAS graph.
 #[must_use]
 pub struct FileLengthOwner {
@@ -94,6 +152,7 @@ pub struct FileLengthOwner {
     pub base: Uuid,
     pub class: &'static str,
     pub predefined: BTreeSet<Uuid>,
+    pub predefined_delta: Option<FilePredefinedDelta>,
     table: u64,
     catalog_info: Option<u64>,
 }
@@ -287,8 +346,13 @@ impl IdentityMap {
         }
         let changes = parse_counted(changes, 1)?;
         let fields = table.fields()?;
-        // Catalogs also occur with only DescriptionLength extended.
-        if changes.is_empty() || changes.len() > names.len() {
+        let (changes, predefined_delta) = if class == "Catalog" {
+            catalog_delta(changes, &fields)?
+        } else {
+            (changes, None)
+        };
+        // The measured Predefined delta occurs alone or after DescriptionLength.
+        if (changes.is_empty() && predefined_delta.is_none()) || changes.len() > names.len() {
             bail!("invalid length property count");
         }
         for (change, name) in changes.iter().zip(&names[names.len() - changes.len()..]) {
@@ -319,6 +383,7 @@ impl IdentityMap {
             base,
             class,
             predefined,
+            predefined_delta,
             table: table.number()?,
             catalog_info,
         })
@@ -1020,6 +1085,23 @@ mod tests {
             IdentityMap::verify_file_lengths(mapping, owner, base, body.as_bytes(), &schema)
         };
         assert!(check(&map.to_bytes(), delta)?.predefined.is_empty());
+        // Only the envelope is decoded here. The tree is compared with
+        // both selected .1c bodies during archive capture.
+        let first = "{37f2fa9d-b276-11d4-9435-004095e12fc7,\r\n{\"N\",15}\r\n},\r\n";
+        let last = "{37f2fa9f-b276-11d4-9435-004095e12fc7,\r\n{\"N\",50}\r\n}";
+        let tree = r##"{f440939a-f130-413b-9c9a-2b18c4af69c6,{"#",e603c0f2-92fb-4d47-8f38-a44a381cf235,{1,{7},{2}}}}"##;
+        let mixed = delta
+            .replace(first, "")
+            .replace(last, &format!("{last},{tree}"));
+        let only = mixed.replace(&format!("{{2,\r\n{last},"), "{1,\r\n");
+        for (text, extended) in [(&mixed, true), (&only, false)] {
+            let result = check(&map.to_bytes(), text)?.predefined_delta.unwrap();
+            assert_eq!(result.description_extended, extended);
+            assert_eq!((result.code_length, result.description_length), (15, 50));
+            for bad in ["e603c0f2", "f440939a"] {
+                assert!(check(&map.to_bytes(), &text.replace(bad, "00000000")).is_err());
+            }
+        }
         // File adds one forward-only identity for an adopted predefined item.
         let item = Uuid::from_u128(7);
         let (adopted, _) = map.adopted_to_base[0];

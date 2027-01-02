@@ -44,10 +44,10 @@ pub struct ObjectConfiguration {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Payload {
+enum Payload<'a> {
     All,
     Descriptors,
-    ZoneDescriptors,
+    ZoneDescriptors(Option<&'a str>),
     Inventory,
     Pending,
 }
@@ -71,7 +71,16 @@ impl FileDb {
     /// Only for extension export after verifying a settled SchemaStorage 1.
     /// Resolve the ordinary base and verify its additional zone references.
     pub fn object_zone_descriptors(&mut self) -> Result<Option<ObjectConfiguration>> {
-        self.read_objects(ConfigHead::Database, Payload::ZoneDescriptors)
+        self.object_zone_descriptors_with_file(None)
+    }
+
+    /// A merged predefined service also needs one base body. Retain just
+    /// that external file in the same verified pass over the applied tree.
+    pub fn object_zone_descriptors_with_file(
+        &mut self,
+        external: Option<&str>,
+    ) -> Result<Option<ObjectConfiguration>> {
+        self.read_objects(ConfigHead::Database, Payload::ZoneDescriptors(external))
     }
 
     /// Read the applied main allocation book for a structural extension.
@@ -122,7 +131,7 @@ impl FileDb {
     fn read_objects(
         &mut self,
         head: ConfigHead,
-        payload: Payload,
+        payload: Payload<'_>,
     ) -> Result<Option<ObjectConfiguration>> {
         let storage = self.configuration_storage()?;
         project(storage, &mut self.pager, &self.tables, head, payload)
@@ -161,7 +170,7 @@ fn project(
     pager: &mut Pager<'_>,
     tables: &BTreeMap<String, Table>,
     head: ConfigHead,
-    payload: Payload,
+    payload: Payload<'_>,
 ) -> Result<Option<ObjectConfiguration>> {
     match storage {
         ConfigStorage::Classic => Ok(None),
@@ -478,7 +487,7 @@ fn read(
     pager: &mut Pager<'_>,
     tables: &BTreeMap<String, Table>,
     head: ConfigHead,
-    payload: Payload,
+    payload: Payload<'_>,
 ) -> Result<ObjectConfiguration> {
     let blocks = &tables[BLOCKS];
     if let Some(row) = general::indexed_number(pager, blocks, &["OID"], &[])? {
@@ -491,9 +500,8 @@ fn read(
             "{BLOCKS} row {row}: unindexed live record"
         )))
     })?;
-    let zone = payload == Payload::ZoneDescriptors;
+    let zone = matches!(payload, Payload::ZoneDescriptors(_));
     let (main, db) = refs(pager, tables, zone)?;
-    let payload = if zone { Payload::Descriptors } else { payload };
     let blobs = &tables[BLOBS];
     let records;
     let images = if payload == Payload::Pending {
@@ -547,7 +555,7 @@ impl Store<'_, '_, '_> {
         id: Oid,
         pending: bool,
         database: bool,
-        payload: Payload,
+        payload: Payload<'_>,
     ) -> Result<ObjectConfiguration> {
         let body = self.body("config", &id, "tree")?;
         let entries = tree(&body)?;
@@ -638,7 +646,13 @@ impl Store<'_, '_, '_> {
                     ids.insert(name.to_owned(), hex(&blob));
                 }
                 versions.insert(name.to_owned(), version_uuid(&blob));
-                if payload == Payload::Inventory || (payload == Payload::Descriptors && external) {
+                let discard = match payload {
+                    Payload::Inventory => true,
+                    Payload::Descriptors => external,
+                    Payload::ZoneDescriptors(keep) => external && keep != Some(name),
+                    Payload::All | Payload::Pending => false,
+                };
+                if discard {
                     if self.verified_files.insert(blob) {
                         self.unpack(
                             &format!("{path}/{name}"),

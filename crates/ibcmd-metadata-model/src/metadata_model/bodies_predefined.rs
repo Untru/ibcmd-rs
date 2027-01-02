@@ -19,6 +19,11 @@
 //! rows in document order and writes the root the way every freshly numbered
 //! tree of the corpora stores it.
 
+pub use file_delta::verify_file_predefined;
+
+#[cfg(test)]
+mod file_delta_tests;
+
 use ibcmd_metadata_blob::MetadataSource;
 use std::path::Path;
 
@@ -274,20 +279,10 @@ fn string_pattern(length: i64) -> Brace {
 /// (every item deleted, see `emptied_predefined_row`) writes the six.
 fn catalog_row(properties: &Element, items: &[&Element], emptied: bool) -> Result<Brace> {
     let code = CodeType::of(properties)?;
-    let columns = vec![
-        Column::new(0, "", ref_pattern(), 0),
-        Column::new(1, "", simple_pattern("B"), 1),
-        Column::new(2, "", ref_pattern(), 2),
-        Column::new(3, "", simple_pattern("S"), 3),
-        Column::new(4, "", code.pattern(), 4),
-        Column::new(
-            5,
-            "",
-            string_pattern(number_prop(properties, "DescriptionLength")?),
-            5,
-        ),
-        Column::new(6, "", simple_pattern("N"), 6),
-    ];
+    let columns = catalog_columns(
+        code.pattern(),
+        string_pattern(number_prop(properties, "DescriptionLength")?),
+    );
     let mut root_values = vec![
         nil_ref(),
         bool_value(true),
@@ -303,6 +298,283 @@ fn catalog_row(properties: &Element, items: &[&Element], emptied: bool) -> Resul
     let mut root = Row::new(root_values);
     root.children = catalog_items(items, code)?;
     Ok(brace_list![Brace::num(0), value_tree(&columns, &[root])])
+}
+
+fn catalog_columns(code: Brace, description: Brace) -> Vec<Column> {
+    vec![
+        Column::new(0, "", ref_pattern(), 0),
+        Column::new(1, "", simple_pattern("B"), 1),
+        Column::new(2, "", ref_pattern(), 2),
+        Column::new(3, "", simple_pattern("S"), 3),
+        Column::new(4, "", code, 4),
+        Column::new(5, "", description, 5),
+        Column::new(6, "", simple_pattern("N"), 6),
+    ]
+}
+
+mod file_delta {
+    //! Evidence for a settled catalog Predefined delta in a File infobase.
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use anyhow::{Context, Result, bail, ensure};
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict},
+        extension_routing::FilePredefinedDelta,
+    };
+    use uuid::Uuid;
+
+    use super::{
+        PREDEFINED_REF_TYPE, bool_value, catalog_columns, nil_ref, number_value, string_pattern,
+        string_value, value_tree,
+    };
+
+    #[derive(PartialEq, Eq)]
+    struct Item<'a> {
+        name: &'a str,
+        code: &'a str,
+        description: &'a str,
+    }
+
+    struct Catalog<'a> {
+        root: &'a str,
+        code_length: u64,
+        description_length: u64,
+        items: BTreeMap<Uuid, Item<'a>>,
+        checked: BTreeSet<Uuid>,
+    }
+
+    /// A service tree contains the base items (including those not adopted)
+    /// and the extension's additions. Only checked items have self-pairs.
+    pub fn verify_file_predefined(
+        base: &[u8],
+        extension: &[u8],
+        delta: &FilePredefinedDelta,
+        adopted: &BTreeSet<Uuid>,
+    ) -> Result<()> {
+        let base = parse_row_strict(base)?;
+        let extension = parse_row_strict(extension)?;
+        let mut main = catalog(&base, false)?;
+        let added = catalog(&extension, false)?;
+        let merged = catalog(&delta.tree, true)?;
+        ensure!(
+            main.root == added.root
+                && merged.root == main.root
+                && main.code_length == added.code_length
+                && added.code_length == delta.code_length
+                && added.description_length == delta.description_length
+                && if delta.description_extended {
+                    main.description_length < added.description_length
+                } else {
+                    main.description_length == added.description_length
+                },
+            "predefined columns disagree with File schema or base"
+        );
+        ensure!(
+            main.checked.is_empty()
+                && merged.checked.is_empty()
+                && &added.checked == adopted
+                && added.items.len() > adopted.len(),
+            "unexpected predefined item states or identity map"
+        );
+        for (id, item) in added.items {
+            if adopted.contains(&id) {
+                ensure!(
+                    main.items.get(&id) == Some(&item),
+                    "changed or missing checked predefined item"
+                );
+            } else {
+                ensure!(
+                    main.items.insert(id, item).is_none(),
+                    "duplicate native predefined item"
+                );
+            }
+        }
+        ensure!(
+            main.items == merged.items,
+            "File predefined service differs from the selected trees"
+        );
+        Ok(())
+    }
+
+    fn string(node: &Brace) -> Result<&str> {
+        let Some([tag, value]) = node.as_list() else {
+            bail!("expected predefined string")
+        };
+        ensure!(tag.as_str() == Some("S"), "invalid predefined string type");
+        value.as_str().context("invalid predefined string")
+    }
+
+    fn reference(node: &Brace) -> Result<Uuid> {
+        let Some([tag, kind, target]) = node.as_list() else {
+            bail!("expected predefined reference")
+        };
+        let Some([version, id]) = target.as_list() else {
+            bail!("invalid predefined target")
+        };
+        let id = Uuid::parse_str(id.as_atom().context("missing predefined UUID")?)?;
+        ensure!(
+            tag.as_str() == Some("#")
+                && kind.as_atom() == Some(PREDEFINED_REF_TYPE)
+                && version.as_atom() == Some("1")
+                && !id.is_nil(),
+            "invalid predefined reference"
+        );
+        Ok(id)
+    }
+
+    fn width(column: &Brace) -> Result<u64> {
+        let Some([_, _, pattern, _, _]) = column.as_list() else {
+            bail!("invalid predefined column")
+        };
+        let Some([_, kind]) = pattern.as_list() else {
+            bail!("invalid predefined pattern")
+        };
+        let Some([_, length, _]) = kind.as_list() else {
+            bail!("expected bounded predefined string")
+        };
+        let n = length
+            .as_atom()
+            .context("missing predefined width")?
+            .parse::<u64>()?;
+        ensure!((1..0x8000_0000).contains(&n), "invalid predefined width");
+        Ok(n)
+    }
+
+    fn catalog(body: &Brace, service: bool) -> Result<Catalog<'_>> {
+        let tree = if service {
+            body
+        } else {
+            let Some([kind, tree]) = body.as_list() else {
+                bail!("missing predefined tree")
+            };
+            ensure!(
+                kind.as_atom() == Some("0"),
+                "expected catalog predefined body"
+            );
+            tree
+        };
+        let Some([version, columns, data]) = tree.as_list() else {
+            bail!("invalid predefined tree")
+        };
+        let Some([_, _, _, _, _, code, description, _]) = columns.as_list() else {
+            bail!("unexpected predefined columns")
+        };
+        let (code_length, description_length) = if service {
+            (0, 0)
+        } else {
+            (width(code)?, width(description)?)
+        };
+        // Reuse the writer's exact column types and value-offset directory.
+        let template = value_tree(
+            &catalog_columns(
+                string_pattern(i64::try_from(code_length)?),
+                string_pattern(i64::try_from(description_length)?),
+            ),
+            &[],
+        );
+        let Some([kind, expected, layout]) = template.as_list() else {
+            bail!("invalid catalog template")
+        };
+        let Some([prefix @ .., _, _, _]) = layout.as_list() else {
+            bail!("invalid catalog layout")
+        };
+        let Some([actual @ .., roots, end, high]) = data.as_list() else {
+            bail!("invalid predefined rows")
+        };
+        ensure!(
+            version == kind
+                && columns == expected
+                && actual == prefix
+                && end.as_atom() == Some("-1"),
+            "unexpected predefined directory"
+        );
+        let Some([v, count, root]) = roots.as_list() else {
+            bail!("expected one predefined root")
+        };
+        let Some([format, index, size, cells @ .., branch, children]) = root.as_list() else {
+            bail!("invalid predefined root")
+        };
+        let [id, folder, parent, title, tail @ ..] = cells else {
+            bail!("incomplete predefined root")
+        };
+        let start = usize::from(service);
+        ensure!(
+            v.as_atom() == Some("1")
+                && count == v
+                && format.as_atom() == Some("2")
+                && *index == Brace::atom(start)
+                && *size == Brace::atom(cells.len())
+                && *id == nil_ref()
+                && *folder == bool_value(true)
+                && parent == id
+                && branch == v
+                && if service {
+                    tail == [string_value(""), string_value(""), number_value("0")]
+                } else {
+                    tail.is_empty()
+                },
+            "unsupported predefined root"
+        );
+        let Some([list, n, rows @ ..]) = children.as_list() else {
+            bail!("invalid predefined item list")
+        };
+        ensure!(
+            list == v
+                && !rows.is_empty()
+                && *n == Brace::atom(rows.len())
+                && *high == Brace::atom(start + rows.len()),
+            "incomplete predefined tree"
+        );
+        let mut items = BTreeMap::new();
+        let mut checked = BTreeSet::new();
+        let mut indices = BTreeSet::new();
+        for row in rows {
+            let Some([kind, index, size, cells @ .., children]) = row.as_list() else {
+                bail!("invalid predefined item")
+            };
+            let [id, folder, parent, name, code, description, state] = cells else {
+                bail!("expected flat predefined item")
+            };
+            let index = index
+                .as_atom()
+                .context("missing predefined position")?
+                .parse::<usize>()?;
+            ensure!(
+                kind == format
+                    && index > start
+                    && index <= start + rows.len()
+                    && indices.insert(index)
+                    && *size == Brace::atom(cells.len())
+                    && *folder == bool_value(false)
+                    && *parent == nil_ref()
+                    && children.as_atom() == Some("0"),
+                "unsupported predefined item"
+            );
+            let id = reference(id)?;
+            if *state == number_value("2") {
+                checked.insert(id);
+            } else {
+                ensure!(*state == number_value("0"), "unknown predefined item state");
+            }
+            let item = Item {
+                name: string(name)?,
+                code: string(code)?,
+                description: string(description)?,
+            };
+            ensure!(
+                !item.name.is_empty() && items.insert(id, item).is_none(),
+                "ambiguous predefined item"
+            );
+        }
+        Ok(Catalog {
+            root: string(title)?,
+            code_length,
+            description_length,
+            items,
+            checked,
+        })
+    }
 }
 
 fn catalog_items(items: &[&Element], code: CodeType) -> Result<Vec<Row>> {

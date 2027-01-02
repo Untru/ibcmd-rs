@@ -334,6 +334,7 @@ fn verify_length_class(plain: &[u8], id: &str, expected: &str) -> Result<()> {
 pub fn verify_file_length_owner(
     rows: &BTreeMap<String, Vec<u8>>,
     owner: &ibcmd_restructure::extension_routing::FileLengthOwner,
+    base_predefined: Option<&[u8]>,
 ) -> Result<()> {
     use ibcmd_metadata_model::metadata_model::export::names::predefined_suffix;
     let adopted = owner.adopted.to_string();
@@ -359,25 +360,45 @@ pub fn verify_file_length_owner(
     );
     let Some(suffix) = predefined_suffix(owner.class) else {
         ensure!(
-            owner.predefined.is_empty(),
+            owner.predefined.is_empty() && owner.predefined_delta.is_none(),
             "unexpected File predefined mapping"
         );
         return Ok(());
     };
     let Some(packed) = rows.get(&format!("{adopted}.{suffix}")) else {
-        ensure!(owner.predefined.is_empty(), "missing File predefined body");
+        ensure!(
+            owner.predefined.is_empty() && owner.predefined_delta.is_none(),
+            "missing File predefined body"
+        );
         return Ok(());
     };
-    let property = super::properties::guid_for(owner.class, "Predefined")
-        .context("unknown predefined property")?;
-    ensure!(
-        header
-            .properties
-            .iter()
-            .any(|(id, state)| id == property && *state == super::STATE_EXTENDED),
-        "missing adopted Predefined control"
-    );
+    let require_control = |name: &str, expected: u8| -> Result<()> {
+        let property =
+            super::properties::guid_for(owner.class, name).context("unknown predefined control")?;
+        let mut controls = header.properties.iter().filter(|(id, _)| id == property);
+        ensure!(
+            controls.next().is_some_and(|(_, state)| *state == expected)
+                && controls.next().is_none(),
+            "missing or inconsistent adopted {name} control"
+        );
+        Ok(())
+    };
+    require_control("Predefined", super::STATE_EXTENDED)?;
     let plain = inflate_complete_row(packed)?;
+    if let Some(delta) = &owner.predefined_delta {
+        use ibcmd_metadata_model::metadata_model::bodies_predefined::verify_file_predefined;
+        require_control("CodeLength", super::STATE_RECORDED)?;
+        require_control(
+            "DescriptionLength",
+            if delta.description_extended {
+                super::STATE_EXTENDED
+            } else {
+                super::STATE_RECORDED
+            },
+        )?;
+        let base = inflate_complete_row(base_predefined.context("missing main predefined body")?)?;
+        return verify_file_predefined(&base, &plain, delta, &owner.predefined);
+    }
     verify_predefined_identities(std::str::from_utf8(&plain)?, &owner.predefined)
 }
 

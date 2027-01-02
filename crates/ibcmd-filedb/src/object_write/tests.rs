@@ -697,13 +697,14 @@ fn synthetic_object(images: &mut Vec<Row>, kind: &str, code: &str, body: &[u8]) 
     id.into()
 }
 
-// Keep the template's config subtree, but publish an allocation book large
+// Publish the prepared config subtree with an allocation book large
 // enough to cross the service limit even after compression.
 fn large_applied_book(
     images: &mut Vec<Row>,
     generations: &mut Vec<Row>,
     refs: &mut [Row],
     parent: &Oid,
+    prepared: &Oid,
 ) -> (Oid, String) {
     let mut book = String::from("\u{feff}{4096,\r\n{4096");
     for n in 1_u32..=4096 {
@@ -715,7 +716,7 @@ fn large_applied_book(
     let blob = synthetic_object(images, "blob", "3", book.as_bytes());
     assert!(matches!(images.last().unwrap().last(), Some(Cell::Binary(b)) if b.len() > 65536));
     let folder = synthetic_object(images, "tree", "2", &entries(&[("100600 DBNames", blob)]));
-    let raw = stored_bytes(images, parent);
+    let raw = stored_bytes(images, prepared);
     let (_, body) = raw.split_at(raw.iter().position(|b| *b == 0).unwrap() + 1);
     let config = config_storage::tree(body).unwrap()[b"config".as_slice()].1;
     let root = synthetic_object(
@@ -750,6 +751,15 @@ fn zone_projection_checks_the_generation_and_all_three_leaves() {
     ] {
         let path = fixture();
         let head = database_head(&path);
+        let prepared = (fault == "valid").then(|| {
+            open_for_write(&path)
+                .unwrap()
+                .prepare_object_configuration(
+                    ObjectConfigSource::Import,
+                    with_version(MARKER_854).into_iter().map(Ok),
+                )
+                .unwrap()
+        });
         let mut session = open_for_write(&path).unwrap();
         let mut images = session.rows(BLOBS).unwrap();
         let mut generations = session.rows(GENERATIONS).unwrap();
@@ -759,8 +769,14 @@ fn zone_projection_checks_the_generation_and_all_three_leaves() {
             panic!("missing db GENID")
         };
         let parent: Oid = id.as_slice().try_into().unwrap();
-        let (published, book) = if fault == "valid" {
-            large_applied_book(&mut images, &mut generations, &mut refs, &parent)
+        let (published, book) = if let Some(prepared) = prepared {
+            large_applied_book(
+                &mut images,
+                &mut generations,
+                &mut refs,
+                &parent,
+                &prepared.genid,
+            )
         } else {
             (parent, String::new())
         };
@@ -819,7 +835,18 @@ fn zone_projection_checks_the_generation_and_all_three_leaves() {
         assert!(db.object_base_descriptors().is_err());
         let result = db.object_zone_descriptors();
         if fault == "valid" {
-            assert!(result.unwrap().is_some());
+            let name = format!("{NAME}.1c");
+            assert!(!result.unwrap().unwrap().rows.contains_key(&name));
+            let selected = db
+                .object_zone_descriptors_with_file(Some(&name))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                inflate_complete_row(&selected.rows[&name]).unwrap(),
+                b"module"
+            );
+            // Even when the .0 and .1c names point to the same blob.
+            assert!(!selected.rows.contains_key(&format!("{NAME}.0")));
             assert_eq!(db.object_zone_db_names().unwrap(), book.as_bytes());
         } else {
             assert!(result.is_err(), "{fault}");
