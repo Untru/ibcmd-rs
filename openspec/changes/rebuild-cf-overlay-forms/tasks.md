@@ -9,3 +9,6 @@
 - [ ] 7. Verify descriptor failures, ownership and batch updates (#1646).
 - [ ] 8. Verify handler warnings, adoption errors and no-op reports (#1646).
 - [ ] 9. Check carried and mixed roots in CF and CFE, per-form dialects, upgrade warnings and explicit targets (#1646).
+- [ ] 10. Compare lightweight and full descriptor lookups for copied enums, predefined items and extensions (#1646).
+- [ ] 11. Check both default-button spellings on builds with format evidence only (#1646).
+- [ ] 12. Check packed copies, publication refusals and digest fields in both report versions (#1646).
