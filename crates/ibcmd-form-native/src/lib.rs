@@ -6026,6 +6026,12 @@ pub struct ConfigurationObject {
 /// so an object is parsed once per run however many paths name it.
 pub trait ConfigurationObjects {
     fn object(&self, key: &str) -> Option<Arc<ConfigurationObject>>;
+
+    /// A declared owner is required for the walk. Probes for a common
+    /// attribute or an alternative register family are optional.
+    fn owner(&self, keys: &[String]) -> Option<Arc<ConfigurationObject>> {
+        keys.iter().find_map(|key| self.object(key))
+    }
 }
 
 /// A `<Columns><Column>` or one column of an `<AdditionalColumns>` block.
@@ -6367,7 +6373,7 @@ fn walk_data_path_context<'a>(
         let next = match &context {
             DataPathContext::Meta { keys, section } => {
                 let source = configuration?;
-                let object = keys.iter().find_map(|key| source.object(key))?;
+                let object = source.owner(keys)?;
                 let fields = section
                     .as_deref()
                     .and_then(|section| object.sections.get(section))
@@ -6680,7 +6686,7 @@ fn resolve_data_path_tokens<'a>(
                     }
                     DataPathContext::Meta { keys, section } => {
                         let source = configuration?;
-                        let object = keys.iter().find_map(|key| source.object(key))?;
+                        let object = source.owner(&keys)?;
                         let (segment, next) = resolve_metadata_data_path_part(
                             source, &object, &keys, &section, name, extra,
                         )

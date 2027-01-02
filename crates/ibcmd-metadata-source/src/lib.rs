@@ -53,6 +53,12 @@ pub trait MetadataSource: std::fmt::Debug + Send + Sync {
     /// class.
     fn configuration_object(&self, key: &str) -> Option<Arc<ConfigurationObject>>;
 
+    /// Required data-path owners need the cause of a failed lookup. Sources
+    /// without that information must not infer a missing file from a miss.
+    fn configuration_owner(&self, key: &str) -> Result<Option<Arc<ConfigurationObject>>> {
+        Ok(self.configuration_object(key))
+    }
+
     /// The storage `TypeId` of a generated or defined type
     /// (`cfg:CatalogRef.X`, `DefinedType.X`), read from the owning object.
     fn resolve_metadata_type_id(&self, reference: &str) -> Result<String>;

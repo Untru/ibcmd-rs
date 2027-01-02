@@ -109,7 +109,7 @@ mod measured_slots {
             "ambiguous attribute binding"
         );
         paths
-            .resolve(target)
+            .resolve(target)?
             .filter(|raw| raw == &format!("{{1,{{{}}}}}", attr.id))
             .context("unsupported attribute chain")
     }
@@ -187,7 +187,9 @@ mod measured_slots {
             let owner = item
                 .data_path
                 .as_deref()
-                .and_then(|path| paths.resolve(path));
+                .map(|path| paths.resolve(path))
+                .transpose()?
+                .flatten();
             let primary = self.range(&item.tag, name, &[form_slots::INPUT_DATA_PATH_SLOT])?;
             anyhow::ensure!(
                 owner.is_some_and(|raw| one_c_values_equal_ignoring_ws(&self.text[primary], &raw)),
@@ -2327,7 +2329,7 @@ impl NativeDataPaths<'_> {
             parse_generated_metadata_owner,
         };
 
-        let binding = self.resolve(path);
+        let binding = self.resolve(path)?;
         if tag == ibcmd_format_schema::ObjectKind::FormInputField.xml_name()
             && let Some((root, member)) = path.trim().split_once('.')
             && !member.contains('.')
@@ -2434,15 +2436,48 @@ impl NativeDataPaths<'_> {
 
     /// Member 11 of the record, or `None` when the path names something the
     /// measured rule cannot place -- which refuses the form.
-    fn resolve(&self, data_path: &str) -> Option<String> {
-        let objects = self.source.map(SourceConfigurationObjects);
-        ibcmd_form_native::resolve_form_data_path(
+    fn resolve(&self, data_path: &str) -> Result<Option<String>> {
+        let objects = self.source.map(|source| PathObjects {
+            source,
+            error: Default::default(),
+        });
+        let binding = ibcmd_form_native::resolve_form_data_path(
             &self.form,
-            objects
-                .as_ref()
-                .map(|objects| objects as &dyn ConfigurationObjects),
+            objects.as_ref().map(|o| o as &dyn ConfigurationObjects),
             data_path,
-        )
+        );
+        if binding.is_none()
+            && let Some(error) = objects.and_then(|o| o.error.into_inner())
+        {
+            return Err(error).with_context(|| format!("cannot bind {data_path}"));
+        }
+        Ok(binding)
+    }
+}
+
+// The native walk returns Option and also makes speculative lookups. Only
+// failure to read a required, unambiguous owner explains a missing binding.
+struct PathObjects<'a> {
+    source: &'a dyn MetadataSource,
+    error: std::cell::Cell<Option<anyhow::Error>>,
+}
+
+impl ConfigurationObjects for PathObjects<'_> {
+    fn object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
+        self.source.configuration_object(key)
+    }
+
+    fn owner(&self, keys: &[String]) -> Option<Arc<ConfigurationObject>> {
+        let [key] = keys else {
+            return keys.iter().find_map(|key| self.object(key));
+        };
+        match self.source.configuration_owner(key) {
+            Ok(object) => object,
+            Err(error) => {
+                self.error.set(Some(error));
+                None
+            }
+        }
     }
 }
 
@@ -3008,7 +3043,7 @@ fn native_form_attribute_use_always(
             continue;
         }
         let resolved = data_paths
-            .resolve(field)
+            .resolve(field)?
             .ok_or_else(|| anyhow!("<UseAlways> names {field}, which the writer cannot place"))?;
         let ranges = scan_braced_fields(&resolved, 0)?;
         let Some(tail) = ranges.get(2..) else {
@@ -3245,7 +3280,7 @@ fn native_form_attribute_save(
             ));
         }
         let resolved = data_paths
-            .resolve(field)
+            .resolve(field)?
             .ok_or_else(|| anyhow!("<Save> names {field}, which the writer cannot place"))?;
         // `{<count>,<segment>…}`, the attribute's own segment first.
         let ranges = scan_braced_fields(&resolved, 0)?;
@@ -3540,7 +3575,7 @@ fn format_native_child_item(
         // pictures, 31 to 36 the title and footer appearance, 37 the
         // shortcut. Every one was left at its default by this call site.
         let footer_data_path = match item.scalars.get("FooterDataPath").map(|value| value.trim()) {
-            Some(path) => data_paths.resolve(path).ok_or_else(|| {
+            Some(path) => data_paths.resolve(path)?.ok_or_else(|| {
                 anyhow!(
                     "<{}> totals {path}, which the writer cannot place",
                     item.tag
@@ -3694,7 +3729,7 @@ fn format_native_child_item(
         ) {
             // Native `ibcmd import` normalizes `<Button><BackColor>auto</BackColor>`
             // to the default unset colour `{3,4,{0}}`.
-            native_item_color(None, source)
+            native_item_color(None, source)?
                 .ok_or_else(|| anyhow!("button default BackColor is not measured"))?
         } else {
             native_scalar_color(item, "BackColor", source)?
@@ -3703,7 +3738,7 @@ fn format_native_child_item(
         let border_color = native_scalar_color(item, "BorderColor", source)?;
         let font = native_item_font(item, source)?;
         let data_path = match item.data_path.as_deref() {
-            Some(path) => data_paths.resolve(path).ok_or_else(|| {
+            Some(path) => data_paths.resolve(path)?.ok_or_else(|| {
                 anyhow!("<Button> binds to {path}, which the writer cannot place")
             })?,
             None => "{0}".to_string(),
@@ -3951,7 +3986,7 @@ fn native_row_picture_path(
     Ok(match item.row_picture_data_path.as_deref() {
         None => "{0}".to_string(),
         Some(path) => {
-            let resolved = data_paths.resolve(path).ok_or_else(|| {
+            let resolved = data_paths.resolve(path)?.ok_or_else(|| {
                 anyhow!(
                     "a table's <RowPictureDataPath> names {path}, which the writer cannot place"
                 )
@@ -3959,7 +3994,7 @@ fn native_row_picture_path(
             let segments = scan_braced_fields(&resolved, 0)?;
             // A reference column can leave several trailing segments.
             let table_segments = data_paths
-                .resolve(item.data_path.as_deref().unwrap_or(""))
+                .resolve(item.data_path.as_deref().unwrap_or(""))?
                 .and_then(|own| scan_braced_fields(&own, 0).ok())
                 .map_or(0, |own| own.len().saturating_sub(1));
             let first = segments.len().saturating_sub(1).min(1 + table_segments);
@@ -4000,7 +4035,7 @@ fn format_native_table_record(
     // (12 tables of ERP УХ, rt-paths.md §4.10).
     let data_path = match item.data_path.as_deref() {
         Some(path) => data_paths
-            .resolve(path)
+            .resolve(path)?
             .ok_or_else(|| anyhow!("a table binds to {path}, which the writer cannot place"))?,
         None => "{0}".to_string(),
     };
@@ -5703,17 +5738,15 @@ fn native_container_payload(
             let format = native_localized(item, "Format");
             let collapsed_title = format_form_title_value(&item.collapsed_representation_title);
             let title_data_path = match item.title_data_path.as_deref() {
-                Some(path) => data_paths.resolve(path).ok_or_else(|| {
+                Some(path) => data_paths.resolve(path)?.ok_or_else(|| {
                     anyhow!("a group titles itself from {path}, which the writer cannot place")
                 })?,
                 None => "{0}".to_string(),
             };
-            let back_color = native_item_color(item.back_color.as_deref(), source)
+            let back_color = native_item_color(item.back_color.as_deref(), source)?
                 .ok_or_else(|| anyhow!("a group names a background colour it cannot place"))?;
-            let hidden = native_item_color(item.hidden_state_title_back_color.as_deref(), source)
-                .ok_or_else(|| {
-                anyhow!("a group names a hidden-state colour it cannot place")
-            })?;
+            let hidden = native_item_color(item.hidden_state_title_back_color.as_deref(), source)?
+                .ok_or_else(|| anyhow!("a group names a hidden-state colour it cannot place"))?;
             // Payload member 26 is the id of the item the element names.
             let associated = match item.associated_table_element_id.as_deref().map(str::trim) {
                 Some("") => "-1".to_owned(),
@@ -5802,9 +5835,9 @@ fn native_container_payload(
         "Popup" => {
             let picture = native_item_picture(item, source, items_root)?;
             let command_source = native_command_source(item, items)?;
-            let back_color = native_item_color(item.back_color.as_deref(), source)
+            let back_color = native_item_color(item.back_color.as_deref(), source)?
                 .ok_or_else(|| anyhow!("a popup names a background colour it cannot place"))?;
-            let border_color = native_item_color(item.popup_border_color.as_deref(), source)
+            let border_color = native_item_color(item.popup_border_color.as_deref(), source)?
                 .ok_or_else(|| anyhow!("a popup names a border colour it cannot place"))?;
             native::format_popup_payload(&native::NativePopupPayload {
                 picture: &picture,
@@ -5822,7 +5855,7 @@ fn native_container_payload(
                 return Err(anyhow!("a column group names a picture"));
             }
             let header_picture = native_extra_picture(item, "HeaderPicture", source, items_root)?;
-            let title_back_color = native_item_color(item.title_back_color.as_deref(), source)
+            let title_back_color = native_item_color(item.title_back_color.as_deref(), source)?
                 .ok_or_else(|| anyhow!("a column group names a colour it cannot place"))?;
             let key = ibcmd_form_schema::FormColumnGroupSchema::HEADER_PATH;
             let header_data_path = if let Some(path) = item.scalars.get(key) {
@@ -5841,7 +5874,7 @@ fn native_container_payload(
                     return Err(anyhow!("unsupported ColumnGroup.{key} layout or binding"));
                 }
                 data_paths
-                    .resolve(path)
+                    .resolve(path)?
                     .filter(|v| v == &format!("{{1,{{{}}}}}", attr.id))
                     .ok_or_else(|| anyhow!("unsupported ColumnGroup.{key} chain"))?
             } else {
@@ -5863,12 +5896,12 @@ fn native_container_payload(
             let picture = native_item_picture(item, source, items_root)?;
             let format = native_localized(item, "Format");
             let title_data_path = match item.title_data_path.as_deref() {
-                Some(path) => data_paths.resolve(path).ok_or_else(|| {
+                Some(path) => data_paths.resolve(path)?.ok_or_else(|| {
                     anyhow!("a page titles itself from {path}, which the writer cannot place")
                 })?,
                 None => "{0}".to_string(),
             };
-            let back_color = native_item_color(item.back_color.as_deref(), source)
+            let back_color = native_item_color(item.back_color.as_deref(), source)?
                 .ok_or_else(|| anyhow!("a page names a background colour it cannot place"))?;
             native::format_page_payload(&native::NativePagePayload {
                 group: item.group.map(native_group_spelling),
@@ -6117,16 +6150,34 @@ const fn native_fixing_in_table_spelling(fixing: FormFixingInTable) -> &'static 
     }
 }
 
-/// A colour the way every native payload writes one, with the configuration's
-/// own style items resolved when the caller can reach them.
+// The native codecs ask for at most one custom style. Preserve its
+// resolution error separately from an unsupported literal.
+fn with_item_style(
+    source: Option<&dyn MetadataSource>,
+    encode: impl FnOnce(&mut dyn FnMut(&str) -> Option<String>) -> Option<String>,
+) -> Result<Option<String>> {
+    let mut failure = None;
+    let value = encode(&mut |name| match source?
+        .resolve_style_item_uuid(&format!("StyleItem.{name}"))
+    {
+        Ok(uuid) => Some(uuid),
+        Err(error) => {
+            failure = Some(error);
+            None
+        }
+    });
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(value),
+    }
+}
+
 pub fn native_item_color(
     value: Option<&str>,
     source: Option<&dyn MetadataSource>,
-) -> Option<String> {
-    ibcmd_form_native::format_native_color(value, |name| {
-        source?
-            .resolve_style_item_uuid(&format!("StyleItem.{name}"))
-            .ok()
+) -> Result<Option<String>> {
+    with_item_style(source, |resolve| {
+        ibcmd_form_native::format_native_color(value, resolve)
     })
 }
 
@@ -6163,11 +6214,9 @@ fn native_font_of(
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
     let empty = BTreeMap::new();
-    ibcmd_form_native::format_native_font(attributes.unwrap_or(&empty), |name| {
-        source?
-            .resolve_style_item_uuid(&format!("StyleItem.{name}"))
-            .ok()
-    })
+    with_item_style(source, |resolve| {
+        ibcmd_form_native::format_native_font(attributes.unwrap_or(&empty), resolve)
+    })?
     .ok_or_else(|| anyhow!("<{}> names a font the writer cannot place", item.tag))
 }
 
@@ -7336,7 +7385,7 @@ fn native_decoration_payload(
     if item.picture_present {
         return Err(anyhow!("<LabelDecoration> names a picture"));
     }
-    let back_color = native_item_color(item.back_color.as_deref(), source)
+    let back_color = native_item_color(item.back_color.as_deref(), source)?
         .ok_or_else(|| anyhow!("<LabelDecoration> names a background colour it cannot place"))?;
     native::format_label_decoration_payload(&native::NativeLabelDecorationPayload {
         hyperlink,
@@ -7721,7 +7770,7 @@ fn native_scalar_color(
     name: &str,
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
-    native_item_color(item.scalars.get(name).map(String::as_str), source)
+    native_item_color(item.scalars.get(name).map(String::as_str), source)?
         .ok_or_else(|| anyhow!("<{}> names a colour the writer cannot place", item.tag))
 }
 
@@ -8192,7 +8241,7 @@ fn native_inline_data_path(
         format!("{{{},{}}}", segments.len(), segments.join(","))
     } else {
         data_paths
-            .resolve(path)
+            .resolve(path)?
             .ok_or_else(|| anyhow!("{owner} names {path}, which the writer cannot place"))?
     };
     full.strip_prefix('{')
@@ -8214,10 +8263,10 @@ fn native_choice_parameter_links(
         let resolve =
             |path: &str| native_inline_data_path(path, data_paths, "a choice parameter link");
         let path = resolve(&link.data_path).or_else(|original| {
-            data_paths
-                .choice_link_member(&link.data_path)
-                .and_then(|member| resolve(&member).ok())
-                .ok_or(original)
+            match data_paths.choice_link_member(&link.data_path) {
+                Some(member) => resolve(&member),
+                None => Err(original),
+            }
         })?;
         let change = match link.value_change.as_str() {
             "Clear" => "0",
@@ -8356,7 +8405,7 @@ fn native_input_drop_list_settings(
             .filter(|member| !member.is_empty() && !member.contains('.'))
             .ok_or_else(|| anyhow!("{name} must name a member of {owner}"))?;
         let resolved = data_paths
-            .resolve(path)
+            .resolve(path)?
             .ok_or_else(|| anyhow!("<{name}> names {path}, which the writer cannot place"))?;
         let ranges = scan_braced_fields(&resolved, 0)?;
         // A field bound to a table names an additional column its attribute
@@ -9531,7 +9580,7 @@ fn format_native_form_body_with_bindings(
                     },
                 ));
             }
-            let path = data_paths.resolve(&block.table).ok_or_else(|| {
+            let path = data_paths.resolve(&block.table)?.ok_or_else(|| {
                 anyhow!(
                     "<AdditionalColumns> names the table {}, which the writer cannot place",
                     block.table
@@ -10250,6 +10299,29 @@ impl std::fmt::Display for MissingStoredDefaults {
     }
 }
 
+/// A required file was absent after external bindings were consulted.
+/// Keep the original IO cause and all intervening context for diagnostics.
+#[derive(Debug)]
+pub struct MissingFormInput;
+
+impl std::fmt::Display for MissingFormInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("missing Form input")
+    }
+}
+
+fn classify_form_input(error: anyhow::Error) -> anyhow::Error {
+    if !error.is::<MissingFormInput>()
+        && error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    {
+        error.context(MissingFormInput)
+    } else {
+        error
+    }
+}
+
 /// Compatibility for incomplete import inputs only. The caller has already
 /// checked the envelope and handler slots. Never use this for CF/row edits
 /// or to override a destination admission error.
@@ -10258,9 +10330,7 @@ pub fn permits_stored_form_import_patch(error: &anyhow::Error) -> bool {
         && (error.is::<MissingFormService>()
             || error.is::<MissingStoredDefaults>()
             || error.is::<LegacyFormRoot>()
-            || error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound))
+            || error.is::<MissingFormInput>())
 }
 
 /// Only missing services on the original compact source permit a fallback attempt.
@@ -17599,7 +17669,7 @@ fn native_command_interface_item(
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
     let attribute = match item.attribute.as_deref().map(str::trim) {
-        Some(path) => data_paths.resolve(path).ok_or_else(|| {
+        Some(path) => data_paths.resolve(path)?.ok_or_else(|| {
             anyhow!("a command interface item names {path}, which the writer cannot place")
         })?,
         None => "{0}".to_string(),
@@ -28332,7 +28402,8 @@ pub fn pack_native_form_body_blob_options(
     adopted: bool,
 ) -> Result<PackedRawDeflatedBlob> {
     if let Some(body) =
-        compile_adopted_form_if_needed(form_xml, module_text, source, items_root, adopted)?
+        compile_adopted_form_if_needed(form_xml, module_text, source, items_root, adopted)
+            .map_err(classify_form_input)?
     {
         return pack_native_compiled_form_body(&body);
     }
@@ -28359,7 +28430,8 @@ pub fn pack_native_form_body_blob_options(
         source,
         items_root,
         defaults.with_command_slots(form_xml, adopted),
-    )?;
+    )
+    .map_err(classify_form_input)?;
     let body = if modern {
         body
     } else {
@@ -28402,7 +28474,7 @@ pub fn pack_native_adopted_form_with_bindings_options(
     if writes_8_5_layout(form_xml) {
         return pack_native_adopted_part_blob(form_xml, module_text, source, items_root);
     }
-    let inherited = parse_inherited_form(inherited_xml, source)?;
+    let inherited = parse_inherited_form(inherited_xml, source).map_err(classify_form_input)?;
     // Zero XML IDs in this skeleton stand for the native anonymous identity
     // `{0}`. A normal item identity with ID zero is omitted on export.
     let anonymous_skeleton_services = edt_stage
@@ -28424,7 +28496,8 @@ pub fn pack_native_adopted_form_with_bindings_options(
         Some(&inherited),
         anonymous_skeleton_services,
         true,
-    )?
+    )
+    .map_err(classify_form_input)?
     .context("an adopted form with inherited declarations was not compiled")?;
     pack_native_compiled_form_body(&body)
 }

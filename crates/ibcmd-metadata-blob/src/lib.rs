@@ -824,29 +824,35 @@ impl<'reader> MetadataSourceWithReader<'reader> {
         {
             return found.clone();
         }
-        let built = self.read_configuration_object(key);
+        let built = self.read_configuration_object(key).ok().flatten();
         if let Ok(mut cache) = self.configuration_objects.lock() {
             cache.insert(key.to_string(), built.clone());
         }
         built
     }
 
-    fn read_configuration_object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
-        let (class, name) = key.split_once('.')?;
-        let folder = configuration_object_source_folder(class)?;
+    fn read_configuration_object(&self, key: &str) -> Result<Option<Arc<ConfigurationObject>>> {
+        let Some((class, name)) = key.split_once('.') else {
+            return Ok(None);
+        };
+        let Some(folder) = configuration_object_source_folder(class) else {
+            return Ok(None);
+        };
         let path = self.source_root.join(folder).join(format!("{name}.xml"));
         let xml = match self.read_source(&path) {
             Ok(xml) => xml,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return self.external_configuration_object(key, self.external_objects.get(key)?);
+                if let Some(uuid) = self.external_objects.get(key) {
+                    return Ok(self.external_configuration_object(key, uuid));
+                }
+                return Err(error).with_context(|| format!("missing {key} at {}", path.display()));
             }
-            Err(_) => return None,
+            Err(error) => return Err(error).with_context(|| format!("cannot read {key}")),
         };
-        let declaration = parse_configuration_object_xml(&xml).ok().flatten()?;
+        let declaration = parse_configuration_object_xml(&xml)?
+            .with_context(|| format!("invalid descriptor for {key}"))?;
         let mut local = declaration.object;
-        if local.class != class {
-            return None;
-        }
+        anyhow::ensure!(local.class == class, "wrong descriptor class for {key}");
         if let Some(base_uuid) = declaration.extended_object_uuid {
             let mut names = self.external_objects.iter().filter(|(reference, uuid)| {
                 uuid.eq_ignore_ascii_case(&base_uuid)
@@ -865,7 +871,7 @@ impl<'reader> MetadataSourceWithReader<'reader> {
                 inherit_configuration_fields(&mut local.fields, &base.fields);
             }
         }
-        Some(Arc::new(local))
+        Ok(Some(Arc::new(local)))
     }
 
     fn external_configuration_object(
@@ -1496,6 +1502,21 @@ impl MetadataSource for MetadataSourceWithReader<'_> {
 
     fn configuration_object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
         MetadataSourceWithReader::configuration_object(self, key)
+    }
+
+    fn configuration_owner(&self, key: &str) -> Result<Option<Arc<ConfigurationObject>>> {
+        if let Ok(cache) = self.configuration_objects.lock()
+            && let Some(Some(found)) = cache.get(key)
+        {
+            return Ok(Some(found.clone()));
+        }
+        // The optional lookup also caches negative probes for common
+        // attributes. A cached miss alone cannot establish NotFound.
+        let object = self.read_configuration_object(key)?;
+        if let Ok(mut cache) = self.configuration_objects.lock() {
+            cache.insert(key.to_owned(), object.clone());
+        }
+        Ok(object)
     }
 
     fn resolve_metadata_type_id(&self, reference: &str) -> Result<String> {

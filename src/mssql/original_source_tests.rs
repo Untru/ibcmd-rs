@@ -288,6 +288,158 @@ fn held_form_bindings_only_fill_absent_descriptors() -> Result<()> {
     Ok(())
 }
 
+const FIELD_DESCRIPTOR: &[u8] = br#"<MetaDataObject version="2.20"><CommonForm uuid="bbbbbbbb-0000-4000-8000-000000000001"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
+
+fn field_form(version: &str, path: &str, ty: &str, properties: &str) -> String {
+    format!(
+        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core"
+        xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="{version}">
+        <AutoCommandBar name="Bar" id="-1"/><ChildItems><InputField name="Editor" id="1">
+        <DataPath>{path}</DataPath>{properties}
+        <ContextMenu name="EditorMenu" id="2"/><ExtendedTooltip name="EditorTip" id="3"/>
+        </InputField></ChildItems><Attributes><Attribute name="Object" id="1">
+        <Type><v8:Type>{ty}</v8:Type></Type></Attribute></Attributes></Form>"#
+    )
+}
+
+fn stage_field(
+    fixture: &Fixture,
+    stored: &[u8],
+    source: Option<&MetadataSourceContext>,
+) -> Result<Vec<u8>> {
+    let metadata = fixture.0.join("CommonForms/Item.xml");
+    let descriptor = fs::read(&metadata)?;
+    let properties = parse_simple_metadata_xml_properties(&descriptor)?;
+    let rows = [(format!("{}.0", properties.uuid), stored.to_vec())].into();
+    offline_compile::with_test_rows(&fixture.0, rows, |sql| {
+        let mut rows = prepare_form_body_row(
+            sql,
+            "offline",
+            &metadata,
+            &descriptor,
+            &properties,
+            source,
+            &mssql_compile_axes_from_metadata_xml(&descriptor)?,
+            None,
+        )?;
+        Ok(rows.remove(0).blob)
+    })
+}
+
+const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 4] = [
+    (
+        "2.20",
+        "Object",
+        "xs:string",
+        "<TextColor>style:AccentInk</TextColor>",
+        "StyleItems/AccentInk.xml",
+    ),
+    (
+        "2.20",
+        "Object",
+        "xs:string",
+        r#"<Font kind="StyleItem" ref="style:AccentFace"/>"#,
+        "StyleItems/AccentFace.xml",
+    ),
+    (
+        "2.20",
+        "Object.Code",
+        "cfg:CatalogObject.Entry",
+        "",
+        "Catalogs/Entry.xml",
+    ),
+    (
+        "2.21",
+        "Object",
+        "xs:string",
+        "<Picture><xr:Ref>CommonPicture.Icon</xr:Ref><xr:LoadTransparent>true</xr:LoadTransparent></Picture>",
+        "CommonPictures/Icon.xml",
+    ),
+];
+
+#[test]
+fn missing_field_inputs_still_allow_a_stored_form_edit() -> Result<()> {
+    for (version, path, ty, property, _) in FIELD_INPUTS {
+        let fixture = Fixture::new();
+        let descriptor = std::str::from_utf8(FIELD_DESCRIPTOR)?.replace("2.20", version);
+        fixture.write("CommonForms/Item.xml", descriptor.as_bytes());
+        let original = field_form(version, "Object", "xs:string", "");
+        let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+            original.as_bytes(),
+            None,
+            None,
+            None,
+        )?;
+        let request = field_form(version, path, ty, property);
+        fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+        let module = b"\xef\xbb\xbf// edited";
+        fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
+        let held = fixture.source();
+        for source in [Some(&held), None] {
+            let row = stage_field(&fixture, &stored.blob, source)?;
+            assert_eq!(
+                crate::mssql_dump::unpack_form_body_module_text(&row).as_deref(),
+                Some(module.as_slice())
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_input_survives_the_writer_but_damage_and_unknown_members_do_not() -> Result<()> {
+    for (version, path, ty, property, file) in FIELD_INPUTS {
+        let fixture = Fixture::new();
+        let request = field_form(version, path, ty, property);
+        let items = fixture.0.join("CommonForms/Item/Ext/Form/Items");
+        let refusal = |request: &str| -> Result<anyhow::Error> {
+            let source = fixture.source();
+            ibcmd_form_writer::pack_native_form_body_blob_options(
+                request.as_bytes(),
+                None,
+                Some(&source),
+                Some(&items),
+                None,
+                false,
+            )
+            .context("writing a field")
+            .err()
+            .context("writer accepted an unresolved field")
+        };
+        let missing = refusal(&request)?;
+        assert!(
+            missing.is::<ibcmd_form_writer::MissingFormInput>(),
+            "{missing:#}"
+        );
+        assert!(
+            ibcmd_form_writer::permits_stored_form_import_patch(&missing),
+            "{missing:#}"
+        );
+        assert!(
+            format!("{missing:#}").replace('\\', "/").contains(file),
+            "{missing:#}"
+        );
+        fixture.write(file, b"<");
+        let damaged = refusal(&request)?;
+        assert!(
+            !ibcmd_form_writer::permits_stored_form_import_patch(&damaged),
+            "{damaged:#}"
+        );
+        if ty.starts_with("cfg:") {
+            fixture.write(file, br#"<MetaDataObject><Catalog uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Entry</Name></Properties></Catalog></MetaDataObject>"#);
+            let request = request.replace("Object.Code", "Object.BadMember");
+            let unknown = refusal(&request)?;
+            assert!(format!("{unknown:#}").contains("Object.BadMember"));
+            assert!(
+                !ibcmd_form_writer::permits_stored_form_import_patch(&unknown),
+                "{unknown:#}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn module_only_import_splices_the_active_row_without_repacking() -> Result<()> {
     let fixture = Fixture::new();
