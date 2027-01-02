@@ -369,6 +369,7 @@ pub struct MetadataSourceContext {
     edt_form_projection: bool,
     fresh_import_2_21: bool,
     partial_descriptors: bool,
+    previous_form_styles: Arc<BTreeSet<String>>,
     external_metadata_source: Option<Arc<MetadataSourceContext>>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
     ///
@@ -455,6 +456,7 @@ impl MetadataSourceContext {
             edt_form_projection: false,
             fresh_import_2_21: false,
             partial_descriptors: false,
+            previous_form_styles: Arc::default(),
             external_metadata_source: None,
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
@@ -683,6 +685,13 @@ impl MetadataSourceContext {
         context.style_items = Arc::new(std::sync::OnceLock::from(styles));
         context.moxel_object_refs = Arc::new(std::sync::OnceLock::from(Ok(refs)));
         Ok(context)
+    }
+
+    /// Limit the literal-style exception to one partial form rebuild.
+    pub fn with_previous_form_styles(&self, styles: BTreeSet<String>) -> Self {
+        let mut context = self.clone();
+        context.previous_form_styles = Arc::new(styles);
+        context
     }
 
     #[doc(hidden)]
@@ -1409,6 +1418,10 @@ impl MetadataSourceContext {
 impl MetadataSource for MetadataSourceContext {
     fn requires_resolved_names(&self) -> bool {
         self.partial_descriptors
+    }
+
+    fn previous_form_style(&self, name: &str) -> bool {
+        self.previous_form_styles.contains(name)
     }
 
     fn source_root(&self) -> &Path {

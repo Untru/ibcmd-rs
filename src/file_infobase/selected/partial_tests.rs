@@ -684,6 +684,70 @@ fn sparse_list_uses_published_fields_and_configuration() -> Result<()> {
 }
 
 #[test]
+fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
+    let root = fixture()?;
+    let published = compile(&root)?;
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let files = partial::export_before(&published, version)?;
+    let held = Arc::new(HeldSourceRoot::open_compiler_operation(&root)?);
+    let source = SelectedSource {
+        selection: select_native_file(held.canonical_root(), &[FORM.to_owned()], true)?,
+        held,
+        version,
+        partial: true,
+    };
+    let context = snapshot::context(
+        &source,
+        &files,
+        &BTreeSet::new(),
+        crate::platform::FormLayout::V8_3,
+    )?;
+    let layout = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/native-evidence/8.3.27.2214/dcs-form-list-settings-server-state/",
+        "seed/Catalogs/FilterProbe/Forms/ListForm/Ext/Form.xml"
+    ))
+    .replace("Catalog.FilterProbe", "Catalog.CorpusList");
+    let pack = |xml: &str, context: &crate::module_blob::MetadataSourceContext| {
+        crate::module_blob::pack_native_form_body_blob(xml.as_bytes(), None, Some(context), None)
+    };
+    let standard = layout.replace("web:Red", "style:NegativeTextColor");
+    pack(&standard, &context)?;
+    let (list, form) = standard.split_once("<ConditionalAppearance>").unwrap();
+    for (missing, xml) in [
+        (
+            "MissingList",
+            standard.replacen("NegativeTextColor", "MissingList", 1),
+        ),
+        (
+            "MissingForm",
+            format!(
+                "{list}<ConditionalAppearance>{}",
+                form.replace("NegativeTextColor", "MissingForm")
+            ),
+        ),
+        (
+            "MissingFont",
+            standard.replacen(
+                r#"xsi:type="v8ui:Color">style:NegativeTextColor</dcscor:value>"#,
+                r#"xsi:type="v8ui:Font" ref="style:MissingFont"/>"#,
+                1,
+            ),
+        ),
+    ] {
+        let error = pack(&xml, &context).unwrap_err();
+        assert!(format!("{error:#}").contains(missing), "{error:#}");
+        let prior = partial::previous_form_styles(xml.as_bytes())?;
+        pack(&xml, &context.with_previous_form_styles(prior))?;
+        let unrelated = standard.replace("Filter probe", &format!("style:{missing}"));
+        let other =
+            context.with_previous_form_styles(partial::previous_form_styles(unrelated.as_bytes())?);
+        assert!(pack(&xml, &other).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_list_reads_common_fields_from_the_same_snapshot_as_the_catalog() -> Result<()> {
     let root = fixture()?;
     let published = compile(&root)?;

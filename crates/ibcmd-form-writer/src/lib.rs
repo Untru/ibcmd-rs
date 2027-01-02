@@ -2644,8 +2644,25 @@ fn native_dynamic_list_references(
     out
 }
 
-/// The synthetic field map of every dynamic list of the form, and the ids its
-/// `<UseAlways>` stores in `ReqMapFieldId`.
+fn appearance_style(source: Option<&dyn MetadataSource>, name: &str) -> Result<Option<String>> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    match source.resolve_style_item_uuid(&format!("StyleItem.{name}")) {
+        Ok(uuid) => Ok(Some(uuid)),
+        Err(_)
+            if !source.requires_resolved_names()
+                || ibcmd_1c_vocab::style_item::by_name(name).is_some()
+                || source.previous_form_style(name) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.context(format!(
+            "cannot resolve conditional appearance style:{name}"
+        ))),
+    }
+}
+
 /// A dynamic list's whole settings bag, with the configuration lookups the
 /// re-spelling needs.
 fn native_dynamic_list_bag(
@@ -2663,11 +2680,7 @@ fn native_dynamic_list_bag(
         })?;
         source.resolve_metadata_type_id(&format!("cfg:{name}"))
     };
-    let style_item = |name: &str| -> Option<String> {
-        source?
-            .resolve_style_item_uuid(&format!("StyleItem.{name}"))
-            .ok()
-    };
+    let style_item = |name: &str| appearance_style(source, name);
     let object = |reference: &str| -> Result<String> {
         let source = source.ok_or_else(|| {
             anyhow!("a dynamic list names {reference} and no configuration is on hand")
@@ -8644,11 +8657,7 @@ fn native_conditional_appearance_settings(
             .find(['<', '"'])
             .ok_or_else(|| anyhow!("a conditional appearance style reference does not end"))?;
         let name = &after["style:".len().."style:".len() + name_len];
-        let declared = source.and_then(|source| {
-            source
-                .resolve_style_item_uuid(&format!("StyleItem.{name}"))
-                .ok()
-        });
+        let declared = appearance_style(source, name)?;
         match declared {
             Some(uuid) => {
                 out.push_str("0:");

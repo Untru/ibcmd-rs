@@ -649,7 +649,7 @@ pub(crate) struct ListConfiguration<'a> {
     /// type set when the flag says it is one.
     pub(crate) type_id: &'a dyn Fn(&str, bool) -> Result<String>,
     /// The uuid of a style item the configuration declares.
-    pub(crate) style_item: &'a dyn Fn(&str) -> Option<String>,
+    pub(crate) style_item: &'a dyn Fn(&str) -> Result<Option<String>>,
     /// The uuid of a metadata object, `Kind.Name`.
     pub(crate) object: &'a dyn Fn(&str) -> Result<String>,
 }
@@ -813,9 +813,11 @@ fn convert_block(
                     SYS_FONTS => "sys",
                     _ => return Err(anyhow!("a font reference {value} is not measured")),
                 };
-                let configured = (namespace == STYLE)
-                    .then(|| (configuration.style_item)(&local))
-                    .flatten();
+                let configured = if namespace == STYLE {
+                    (configuration.style_item)(&local)?
+                } else {
+                    None
+                };
                 let prefix = match scope_out.prefix_of(&namespace) {
                     Some(prefix) => prefix,
                     None => {
@@ -856,9 +858,12 @@ fn convert_block(
             && let Some(raw) = next_text
         {
             let value = raw.trim();
-            let configured = value
-                .strip_prefix("style:")
-                .and_then(|name| (configuration.style_item)(name));
+            let configured = match value.split_once(':') {
+                Some((prefix, name)) if scope_in.namespace_of(prefix) == Some(STYLE) => {
+                    (configuration.style_item)(name)?
+                }
+                _ => None,
+            };
             if let Some(uuid) = configured {
                 replace_next_text = Some(raw.replace(value, &format!("0:{uuid}")));
             } else if let Some((prefix, _)) = value.split_once(':')
@@ -2806,7 +2811,7 @@ mod tests {
         let native_value = native_value.trim_start().split_once('}').unwrap().0;
         let configuration = ListConfiguration {
             type_id: &|name, _| Err(anyhow!("unexpected type lookup: {name}")),
-            style_item: &|_| None,
+            style_item: &|_| Ok(None),
             object: &|name| Err(anyhow!("unexpected object lookup: {name}")),
         };
         assert_eq!(
@@ -2862,7 +2867,7 @@ mod tests {
         };
         let configuration = ListConfiguration {
             type_id: &|_, _| Err(anyhow!("unavailable type")),
-            style_item: &|_| None,
+            style_item: &|_| Ok(None),
             object: &resolve,
         };
         let form = r#"<Attribute name="List">

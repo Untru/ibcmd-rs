@@ -40,6 +40,11 @@ pub trait MetadataSource: std::fmt::Debug + Send + Sync {
         false
     }
 
+    /// A literal appearance style already exported for the form being rebuilt.
+    fn previous_form_style(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The bytes of a source file, a path under the root: shared when the
     /// source holds them in memory, else read for the caller.
     fn read_source(&self, path: &Path) -> std::io::Result<SourceBytes>;

@@ -483,7 +483,11 @@ fn plan_members(
                 delta: &mut owner_delta,
             };
             if matches!(kind.as_str(), "Form" | "CommonForm") {
-                assets.form(&owner, &xml)?;
+                assets.form(
+                    &owner,
+                    &xml,
+                    before.as_ref().context("missing published export")?,
+                )?;
             } else if kind == "Template" || common_body {
                 if common_body {
                     let suffix = crate::metadata_model::bodies_rows::body_row_suffix(&kind)

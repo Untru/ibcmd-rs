@@ -158,6 +158,34 @@ pub(super) fn check_catalog_scalars(stored: &[u8], requested: &[u8]) -> Result<(
     Ok(())
 }
 
+/// Only previously exported appearance values can establish a literal
+/// reference. Titles and filter strings can contain identical text.
+pub(super) fn previous_form_styles(previous: &[u8]) -> Result<BTreeSet<String>> {
+    use crate::metadata_model::xml::parse_element_tree;
+    let form = parse_element_tree(previous)?;
+    let mut styles = BTreeSet::new();
+    let mut stack = vec![(&form, false)];
+    while let Some((node, appearance)) = stack.pop() {
+        let appearance = appearance
+            || matches!(
+                node.name.as_str(),
+                "ConditionalAppearance" | "conditionalAppearance"
+            );
+        if appearance {
+            let value = match node.attr("type") {
+                Some("v8ui:Color") => Some(node.text.trim()),
+                Some("v8ui:Font") => node.attr("ref"),
+                _ => None,
+            };
+            if let Some(name) = value.and_then(|v| v.strip_prefix("style:")) {
+                styles.insert(name.to_owned());
+            }
+        }
+        stack.extend(node.children.iter().map(|child| (child, appearance)));
+    }
+    Ok(styles)
+}
+
 pub(super) struct Assets<'a> {
     pub source: &'a SelectedSource,
     pub context: &'a MetadataSourceContext,
@@ -186,7 +214,12 @@ impl Assets<'_> {
         Ok(())
     }
 
-    pub(super) fn form(&mut self, owner: &StoredObject, descriptor: &[u8]) -> Result<()> {
+    pub(super) fn form(
+        &mut self,
+        owner: &StoredObject,
+        descriptor: &[u8],
+        files: &Files,
+    ) -> Result<()> {
         let route = SourceAssetRegistry
             .route(&owner.kind, SourceAssetRole::FormModule)
             .context("form has no registered body role")?;
@@ -244,10 +277,15 @@ impl Assets<'_> {
         let xml =
             ibcmd_form_writer::form::load_8_5_1::form_with_descriptor_version(&xml, Some(version))?;
         let items = self.source.held.canonical_root().join(items);
+        let context = self.context.with_previous_form_styles(previous_form_styles(
+            files
+                .get(&layout)
+                .with_context(|| format!("missing published {layout}"))?,
+        )?);
         let packed = crate::module_blob::pack_native_form_body_blob(
             &xml,
             text.as_ref().map(|bytes| bytes.as_slice()),
-            Some(self.context),
+            Some(&context),
             Some(&items),
         )?;
         self.stage(key, packed.blob)
