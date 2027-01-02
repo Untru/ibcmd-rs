@@ -2271,8 +2271,10 @@ impl<'a> DataCompositionXmlWriter<'a> {
                 // standalone `Settings` documents carry the same storage
                 // spelling and the same `style:ВажнаяНадписьШрифт` export.
                 // Both positions declare `style` at their root, so the
-                // prefix is in scope wherever the value lands. Only form
-                // fonts may keep a missing target through import verification.
+                // prefix is in scope wherever the value lands. For a form
+                // font whose style was removed, native 8.3.27 and 8.5.1
+                // export the stored ref verbatim in both appearance blocks
+                // (partial-20270102.md). A different object is not a style.
                 if let Some(name) = data_composition_style_item_name(&value, self.object_refs) {
                     format!("style:{name}")
                 } else if *mode == DataCompositionDocumentMode::FormListSettingsChild
@@ -3962,7 +3964,7 @@ mod tests {
     use ibcmd_xml::parse_dcs_settings_children;
 
     #[test]
-    fn form_settings_keep_an_unnamed_font_for_import_verification() {
+    fn form_settings_export_the_stored_font_reference_after_style_removal() {
         let id = "12345678-9abc-4def-8012-3456789abcde";
         let storage = format!(
             "<Settings xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
@@ -3979,6 +3981,12 @@ mod tests {
         let empty = BTreeMap::new();
         let xml = render(&storage, &empty).expect("physical font");
         assert!(xml.contains(&format!(r#"ref="0:{id}""#)));
+        for value in [format!("0:{id}"), "0".to_owned()] {
+            let attributes = format!(r#"ref="{value}" kind="StyleItem""#);
+            let input = storage.replace(&format!(r#"ref="0:{id}""#), &attributes);
+            let xml = render(&input, &empty).expect("removed style");
+            assert!(xml.contains(&attributes));
+        }
         let named = BTreeMap::from([(id.to_owned(), "StyleItem.Caption".to_owned())]);
         let xml = render(&storage, &named).expect("named font");
         assert!(xml.contains(r#"ref="style:Caption""#));
