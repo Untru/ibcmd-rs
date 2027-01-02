@@ -1,6 +1,6 @@
 //! Exact active File CAS capture on one held read descriptor.
 use super::{
-    ActiveArchive, CasPart, Version, all_digests, read_archive, require_no_dynamic,
+    ActiveArchive, CasPart, Version, all_digests, read_archive_for, require_no_dynamic,
     require_settled_schema, selected_digest,
 };
 use crate::{mssql_dump::cas::CasHash, mssql_extensions::inventory::NativeRegistryEntry};
@@ -66,6 +66,10 @@ pub(in crate::dropin) fn settled_inventory(db: &mut FileDb) -> Result<Vec<Native
     } else {
         require_settled_with_stage(db, false, true)?;
     }
+    registry_entries(db)
+}
+
+fn registry_entries(db: &mut FileDb) -> Result<Vec<NativeRegistryEntry>> {
     let mut entries = Vec::new();
     for row in db.extension_registry_inventory_source()? {
         crate::cancel::check()?;
@@ -81,6 +85,39 @@ pub(in crate::dropin) fn settled_inventory(db: &mut FileDb) -> Result<Vec<Native
         )?);
     }
     Ok(entries)
+}
+
+pub(super) fn capture_object_export(
+    db: &mut FileDb,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<(
+    ActiveArchive,
+    crate::mssql_dump::extension::BaseIndexProvider,
+)> {
+    ensure!(
+        db.config_headers("CONFIGCASSAVE")?.is_empty(),
+        "prepared configuration or extension stage must be resolved first"
+    );
+    for row in db.config_headers("PARAMS")? {
+        require_no_dynamic(&row.file_name)?;
+    }
+    let zone = check_schemas(db, SchemaAccess::ObjectExport)?;
+    let config = if zone {
+        db.object_zone_descriptors()?
+    } else {
+        db.object_base_descriptors()?
+    }
+    .context("missing object configuration")?;
+    ensure!(
+        !config.pending,
+        "prepared configuration or extension stage must be resolved first"
+    );
+    let root = selected_digest(&registry_entries(db)?, name)?;
+    let headers = db.config_headers("CONFIGCAS")?;
+    let archive = read_file_archive_for(db, &headers, root, requested, true)?;
+    let base = crate::mssql_dump::extension::object_extension_base_provider(config)?;
+    Ok((archive, base))
 }
 
 /// Common checked source access; the writer implements the same held read
@@ -159,6 +196,45 @@ pub(in crate::dropin) fn require_schemas(
     db: &mut impl HeldFileRead,
     allow_extension: bool,
 ) -> Result<()> {
+    let access = if allow_extension {
+        SchemaAccess::WithExtension
+    } else {
+        SchemaAccess::Main
+    };
+    check_schemas(db, access).map(|_| ())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaAccess {
+    Main,
+    WithExtension,
+    ObjectExport,
+}
+
+fn require_object_schema(
+    status: i64,
+    current: &[u8],
+    created: &[u8],
+    dropped: &[u8],
+    published: Option<&[u8]>,
+) -> Result<()> {
+    use crate::restructure::storage::{EXTENDED_EMPTY_GENERATION, STATUS_IDLE};
+    ensure!(
+        status == STATUS_IDLE
+            && created == EXTENDED_EMPTY_GENERATION
+            && dropped == EXTENDED_EMPTY_GENERATION
+            && published.is_none_or(|data| data == current),
+        "unfinished or inconsistent active schema generation"
+    );
+    let schema = ibcmd_restructure::schema::DbSchema::parse_strict(current)?;
+    ensure!(
+        schema.generation().is_some() && !schema.is_empty(),
+        "missing active object schema generation"
+    );
+    Ok(())
+}
+
+fn check_schemas(db: &mut impl HeldFileRead, access: SchemaAccess) -> Result<bool> {
     let schema = db
         .table("SCHEMASTORAGE")
         .context("missing active SchemaStorage")?;
@@ -194,11 +270,19 @@ pub(in crate::dropin) fn require_schemas(
             bail!("unclassified File schema generation")
         };
         match id.as_str() {
+            "0" if !main && access == SchemaAccess::ObjectExport => {
+                require_object_schema(status.parse()?, current, created, dropped, Some(published))?;
+                main = true;
+            }
+            "1" if !extension && access == SchemaAccess::ObjectExport => {
+                require_object_schema(status.parse()?, current, created, dropped, None)?;
+                extension = true;
+            }
             "0" if !main => {
                 require_settled_schema(0, status.parse()?, current, created, dropped, published)?;
                 main = true;
             }
-            "1" if allow_extension && !extension => {
+            "1" if access == SchemaAccess::WithExtension && !extension => {
                 super::require_settled_extension_schema(
                     1,
                     status.parse()?,
@@ -218,6 +302,10 @@ pub(in crate::dropin) fn require_schemas(
         "unclassified next extension generation"
     );
     let services = db.rows("_EXTENSIONSRESTRUCT")?;
+    ensure!(
+        access != SchemaAccess::ObjectExport || !extension || !services.is_empty(),
+        "missing active extension services"
+    );
     if !services.is_empty() {
         ensure!(extension, "unclassified extension restructuring state");
         let registry = db.rows("_EXTENSIONSINFO")?;
@@ -229,6 +317,28 @@ pub(in crate::dropin) fn require_schemas(
         };
         require_register_services(&services, id.as_slice().try_into()?)?;
     }
+    Ok(extension)
+}
+
+#[test]
+fn object_export_requires_matching_serial_schema_and_both_empty_markers() -> Result<()> {
+    use crate::restructure::storage::EMPTY_GENERATION;
+    let empty = b"\xef\xbb\xbf{0,\r\n{0},0}";
+    let current = b"\xef\xbb\xbf{0,\r\n{1,\r\n{\"RefSInf83\",\"N\",83,\"\",{1,{\"PDInitialized\",0,{1,{\"L\",0,0,\"\",0}},\"\",0}},{0},{0},1,\"S\",{0},{0},\"\",0,0,{0}}},1}";
+    require_object_schema(100, current, empty, empty, Some(current))?;
+    require_object_schema(100, current, empty, empty, None)?;
+    for (status, created, dropped) in [
+        (200, empty.as_slice(), empty.as_slice()),
+        (100, current, empty),
+        (100, empty, current),
+        (100, EMPTY_GENERATION, empty),
+        (100, empty, EMPTY_GENERATION),
+    ] {
+        assert!(require_object_schema(status, current, created, dropped, None).is_err());
+    }
+    assert!(require_object_schema(100, current, empty, empty, Some(empty)).is_err());
+    assert!(require_object_schema(100, EMPTY_GENERATION, empty, empty, None).is_err());
+    assert!(require_object_schema(100, empty, empty, empty, None).is_err());
     Ok(())
 }
 
@@ -330,7 +440,17 @@ pub(in crate::dropin) fn read_file_archive(
     root: CasHash,
     requested: Option<Version>,
 ) -> Result<ActiveArchive> {
-    read_archive(root, requested, |hashes| {
+    read_file_archive_for(db, headers, root, requested, false)
+}
+
+fn read_file_archive_for(
+    db: &mut impl HeldFileRead,
+    headers: &[ibcmd_filedb::ConfigRow],
+    root: CasHash,
+    requested: Option<Version>,
+    object_export: bool,
+) -> Result<ActiveArchive> {
+    read_archive_for(root, requested, object_export, |hashes| {
         let names = hashes
             .iter()
             .map(|hash| hash.to_hex())

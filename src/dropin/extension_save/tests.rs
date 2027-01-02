@@ -86,6 +86,29 @@ fn archive_fixture(format: u32) -> ActiveArchive {
 }
 
 #[test]
+fn object_file_export_reads_the_80504_manifest_only_on_its_own_route() {
+    let (root, physical, expected) = graph(80504);
+    let fetch = |hashes: &BTreeSet<CasHash>| {
+        Ok(hashes
+            .iter()
+            .map(|&hash| (hash, physical_parts(hash, &physical[&hash])))
+            .collect())
+    };
+    let archive = read_archive_for(root, Some(Version::V2_22), true, fetch).unwrap();
+    assert_eq!(archive.rows, expected);
+    assert_eq!(archive.version, Version::V2_22);
+    assert!(read_archive(root, Some(Version::V2_22), fetch).is_err());
+    let (root, physical, _) = graph(80501);
+    let fetch = |hashes: &BTreeSet<CasHash>| {
+        Ok(hashes
+            .iter()
+            .map(|&hash| (hash, physical_parts(hash, &physical[&hash])))
+            .collect())
+    };
+    assert!(read_archive_for(root, None, true, fetch).is_err());
+}
+
+#[test]
 fn exact_shared_digest_alias_and_source_format_round_trip() {
     for (format, version) in [(80327, Version::V2_20), (80501, Version::V2_21)] {
         let archive = archive_fixture(format);

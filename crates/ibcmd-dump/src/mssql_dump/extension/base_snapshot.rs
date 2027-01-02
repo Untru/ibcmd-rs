@@ -216,16 +216,24 @@ fn base_provider(
     Ok(Arc::new(move || Some(indexes.clone())))
 }
 
+/// Applied base from the object generation captured under the CAS read lock.
+#[doc(hidden)]
+pub fn object_extension_base_provider(
+    config: ibcmd_filedb::ObjectConfiguration,
+) -> Result<BaseIndexProvider> {
+    if config.names.is_empty() {
+        return Ok(Arc::new(|| Some(ResolvedIndexes::default())));
+    }
+    base_provider(config.rows, &config.names)
+}
+
 /// Source descriptor graph from the same locked file used for registry/CAS.
 #[doc(hidden)]
 pub fn file_active_extension_base_provider(
     db: &mut ibcmd_filedb::FileDb,
 ) -> Result<BaseIndexProvider> {
     if let Some(config) = db.object_base_descriptors()? {
-        if config.names.is_empty() {
-            return Ok(Arc::new(|| Some(ResolvedIndexes::default())));
-        }
-        return base_provider(config.rows, &config.names);
+        return object_extension_base_provider(config);
     }
     file_active_base_from_headers(db.config_headers("CONFIG")?, |names| {
         Ok(db.config_rows_named("CONFIG", names)?)

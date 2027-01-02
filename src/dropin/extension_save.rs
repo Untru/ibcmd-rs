@@ -40,6 +40,9 @@ pub(crate) fn capture_file_export(
     ActiveArchive,
     crate::mssql_dump::extension::BaseIndexProvider,
 )> {
+    if db.configuration_storage()? == ibcmd_filedb::ConfigStorage::Objects {
+        return file::capture_object_export(db, name, requested);
+    }
     let archive = file::capture_on(db, name, requested)?;
     let base = crate::mssql_dump::extension::file_active_extension_base_provider(db)?;
     Ok((archive, base))
@@ -150,6 +153,15 @@ fn assemble(hash: CasHash, mut physical: Vec<CasPart>) -> Result<Vec<u8>> {
 pub(super) fn read_archive(
     root: CasHash,
     requested: Option<Version>,
+    fetch: impl FnMut(&BTreeSet<CasHash>) -> Result<BTreeMap<CasHash, Vec<CasPart>>>,
+) -> Result<ActiveArchive> {
+    read_archive_for(root, requested, false, fetch)
+}
+
+fn read_archive_for(
+    root: CasHash,
+    requested: Option<Version>,
+    object_export: bool,
     mut fetch: impl FnMut(&BTreeSet<CasHash>) -> Result<BTreeMap<CasHash, Vec<CasPart>>>,
 ) -> Result<ActiveArchive> {
     let roots = BTreeSet::from([root]);
@@ -164,9 +176,10 @@ pub(super) fn read_archive(
         !manifest.identity().configuration_id.is_nil(),
         "active CAS manifest has no configuration identity"
     );
-    let version = match manifest.identity().storage_format {
-        80327 => Version::V2_20,
-        80501 => Version::V2_21,
+    let version = match (manifest.identity().storage_format, object_export) {
+        (80327, false) => Version::V2_20,
+        (80501, false) => Version::V2_21,
+        (80504, true) => Version::V2_22,
         _ => bail!("unclassified active extension CAS storage profile"),
     };
     ensure!(
