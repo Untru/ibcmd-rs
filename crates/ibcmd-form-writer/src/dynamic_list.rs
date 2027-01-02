@@ -1681,8 +1681,20 @@ pub(crate) mod available {
                     }
                 }
             }
-            DOCUMENT if projected.contains(REFERENCE) => {
+            DOCUMENT | "DocumentJournal" if projected.contains(REFERENCE) => {
                 keys.extend([DELETION_MARK, "Date", "Posted"].map(String::from));
+            }
+            "BusinessProcess" | "Task" if projected.contains(REFERENCE) => {
+                keys.extend([DELETION_MARK, "Date"].map(String::from));
+            }
+            "AccumulationRegister" => {
+                if !matches!(
+                    scalar(&props, "RegisterType")?.as_str(),
+                    "Balance" | "Turnovers"
+                ) {
+                    return None;
+                }
+                keys.extend(["Period", "Recorder", "LineNumber"].map(String::from));
             }
             schema::REGISTER if scalar(&props, "WriteMode")? == schema::INDEPENDENT => {
                 let projected = projected
@@ -1765,6 +1777,11 @@ pub(crate) mod available {
         } else {
             let (kind, _) = reference.split_once('.')?;
             if kind == schema::REGISTER && query.has_extensions() && !decl.calculated.is_empty() {
+                return None;
+            }
+            if !matches!(kind, CATALOG | DOCUMENT | schema::REGISTER)
+                && (!decl.calculated.is_empty() || !decl.hidden.is_empty())
+            {
                 return None;
             }
             let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
@@ -1913,12 +1930,19 @@ pub(crate) mod available {
             None
         } else {
             let (kind, name) = table.split_once('.')?;
-            if !matches!(kind, CATALOG | DOCUMENT | schema::REGISTER) || !identifier(name) {
+            let supported = match kind {
+                CATALOG | DOCUMENT | schema::REGISTER => true,
+                "DocumentJournal" | "BusinessProcess" | "Task" | "AccumulationRegister" => manual,
+                _ => false,
+            };
+            if !supported || !identifier(name) {
                 return None;
             }
+            let folder =
+                ibcmd_format_schema::metadata_kind::configuration_object_source_folder(kind)?;
             let path = source
                 .source_root()
-                .join(format!("{kind}s"))
+                .join(folder)
                 .join(format!("{name}.xml"));
             Some(source.read_source(&path).ok()?)
         };

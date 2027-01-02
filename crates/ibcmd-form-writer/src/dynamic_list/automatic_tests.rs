@@ -241,6 +241,43 @@ fn hidden_keys_depend_on_the_physical_table() {
 }
 
 #[test]
+fn list_keys_follow_the_physical_source_even_under_an_alias() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let keys = |kind: &str, source: &str, member: &str| {
+        let xml = format!(
+            "<MetaDataObject><{kind}><Properties><Name>Probe</Name>\
+             <RegisterType>Balance</RegisterType></Properties></{kind}></MetaDataObject>"
+        );
+        let text = format!("ВЫБРАТЬ T.{member} КАК X, 1 КАК Z ИЗ {source}.Probe КАК T");
+        projection(
+            &parse(&text)?,
+            &format!("{kind}.Probe"),
+            &xml,
+            &Declarations::default(),
+        )
+    };
+    assert_eq!(
+        keys("DocumentJournal", "ЖурналДокументов", "Ссылка").unwrap(),
+        BTreeSet::from(["Date", "DeletionMark", "Posted", "X", "Z"].map(String::from))
+    );
+    for (kind, source) in [("BusinessProcess", "БизнесПроцесс"), ("Task", "Задача")]
+    {
+        assert_eq!(
+            keys(kind, source, "Ссылка").unwrap(),
+            BTreeSet::from(["Date", "DeletionMark", "X", "Z"].map(String::from))
+        );
+        assert!(keys(kind, source, "Дата").is_none());
+    }
+    assert_eq!(
+        keys("AccumulationRegister", "РегистрНакопления", "Регистратор").unwrap(),
+        BTreeSet::from(["LineNumber", "Period", "X", "Z"].map(String::from))
+    );
+    assert!(keys("AccountingRegister", "РегистрБухгалтерии", "Регистратор").is_none());
+}
+
+#[test]
 fn register_filter_keeps_unselected_dimensions_in_the_search() {
     use super::available::{Declarations, manual_map};
     use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
