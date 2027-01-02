@@ -182,7 +182,7 @@ impl FieldMap {
         fields: BTreeSet<String>,
         references: &[(bool, ListPath)],
     ) -> Option<Self> {
-        Self::from_search_fields(fields, references, None, &BTreeSet::new())
+        Self::from_search_fields(fields, references, None, &BTreeSet::new(), &[])
     }
 
     /// Only a fresh search with known parameter state can rank a miss.
@@ -191,12 +191,13 @@ impl FieldMap {
         references: &[(bool, ListPath)],
         parameter_group: Option<bool>,
         calculated: &BTreeSet<String>,
+        pairs: &[(&str, &str)],
     ) -> Option<Self> {
         // Calculated fields are a separate, earlier search, regardless of
         // declaration order. Both groups share the same name space.
         let mut names = BTreeSet::new();
         let mut available = BTreeMap::new();
-        for name in fields.into_iter().chain(calculated.iter().cloned()) {
+        for name in fields.iter().chain(calculated) {
             let lower = name.to_lowercase();
             if !name
                 .chars()
@@ -205,7 +206,7 @@ impl FieldMap {
             {
                 return None;
             }
-            available.insert((!calculated.contains(&name), lower), name);
+            available.insert((!calculated.contains(name), lower), name.as_str());
         }
         let mut map = Self::default();
         let mut next_id = 0;
@@ -214,7 +215,20 @@ impl FieldMap {
                 return None;
             }
             let key = path.rest.to_lowercase();
-            if path.marker {
+            // A canonical standard field owns both spellings. A literal
+            // Russian alias has no English twin. Keep the input marker as
+            // a lookup key for controls and UseAlways, not a second entry.
+            let name = if !path.marker {
+                path.rest.as_str()
+            } else if let Some((ru, en)) = pairs.iter().find(|(ru, en)| {
+                fields.contains(*en)
+                    && (path.rest.eq_ignore_ascii_case(en) || key == ru.to_lowercase())
+            }) {
+                if names.contains(&ru.to_lowercase()) {
+                    return None;
+                }
+                *en
+            } else {
                 let params = parameter_group?;
                 if path.rest == DEFAULT_PICTURE || map.id_of(&path.rest, &Some(None)).is_some() {
                     continue;
@@ -234,20 +248,40 @@ impl FieldMap {
                 map.add(&path.rest, Some(None), None);
                 map.entries.last_mut()?.id = next_id;
                 continue;
-            }
-            if pseudo_id(&path.rest).is_some() || map.id_of(&path.rest, &None).is_some() {
+            };
+            if pseudo_id(name).is_some() {
                 continue;
             }
-            let key = (!calculated.contains(&path.rest), key);
-            if available.get(&key)? != &path.rest {
-                return None;
+            let plain = (name.to_owned(), None);
+            if !map.by_key.contains_key(&plain) {
+                let key = (!calculated.contains(name), name.to_lowercase());
+                if *available.get(&key)? != name {
+                    return None;
+                }
+                next_id += available.range::<(bool, String), _>(..=&key).count();
+                available.remove(&key);
+                map.add(name, None, None);
+                map.entries.last_mut()?.id = next_id;
             }
-            next_id += available.range::<(bool, String), _>(..=&key).count();
-            available.remove(&key);
-            map.add(&path.rest, None, None);
-            map.entries.last_mut()?.id = next_id;
+            if path.marker {
+                let index = *map.by_key.get(&plain)?;
+                map.by_key.insert((path.rest.clone(), Some(None)), index);
+            }
         }
         Some(map)
+    }
+
+    pub(crate) fn marked_ids(&self) -> BTreeMap<(String, Option<String>), String> {
+        self.by_key
+            .iter()
+            .filter_map(|((name, variant), index)| {
+                let twin = variant.as_ref()?;
+                Some((
+                    (name.clone(), twin.clone()),
+                    self.entries[*index].id.to_string(),
+                ))
+            })
+            .collect()
     }
 
     fn add(&mut self, name: &str, variant: Variant, secondary: Option<String>) -> usize {
@@ -1792,7 +1826,11 @@ pub(crate) mod available {
             query.parameter_group()
         };
         let fields = projection(query, table, xml, decl)?;
-        FieldMap::from_search_fields(fields, references, group, &decl.calculated)
+        let pairs = table
+            .split_once('.')
+            .and_then(|(kind, _)| form_dynamic_list_std_attribute_pairs(kind))
+            .unwrap_or_default();
+        FieldMap::from_search_fields(fields, references, group, &decl.calculated, pairs)
     }
 
     pub(crate) fn map(
@@ -1839,7 +1877,8 @@ pub(crate) mod available {
         let (kind, name) = table.split_once('.')?;
         let mut fields = table_fields_for_search(xml, kind, name, decl.calculated.is_empty())?;
         extend_common_fields(source, &table, &mut fields)?;
-        FieldMap::from_search_fields(fields, references, Some(false), &decl.calculated)
+        let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
+        FieldMap::from_search_fields(fields, references, Some(false), &decl.calculated, pairs)
     }
 }
 

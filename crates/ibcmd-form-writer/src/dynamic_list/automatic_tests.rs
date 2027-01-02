@@ -218,6 +218,65 @@ fn hidden_keys_depend_on_the_physical_table() {
 }
 
 #[test]
+fn marked_standard_names_resolve_only_when_the_canonical_field_is_available() {
+    use super::available::{Declarations, manual_map};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let xml = "<MetaDataObject><Catalog><Properties><Name>Probe</Name>\
+               <Hierarchical>false</Hierarchical><Owners/></Properties></Catalog></MetaDataObject>";
+    let search = |extra: &str, names: &[&str]| {
+        let query = parse(&format!(
+            "ВЫБРАТЬ T.Ссылка КАК X, 1 КАК Z{extra} ИЗ Справочник.Probe КАК T"
+        ))?;
+        let paths = names
+            .iter()
+            .map(|name| (true, parse_list_path(name, "Rows", &[]).unwrap()))
+            .collect::<Vec<_>>();
+        let map = manual_map(
+            &query,
+            "Catalog.Probe",
+            xml,
+            &Declarations::default(),
+            false,
+            &paths,
+        )?;
+        let ids = paths
+            .iter()
+            .map(|(_, path)| map.required_id(path).unwrap())
+            .collect::<Vec<_>>();
+        Some((map, ids))
+    };
+    for marker in ["~Rows.Код", "~Rows.Code"] {
+        let (map, ids) = search(", T.Код", &[marker, "Rows.Z"]).unwrap();
+        assert_eq!(ids, ["1", "4"]);
+        assert_eq!(map.entries[0].name, "Code");
+        assert_eq!(map.entries[0].variant, None);
+        assert_eq!(search("", &[marker, "Rows.Z"]).unwrap().1, ["4", "7"]);
+        assert_eq!(
+            search(", T.Код", &["Rows.Z", marker]).unwrap().1,
+            ["4", "5"]
+        );
+    }
+    let names = ["~Rows.код", "~Rows.Code", "Rows.Code", "Rows.Z"];
+    let (map, ids) = search(", T.Код", &names).unwrap();
+    assert_eq!(ids, ["1", "1", "1", "4"]);
+    assert_eq!(map.entries.len(), 2);
+    let marked = map.marked_ids();
+    assert_eq!(marked[&("код".to_owned(), None)], "1");
+    assert_eq!(marked[&("Code".to_owned(), None)], "1");
+    assert_eq!(
+        search("", &["~Rows.ПометкаУдаления", "Rows.Z"]).unwrap().1,
+        ["1", "3"]
+    );
+    assert_eq!(
+        search(", T.Код КАК Код", &["~Rows.Code", "Rows.Z"])
+            .unwrap()
+            .1,
+        ["5", "8"]
+    );
+}
+
+#[test]
 fn marked_misses_revisit_unbound_names_but_reuse_their_own_ids() {
     let fields =
         BTreeSet::from(["DeletionMark", "Код", "Наименование", "Ссылка"].map(String::from));
@@ -233,9 +292,14 @@ fn marked_misses_revisit_unbound_names_but_reuse_their_own_ids() {
     .map(path);
     assert!(FieldMap::from_query_fields(fields.clone(), &paths).is_none());
     for (params, expected) in [(false, [5, 10, 12, 16]), (true, [6, 12, 14, 19])] {
-        let map =
-            FieldMap::from_search_fields(fields.clone(), &paths, Some(params), &BTreeSet::new())
-                .unwrap();
+        let map = FieldMap::from_search_fields(
+            fields.clone(),
+            &paths,
+            Some(params),
+            &BTreeSet::new(),
+            &[],
+        )
+        .unwrap();
         let ids = map.entries.iter().map(|e| e.id).collect::<Vec<_>>();
         assert_eq!(ids, expected);
         assert_eq!(map.required_id(&paths[5].1), Some(expected[0].to_string()));
@@ -255,7 +319,8 @@ fn marked_misses_revisit_unbound_names_but_reuse_their_own_ids() {
                 fields.clone(),
                 &[path(bad)],
                 Some(false),
-                &BTreeSet::new()
+                &BTreeSet::new(),
+                &[]
             )
             .is_none()
         );
@@ -352,8 +417,9 @@ fn calculated_fields_are_searched_before_physical_fields_in_both_orders() {
                 parse_list_path(&format!("Rows.{n}"), "Rows", &[]).unwrap(),
             )
         });
-        let search =
-            |fields| FieldMap::from_search_fields(fields, &paths, Some(false), &decl.calculated);
+        let search = |fields| {
+            FieldMap::from_search_fields(fields, &paths, Some(false), &decl.calculated, &[])
+        };
         let map = search(BTreeSet::from(ordinary.map(String::from))).unwrap();
         assert_eq!(
             map.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
@@ -390,6 +456,7 @@ fn a_section_star_contributes_one_outer_name() {
         &paths,
         Some(false),
         &BTreeSet::new(),
+        &[],
     )
     .unwrap();
     assert_eq!(

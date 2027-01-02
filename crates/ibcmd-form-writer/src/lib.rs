@@ -2477,15 +2477,10 @@ fn native_data_path_form(
         let mut dynamic_fields = BTreeMap::new();
         let mut dynamic_marked = BTreeMap::new();
         if let Some((map, _)) = dynamic_lists.get(&attribute.name) {
+            dynamic_marked = map.marked_ids();
             for entry in &map.entries {
-                match &entry.variant {
-                    None => {
-                        dynamic_fields.insert(entry.name.clone(), entry.id.to_string());
-                    }
-                    Some(twin) => {
-                        dynamic_marked
-                            .insert((entry.name.clone(), twin.clone()), entry.id.to_string());
-                    }
+                if entry.variant.is_none() {
+                    dynamic_fields.insert(entry.name.clone(), entry.id.to_string());
                 }
             }
         }
