@@ -377,12 +377,14 @@ fn plan_members(
         })
         .collect::<Result<Vec<_>>>()?;
     let owners = stored.resolve(&owner_names)?;
+    let infer_templates = partial && platform.display() == partial::TEMPLATE_RELEASE;
     let active_version = if let Some((shape, configuration)) = storage
-        && let Some(form) = owners
-            .iter()
-            .find(|owner| matches!(owner.kind.as_str(), "Form" | "CommonForm"))
-    {
-        let profile = partial::check_form_layout(&form.kind, platform, shape, source.version)?;
+        && let Some(asset) = owners.iter().find(|owner| {
+            matches!(owner.kind.as_str(), "Form" | "CommonForm")
+                || (infer_templates
+                    && matches!(owner.kind.as_str(), "Template" | COMMON_TEMPLATE_KIND))
+        }) {
+        let profile = partial::check_form_layout(&asset.kind, platform, shape, source.version)?;
         // Native V68 and V76 may omit all three stamps until the first
         // partial import. V79 lists all three, including nil placeholders.
         let stamps = ["root", "version", "versions"]
@@ -391,7 +393,8 @@ fn plan_members(
             .count();
         ensure!(
             stamps == 3 || (stamps == 0 && !shape.1),
-            "inconsistent partial form service stamps for stored shape {shape:?}"
+            "inconsistent partial {} service stamps for stored shape {shape:?}",
+            asset.kind
         );
         let facts =
             crate::metadata_model::root::export::configuration_service_facts(configuration)?;
@@ -584,6 +587,7 @@ fn plan_members(
                 );
             let profile = match platform.native_profile() {
                 _ if file_1150 => BootstrapProfile::Platform85,
+                None if infer_templates => BootstrapProfile::Platform83,
                 Some(MssqlNativePlatformProfile::Platform8_3_27_2214) => {
                     BootstrapProfile::Platform83
                 }

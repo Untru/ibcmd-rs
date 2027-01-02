@@ -410,6 +410,7 @@ fn selected_template_is_typed_by_the_retained_child() -> Result<()> {
     let key = format!("{id}.0");
     let rows = partial(&root, &[body], &before)?;
     assert_eq!(rows.len(), 5);
+    check_inferred_template(&root, body, &before, &rows)?;
     assert_eq!(rows[id], *before[id]);
     assert_eq!(
         crate::module_blob::inflate_raw(&rows[&key])?,
@@ -1546,11 +1547,86 @@ fn sparse_report_form_initializes_the_same_hidden_state_as_a_complete_tree() -> 
 
 const SCHEMA: &str = "Reports/FilterProbeReport/Templates/MainSchema/Ext/Template.xml";
 
+fn check_inferred_template(
+    root: &Path,
+    body: &str,
+    before: &Rows,
+    expected: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let inferred = plan_file_import(root, &[body], before, None)?;
+    assert_eq!(inferred.rows.len(), 5);
+    for row in inferred.rows {
+        if row.file_name != "versions" {
+            assert_eq!(row.binary, expected[&row.file_name]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inferred_template_layout_checks_the_stored_service_records() -> Result<()> {
+    let root = fixture()?;
+    let mut before = compile(&root)?;
+    edit(&root, SCHEMA, "web:Red", "web:Blue")?;
+    let expected = partial(&root, &[SCHEMA], &before)?;
+    check_inferred_template(&root, SCHEMA, &before, &expected)?;
+    before.insert(
+        "version".into(),
+        Arc::new(crate::module_blob::deflate_raw(b"{{217,0,{80327,0}}}")?),
+    );
+    let error = plan_file_import(&root, &[SCHEMA], &before, None)
+        .err()
+        .context("accepted a mismatched template storage format")?;
+    assert!(error.to_string().contains("version format"), "{error:#}");
+    Ok(())
+}
+
+const SHARED_TEMPLATE: &str = "CommonTemplates/Shared.xml";
+const SHARED_ID: &str = "80366ff3-9f21-40c0-baca-ae1fb560bef0";
+
+fn add_common_template(root: &Path, kind: &str) -> Result<()> {
+    let sample =
+        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
+    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
+    edit(
+        root,
+        "Configuration.xml",
+        "</ChildObjects>",
+        "<CommonTemplate>Shared</CommonTemplate></ChildObjects>",
+    )?;
+    fs::create_dir_all(root.join("CommonTemplates/Shared/Ext"))?;
+    fs::write(
+        root.join(SHARED_TEMPLATE),
+        sample
+            .replace(&old, SHARED_ID)
+            .replace("MainSchema", "Shared")
+            .replace("DataCompositionSchema", kind)
+            .replace("<Template ", "<CommonTemplate ")
+            .replace("</Template>", "</CommonTemplate>"),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn inferred_common_text_template_keeps_the_scalar_reimport_contract() -> Result<()> {
+    let root = fixture()?;
+    add_common_template(&root, "TextDocument")?;
+    let body = "CommonTemplates/Shared/Ext/Template.txt";
+    fs::write(root.join(body), "\u{feff}before\r\n")?;
+    let before = compile(&root)?;
+    let unchanged = plan_file_import(&root, &[body], &before, None)?;
+    assert!(unchanged.rows.is_empty());
+    edit(&root, body, "before", "after")?;
+    let expected = partial(&root, &[body], &before)?;
+    check_inferred_template(&root, body, &before, &expected)
+}
+
 #[test]
 fn partial_templates_require_measured_kind_target_and_stored_shape() -> Result<()> {
     use crate::compiler::bodies::template::TemplateKind::*;
     use crate::metadata_model::root::ConfigurationShape::{V68, V76};
     for (build, shape) in [
+        ("8.3.27", (V68, false)),
         ("8.3.27.2214", (V68, false)),
         ("8.5.1.1621", (V68, false)),
         ("8.5.1.1621", (V76, false)),
@@ -1576,6 +1652,14 @@ fn partial_templates_require_measured_kind_target_and_stored_shape() -> Result<(
         let error =
             partial::template_layout(AddIn, target, shape, target.xml_version()).unwrap_err();
         assert!(error.to_string().contains("AddIn"));
+    }
+    let release = crate::platform::for_xml_version(InfobaseConfigSourceVersion::V2_20)?;
+    for (shape, dialect) in [
+        ((V76, false), InfobaseConfigSourceVersion::V2_20),
+        ((V76, true), InfobaseConfigSourceVersion::V2_20),
+        ((V68, false), InfobaseConfigSourceVersion::V2_21),
+    ] {
+        assert!(partial::template_layout(TextDocument, release, shape, dialect).is_err());
     }
     let target = crate::platform::parse("8.5.1.1621")?;
     let error = partial::template_layout(
@@ -1650,34 +1734,18 @@ fn graphical_template_uses_the_target_layout_despite_a_stale_configuration() -> 
 #[test]
 fn partial_common_schema_rebuilds_the_stored_role_on_both_85_targets() -> Result<()> {
     let root = fixture()?;
-    let descriptor = "CommonTemplates/Shared.xml";
+    add_common_template(&root, "DataCompositionSchema")?;
     let body = "CommonTemplates/Shared/Ext/Template.xml";
-    let id = "80366ff3-9f21-40c0-baca-ae1fb560bef0";
-    let sample =
-        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
-    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
-    edit(
-        &root,
-        "Configuration.xml",
-        "</ChildObjects>",
-        "<CommonTemplate>Shared</CommonTemplate></ChildObjects>",
-    )?;
-    fs::create_dir_all(root.join(body).parent().unwrap())?;
-    fs::write(
-        root.join(descriptor),
-        sample
-            .replace(&old, id)
-            .replace("MainSchema", "Shared")
-            .replace("<Template ", "<CommonTemplate ")
-            .replace("</Template>", "</CommonTemplate>"),
-    )?;
     fs::copy(root.join(SCHEMA), root.join(body))?;
     let before = compile(&root)?;
-    let key = format!("{id}.0");
+    edit(&root, body, "web:Red", "web:Blue")?;
+    let expected = partial(&root, &[body], &before)?;
+    check_inferred_template(&root, body, &before, &expected)?;
+    let key = format!("{SHARED_ID}.0");
     for build in ["8.5.1.1621", "8.5.4.2145"] {
         let target = crate::platform::parse(build)?;
         let files = partial::export_before(&before, target.xml_version())?;
-        for path in [descriptor, body] {
+        for path in [SHARED_TEMPLATE, body] {
             fs::write(root.join(path), files[path].as_slice())?;
         }
         edit(&root, body, "web:Red", "web:Blue")?;

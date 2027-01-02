@@ -7,8 +7,12 @@ use crate::stored_objects::StoredObject;
 
 pub(super) type StoredShape = (crate::metadata_model::root::ConfigurationShape, bool);
 
+/// Only the 2.20 template writer is enabled without an exact build.
+pub(super) const TEMPLATE_RELEASE: &str = "8.3.27";
+
 /// The registry exposes a release only when all its builds agree on the
-/// form layout. A carried V68 needs a measured target for the upgrade.
+/// form layout, which also controls template colours and fonts.
+/// A carried V68 needs a measured target for the upgrade.
 pub(super) fn check_form_layout(
     kind: &str,
     platform: crate::platform::PlatformSpec,
@@ -60,7 +64,7 @@ pub(super) fn template_layout(
     );
     let measured = matches!(
         (platform.display(), shape),
-        ("8.3.27.2214", (V68, false))
+        (TEMPLATE_RELEASE | "8.3.27.2214", (V68, false))
             | ("8.5.1.1621", (V68 | V76, false))
             | ("8.5.4.2145", (V68, false) | (V76, true))
     );
@@ -81,7 +85,7 @@ pub(super) fn existing_scalar_route(
         TemplateKind::TextDocument | TemplateKind::BinaryData
     ) && matches!(
         platform.display(),
-        "8.3.27.2214" | "8.5.1.1150" | "8.5.1.1529"
+        TEMPLATE_RELEASE | "8.3.27.2214" | "8.5.1.1150" | "8.5.1.1529"
     ))
 }
 
