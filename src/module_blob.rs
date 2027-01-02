@@ -4758,27 +4758,41 @@ mod root_read_only_tests {
                     &parsed.layout[fields[16].clone()],
                     if value { "1" } else { "0" }
                 );
-                let flipped_xml = xml.replace(&format!(">{value}<"), &format!(">{}<", !value));
-                let patched =
-                    pack_form_body_blob_from_form_xml(&packed.blob, flipped_xml.as_bytes(), None)?;
-                let patched = parse_form_body_blob(&patched.blob)?;
-                let patched_fields = scan_braced_fields(&patched.layout, 0)?;
-                assert_eq!(
-                    &patched.layout[patched_fields[16].clone()],
-                    if value { "0" } else { "1" }
-                );
-                // A patch that does not name ReadOnly keeps the original flag.
-                let absent = format!(
-                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}"><AutoCommandBar name="FormCommandBar" id="-1"/></Form>"#
-                );
-                let unchanged =
-                    pack_form_body_blob_from_form_xml(&packed.blob, absent.as_bytes(), None)?;
-                let unchanged = parse_form_body_blob(&unchanged.blob)?;
-                let unchanged_fields = scan_braced_fields(&unchanged.layout, 0)?;
-                assert_eq!(
-                    &unchanged.layout[unchanged_fields[16].clone()],
-                    if value { "1" } else { "0" }
-                );
+                let render = |blob: &[u8]| -> anyhow::Result<Vec<u8>> {
+                    let strict =
+                        crate::mssql_dump::extract_form_body_xml_strict(blob, &Default::default())
+                            .ok_or_else(|| anyhow::anyhow!("cannot export ReadOnly"))?;
+                    Ok(strict
+                        .replace(r#"version="2.20""#, &format!(r#"version="{dialect}""#))
+                        .into_bytes())
+                };
+                for replacement in [Some(!value), None] {
+                    let property = replacement
+                        .map(|v| format!("<ReadOnly>{v}</ReadOnly>"))
+                        .unwrap_or_default();
+                    let target = xml.replace(&format!("<ReadOnly>{value}</ReadOnly>"), &property);
+                    let expected = pack_native_form_body_blob(target.as_bytes(), None, None, None)?;
+                    let request = render(&expected.blob)?;
+                    let rebuilt = ibcmd_form_writer::replace_form_body(
+                        &packed.blob,
+                        &request,
+                        ibcmd_form_writer::FormModule::Keep,
+                        None,
+                        None,
+                        false,
+                        render,
+                    )?;
+                    let actual = parse_form_body_blob(&rebuilt.blob)?;
+                    let members = scan_braced_fields(&actual.layout, 0)?;
+                    assert_eq!(
+                        &actual.layout[members[16].clone()],
+                        if replacement.unwrap_or(false) {
+                            "1"
+                        } else {
+                            "0"
+                        }
+                    );
+                }
             }
         }
         let invalid = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ReadOnly>maybe</ReadOnly></Form>"#;
