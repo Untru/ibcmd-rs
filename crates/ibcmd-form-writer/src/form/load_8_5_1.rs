@@ -2008,6 +2008,9 @@ pub fn up_convert_form_body_8_5_1(body: &str, facts: &FormLoadFactsV8_5_1) -> Re
 ///   documents that declare the style namespace.
 fn up_convert_leaves(node: &mut Node) {
     match node {
+        // A list's Appearance is a separate document. Native 8.5 keeps
+        // its original namespaces and grouped base64 line endings.
+        Node::List(members) if grouped_list_appearance(members) => {}
         Node::List(members) => {
             for member in members.iter_mut() {
                 up_convert_leaves(member);
@@ -2766,6 +2769,21 @@ mod tests {
             }
         }
         assert_eq!((checked, aliases), (33, 2));
+    }
+
+    #[test]
+    fn list_appearance_keeps_its_own_namespaces_in_8_5() {
+        let xml = br#"<?xml version="1.0"?><ConditionalAppearance xmlns:style="http://v8.1c.ru/8.1/data/ui/style"/>"#;
+        let kind = ibcmd_format_schema::form_commands::DYNAMIC_LIST_KIND_APPEARANCE_UUID;
+        let token = ibcmd_1c_text::asset_base64_token(xml);
+        let mut node = parse_raw(&format!("{{\"#\",{kind},{token}}}")).unwrap();
+        let original = node.clone();
+        up_convert_leaves(&mut node);
+        assert_eq!(node, original);
+        let mut other = parse_raw(&format!("{{{token}}}")).unwrap();
+        let original = other.clone();
+        up_convert_leaves(&mut other);
+        assert_ne!(other, original);
     }
 
     #[test]
