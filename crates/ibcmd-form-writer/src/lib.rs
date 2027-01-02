@@ -8543,8 +8543,8 @@ fn appearance_fields(subtree: &str, include_values: bool) -> Result<Vec<String>>
     Ok(fields)
 }
 
-/// A metadata field binds its UUID. A section column also stores its
-/// parent path, whereas a direct object attribute has no table parent.
+/// A metadata field binds its UUID. Section columns and record-set
+/// fields also store their parent paths.
 fn object_appearance_binding(
     objects: Option<&dyn ConfigurationObjects>,
     ty: &str,
@@ -8557,14 +8557,11 @@ fn object_appearance_binding(
     };
 
     let owner = ibcmd_schema::parse_generated_metadata_owner(ty)?;
-    if owner.role() != Role::Object
-        || !matches!(
-            owner.family(),
-            Family::Document | Family::Catalog | Family::DataProcessor
-        )
-    {
-        return None;
-    }
+    let register = match (owner.family(), owner.role()) {
+        (Family::Document | Family::Catalog | Family::DataProcessor, Role::Object) => false,
+        (Family::InformationRegister, Role::RecordSet | Role::RecordManager) => true,
+        _ => return None,
+    };
     let object = objects?.object(&owner.owner_reference())?;
     let id = &attribute.id;
     let (name, child) = rest.split_once('.').unwrap_or((rest, ""));
@@ -8575,6 +8572,17 @@ fn object_appearance_binding(
         return None;
     }
     let segment = format!("{{0,{}}}", field.uuid);
+    if register {
+        if !child.is_empty() || !ibcmd_form_schema::appearance::register_field(&field.tag) {
+            return None;
+        }
+        let parent = if owner.role() == Role::RecordSet {
+            format!("{{1,{{{id}}}}}")
+        } else {
+            "{0}".to_owned()
+        };
+        return Some(format!("{{2,{{{id}}},{segment}}},{parent}"));
+    }
     if child.is_empty() {
         return (field.tag == ATTRIBUTE).then(|| format!("{{2,{{{id}}},{segment}}},{{0}}"));
     }
@@ -29563,6 +29571,55 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn appearance_repeats_the_register_parent_only_for_record_sets() {
+        use ibcmd_form_native::{ConfigurationField, ConfigurationObject, ConfigurationObjects};
+        use std::sync::Arc;
+
+        struct Source;
+        impl ConfigurationObjects for Source {
+            fn object(&self, key: &str) -> Option<Arc<ConfigurationObject>> {
+                let mut register = ConfigurationObject::default();
+                for (name, tag) in [
+                    ("Unit", "Dimension"),
+                    ("Price", "Resource"),
+                    ("Note", "Attribute"),
+                ] {
+                    register.fields.insert(
+                        name.to_string(),
+                        vec![ConfigurationField {
+                            uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+                            tag: tag.to_string(),
+                            ..Default::default()
+                        }],
+                    );
+                }
+                (key == "InformationRegister.Rates").then(|| Arc::new(register))
+            }
+        }
+        let xml = format!(
+            "{FORM_XML_HEAD}<Attributes><Attribute name='Rows' id='4'/></Attributes></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes()).unwrap();
+        let bind = |ty, path| {
+            super::object_appearance_binding(Some(&Source), ty, &properties.attributes[0], path)
+        };
+        let set = "cfg:InformationRegisterRecordSet.Rates";
+        let manager = "cfg:InformationRegisterRecordManager.Rates";
+        assert_eq!(
+            bind(set, "Unit").as_deref(),
+            Some("{2,{4},{0,11111111-2222-3333-4444-555555555555}},{1,{4}}")
+        );
+        assert_eq!(
+            bind(manager, "Price").as_deref(),
+            Some("{2,{4},{0,11111111-2222-3333-4444-555555555555}},{0}")
+        );
+        for path in ["Period", "Price.Code", "Note"] {
+            assert_eq!(bind(set, path), None);
+        }
+        assert_eq!(bind("cfg:InformationRegisterRecordKey.Rates", "Unit"), None);
     }
 
     #[test]

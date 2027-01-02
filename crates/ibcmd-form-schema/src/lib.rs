@@ -78,6 +78,10 @@ pub mod appearance {
     pub const FIELD: &[u8] = b"dcscor:Field";
     pub const VALUE: &[u8] = b"dcsset:value";
 
+    pub fn register_field(tag: &str) -> bool {
+        matches!(tag, "Dimension" | "Resource")
+    }
+
     pub fn filter_operand(name: &[u8]) -> bool {
         matches!(name, b"dcsset:left" | b"dcsset:right")
     }
