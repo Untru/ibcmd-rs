@@ -721,7 +721,14 @@ impl<'reader> MetadataSourceWithReader<'reader> {
             return source
                 .read_original_path(path)
                 .map(SourceBytes::Shared)
-                .map_err(|error| std::io::Error::other(error.to_string()));
+                .map_err(|error| {
+                    let kind = if is_not_found(&error) {
+                        std::io::ErrorKind::NotFound
+                    } else {
+                        std::io::ErrorKind::Other
+                    };
+                    std::io::Error::new(kind, error.to_string())
+                });
         }
         match self.preloaded.0.get(path) {
             Some(bytes) => Ok(SourceBytes::Shared(bytes.clone())),
@@ -942,17 +949,14 @@ impl<'reader> MetadataSourceWithReader<'reader> {
             .join(format!("{name}.xml"));
         // Preserve the reason a common picture could not be read so that
         // a caller can distinguish an absent picture from a damaged tree.
-        let xml = match &self.original_source {
-            Some(source) => source.read_original_path(&path).map(SourceBytes::Shared),
-            None => match self.read_source(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(id) = self.external_objects.get(reference.trim()) {
-                        return Ok(id.clone());
-                    }
-                    Err(anyhow::Error::from(error))
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_objects.get(reference.trim()) {
+                    return Ok(id.clone());
                 }
-                other => other.map_err(anyhow::Error::from),
-            },
+                Err(error)
+            }
+            other => other,
         }
         .with_context(|| format!("failed to read CommonPicture XML {}", path.display()))?;
         let properties = parse_simple_metadata_xml_properties(&xml)?;

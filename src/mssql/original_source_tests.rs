@@ -148,16 +148,17 @@ fn a_context_on_a_held_tree_answers_with_the_trees_own_bytes_and_errors() {
         &held.read_original_path(&path).unwrap()
     ));
 
-    for missing in [
-        fixture.0.join("late.bsl"),
-        std::env::temp_dir().join("elsewhere.bsl"),
+    use std::io::ErrorKind;
+    for (missing, kind) in [
+        (fixture.0.join("late.bsl"), ErrorKind::NotFound),
+        (std::env::temp_dir().join("elsewhere.bsl"), ErrorKind::Other),
     ] {
         let expected = held.read_original_path(&missing).unwrap_err();
         let error = match source.read_source(&missing) {
             Err(error) => error,
             Ok(_) => panic!("{} is not in the held tree", missing.display()),
         };
-        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(error.kind(), kind);
         assert_eq!(error.to_string(), expected.to_string());
     }
 
@@ -168,4 +169,87 @@ fn a_context_on_a_held_tree_answers_with_the_trees_own_bytes_and_errors() {
     assert_eq!(error.downcast_ref::<SourceChangeError>(), Some(&expected));
     assert_eq!(error.chain().count(), 1);
     assert_eq!(format!("{error:#}"), expected.to_string());
+}
+
+#[test]
+fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes() -> Result<()> {
+    let fixture = Fixture::new();
+    let role = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let mut additions = String::new();
+    for (id, kind, mode) in [
+        (5, "SearchString", "SearchStringRepresentation"),
+        (8, "ViewStatus", "ViewStatusRepresentation"),
+        (11, "SearchControl", "SearchControl"),
+    ] {
+        additions.push_str(&format!(
+            r#"<{kind}Addition name="Grid{kind}" id="{id}">
+            <AdditionSource><Item>Grid</Item><Type>{mode}</Type></AdditionSource>
+            <ContextMenu name="Grid{kind}ContextMenu" id="{}"/>
+            <ExtendedTooltip name="Grid{kind}ExtendedTooltip" id="{}"/>
+            </{kind}Addition>"#,
+            id + 1,
+            id + 2
+        ));
+    }
+    let form = |name: &str, services: bool| {
+        let bar = if services {
+            r#"<AutoCommandBar name="Bar" id="-1"/>"#
+        } else {
+            ""
+        };
+        let children = if services {
+            format!(
+                r#"<ContextMenu name="Menu" id="2"/><AutoCommandBar name="Actions" id="3"/>
+            <ExtendedTooltip name="Tip" id="4"/>{additions}"#
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+            {bar}<ChildItems><Table name="Grid" id="1">
+            <UserVisible><xr:Common>true</xr:Common><xr:Value name="{name}">false</xr:Value></UserVisible>
+            {children}</Table></ChildItems></Form>"#
+        )
+    };
+    let xml = form(role, true);
+    let named = form("Role.Missing", true);
+    fixture.write("CommonForms/Item/Ext/Form.xml", named.as_bytes());
+    let mut source = fixture.source();
+    let pack = |xml: &str, context: Option<&dyn MetadataSource>| {
+        ibcmd_form_writer::pack_native_form_body_blob_through(xml.as_bytes(), None, context, None)
+    };
+    let original = pack(&xml, None)?;
+    let patch = |xml: &str| {
+        pack_form_body_blob_from_form_xml_with_source_and_assets(
+            &original.blob,
+            xml.as_bytes(),
+            None,
+            Some(&source),
+            None,
+        )
+    };
+    assert!(pack(&named, Some(&source)).is_err());
+    let partial = form("Role.Missing", false);
+    assert_eq!(patch(&partial)?.blob, original.blob);
+    let changed = named.replace(">false<", ">true<");
+    let error = patch(&partial.replace(">false<", ">true<"))
+        .err()
+        .context("changed an unresolved role")?;
+    assert!(format!("{error:#}").contains("Role.Missing"));
+    source.set_external_references(
+        Default::default(),
+        [
+            ("Role.Missing".into(), role.into()),
+            ("CommonPicture.Icon".into(), role.into()),
+        ]
+        .into(),
+    );
+    assert_eq!(
+        source.resolve_common_picture_uuid("CommonPicture.Icon")?,
+        role
+    );
+    assert_eq!(pack(&named, Some(&source))?.blob, original.blob);
+    assert_ne!(pack(&changed, Some(&source))?.blob, original.blob);
+    Ok(())
 }
