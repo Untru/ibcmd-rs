@@ -55,6 +55,10 @@ pub(super) fn later_event_code(primary: u8, flag: &str, has_later: bool) -> Opti
 /// handler (when it has one), then its further handlers.
 pub fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding>> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
+    parse_event_fields(&fields)
+}
+
+fn parse_event_fields(fields: &[&str]) -> Option<Vec<FormEventBinding>> {
     let count: usize = fields.first()?.trim().parse().ok()?;
     if count == 0 || count > fields.len() || fields.len() < 3 + 5 * count {
         return None;
@@ -334,7 +338,9 @@ pub type FormHandlerBindings = BTreeMap<(String, String), Vec<&'static str>>;
 
 pub fn form_handler_bindings(layout: &str, trailing: &[String]) -> FormHandlerBindings {
     use crate::form_body::{extract_form_body_commands, parse_form_child_item_name};
-    use ibcmd_format_schema::form_events::form_child_event_name_from_identifier;
+    use ibcmd_format_schema::form_events::{
+        form_child_collection_event_name, form_child_event_name_from_identifier,
+    };
 
     let mut result = FormHandlerBindings::new();
     let _jumps = ibcmd_1c_text::register_brace_jumps([layout]);
@@ -343,12 +349,18 @@ pub fn form_handler_bindings(layout: &str, trailing: &[String]) -> FormHandlerBi
         let Some(fields) = split_1c_braced_fields(block, 0) else {
             continue;
         };
-        if let Some(bindings) = parse_form_event_block(block) {
+        if let Some(bindings) = parse_event_fields(&fields) {
             for binding in bindings {
                 let id = binding.event.trim_matches('"');
-                let event = adoption_event_name(id)
-                    .or_else(|| form_child_event_name_from_identifier(id))
-                    .unwrap_or(id);
+                let event = match parent {
+                    EventOwner::Control(kind) | EventOwner::Options(kind) => {
+                        form_child_collection_event_name(kind.xml_tag(), id)
+                    }
+                    _ => None,
+                }
+                .or_else(|| form_child_event_name_from_identifier(id))
+                .or_else(|| adoption_event_name(id))
+                .unwrap_or(id);
                 result
                     .entry((owner.clone(), event.to_owned()))
                     .or_default()
@@ -360,7 +372,10 @@ pub fn form_handler_bindings(layout: &str, trailing: &[String]) -> FormHandlerBi
         if let EventOwner::Control(kind) = scope
             && let Some(wrapper) = fields.first()
         {
-            owner = parse_form_child_item_name(wrapper.trim(), &fields)
+            let wrapper = wrapper.trim();
+            let revision =
+                crate::layout_8_5_1::item_revision(wrapper).map_or(wrapper, |(legacy, _)| legacy);
+            owner = parse_form_child_item_name(revision, &fields)
                 .unwrap_or_else(|| kind.xml_tag().to_owned());
         }
         for field in fields {

@@ -166,6 +166,15 @@ fn body(file: &Path, key: &str) -> Vec<u8> {
 // Add insignificant spacing outside the module. Every real edit must discard
 // this marker, even when the old range writer could change the requested slot.
 fn mark(input: &Path, output: &Path) {
+    rewrite_form(input, output, |bytes| {
+        let mut plain = bytes.to_vec();
+        let at = plain.iter().position(|b| *b == b',').unwrap();
+        plain.insert(at + 1, b' ');
+        plain
+    });
+}
+
+fn rewrite_form(input: &Path, output: &Path, rewrite: impl Fn(&[u8]) -> Vec<u8>) {
     let archive = decode(&fs::read(input).unwrap(), "mark form");
     let entries = archive
         .image()
@@ -174,10 +183,7 @@ fn mark(input: &Path, output: &Path) {
         .map(|entry| {
             let key = entry.logical_key().as_str();
             let bytes = if key == KEY {
-                let mut plain = entry.unpacked_payload().to_vec();
-                let at = plain.iter().position(|b| *b == b',').unwrap();
-                plain.insert(at + 1, b' ');
-                deflate(&plain)
+                deflate(&rewrite(entry.unpacked_payload()))
             } else if key == OTHER {
                 deflate(b"unreadable unselected form")
             } else {
@@ -342,7 +348,22 @@ fn legacy_request_keeps_or_rebuilds_modern_storage_and_reports_resets() {
     .unwrap();
     bootstrap(&src, &base, "8.5.1");
     assert!(layout(&base, KEY).starts_with("{59,"));
-    export(&base, &back, "8.3.27");
+    let modern_before = dir.join("modern-before");
+    export(&base, &modern_before, "8.5.1");
+    assert!(
+        fs::read_to_string(modern_before.join(FORM))
+            .unwrap()
+            .contains("<ButtonImportance>Supplementary</ButtonImportance>")
+    );
+    // The 8.3 full-tree exporter refuses an 8.5 Configuration descriptor.
+    // Project the exact stored body with the matching 8.3 descriptors.
+    let legacy_src = dir.join("legacy-src");
+    let legacy = dir.join("legacy.cf");
+    tree(&legacy_src, "2.20", "Version8_3_27");
+    bootstrap(&legacy_src, &legacy, "8.3.27");
+    let projection = dir.join("projection.cf");
+    rewrite_form(&legacy, &projection, |_| body(&base, KEY));
+    export(&projection, &back, "8.3.27");
     let file = back.join(FORM);
     let xml = fs::read_to_string(&file).unwrap();
     assert!(xml.contains("version=\"2.20\"") && !xml.contains("Supplementary"));
@@ -362,6 +383,13 @@ fn legacy_request_keeps_or_rebuilds_modern_storage_and_reports_resets() {
     export(&out, &modern, "8.5.1");
     let actual = fs::read_to_string(modern.join(FORM)).unwrap();
     assert!(actual.contains("ModernTitle") && !actual.contains("Supplementary"));
+
+    let carried = dir.join("carried.cf");
+    let rebuilt = dir.join("rebuilt.cf");
+    rewrite_form(&base, &carried, |_| body(&legacy, KEY));
+    assert!(layout(&carried, KEY).starts_with("{50,"));
+    success(overlay(&carried, &rebuilt, &file, KEY, "8.3.27"));
+    assert_eq!(body(&rebuilt, KEY), body(&out, KEY));
 }
 
 #[test]
@@ -627,4 +655,34 @@ fn duplicate_handler_is_reported_on_the_affected_control() {
     assert!(report.contains("Field.OnChange") && report.contains("duplicate"));
     let result = layout(&out, KEY);
     assert!(result.contains("LastHandler") && !result.contains("FirstHandler"));
+}
+
+#[test]
+fn title_edit_reports_a_hidden_stored_override() {
+    let dir = common::Scratch::new("overlay-override");
+    let src = dir.join("src");
+    let fresh = dir.join("fresh.cf");
+    let stored = dir.join("stored.cf");
+    let before = dir.join("before");
+    let out = dir.join("out.cf");
+    tree(&src, "2.20", "Version8_3_27");
+    bootstrap(&src, &fresh, "8.3.27");
+    let id = ibcmd_format_schema::form_events::form_event_uuid("Form", "", "OnOpen").unwrap();
+    let original = format!(r#""OpenProbe",1,0,{id},0,1"#);
+    let hidden = format!(r#""OpenProbe",1,0,{id},2,1"#);
+    rewrite_form(&fresh, &stored, |bytes| {
+        let plain = std::str::from_utf8(bytes).unwrap();
+        assert_eq!(plain.matches(original.as_str()).count(), 1);
+        plain.replacen(&original, &hidden, 1).into_bytes()
+    });
+    export(&stored, &before, "8.3.27");
+    let file = before.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    assert!(xml.contains("OpenProbe") && !xml.contains("Override"));
+    fs::write(&file, xml.replace("BeforeTitle", "AfterTitle")).unwrap();
+    let changed = overlay(&stored, &out, &file, KEY, "8.3.27");
+    let report = String::from_utf8_lossy(&changed.stdout).into_owned();
+    success(changed);
+    assert!(report.contains("Form.OnOpen") && report.contains("Override"));
+    assert!(layout(&out, KEY).contains(&original));
 }
