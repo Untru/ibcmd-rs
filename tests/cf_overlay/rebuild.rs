@@ -1106,6 +1106,75 @@ fn same_batch_role_rename_is_visible_to_the_form_writer() {
 }
 
 #[test]
+fn descriptor_errors_are_local_to_a_form_reading_the_name() {
+    let dir = common::Scratch::new("overlay-local-errors");
+    let src = dir.join("src");
+    let fresh = dir.join("fresh.cf");
+    let back = dir.join("export");
+    let platform = "8.3.27";
+    let role = "c1000000-0000-4000-8000-000000000020";
+    tree(&src, "2.20", "Version8_3_27");
+    let file = src.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    let start = xml.find("<UserVisible>").unwrap();
+    let end = xml.find("</UserVisible>").unwrap() + "</UserVisible>".len();
+    let visibility = &xml[start..end];
+    fs::write(&file, format!("{}{}", &xml[..start], &xml[end..])).unwrap();
+    bootstrap(&src, &fresh, platform);
+    export(&fresh, &back, platform);
+    let title = fs::read_to_string(back.join(FORM))
+        .unwrap()
+        .replace("BeforeTitle", "NewTitle");
+    let named = title.replace("<CommandName>", &format!("{visibility}<CommandName>"));
+    assert!(named.contains("Role.Reader"));
+    let root =
+        ibcmd_restructure::configuration_service::parse_root_plain(&body(&fresh, "root")).unwrap();
+    for case in ["ownership", "invalid", "unidentified"] {
+        let base = dir.join(format!("{case}.cf"));
+        rewrite_rows(&fresh, &base, |key, bytes| {
+            match case {
+                "ownership" if key == root.configuration_uuid => {
+                    // An unknown family leaves the role header readable,
+                    // but prevents proof of membership in the roster.
+                    let text = std::str::from_utf8(bytes).unwrap();
+                    let edited = text.replace(
+                        "09736b02-9cac-4e3f-b4f7-d3e9576ab948",
+                        "aaaaaaaa-0000-4000-8000-000000000030",
+                    );
+                    assert_ne!(text, edited);
+                    Some(edited.into_bytes())
+                }
+                "invalid" if key == role => {
+                    let text = std::str::from_utf8(bytes).unwrap();
+                    let last = text.rfind('0').unwrap();
+                    Some(format!("{}1{}", &text[..last], &text[last + 1..]).into_bytes())
+                }
+                "unidentified" if key == role => Some(b"{1}".to_vec()),
+                _ => None,
+            }
+        });
+        fs::write(&file, &title).unwrap();
+        let out = dir.join(format!("{case}-title.cf"));
+        success(overlay(&base, &out, &file, KEY, platform));
+        assert!(layout(&out, KEY).contains("NewTitle"));
+        assert_retained(&base, &out, role);
+        fs::write(&file, &named).unwrap();
+        let refused = dir.join(format!("{case}-role.cf"));
+        let message = rejected(
+            overlay(&base, &refused, &file, KEY, platform),
+            &refused,
+            "Reader",
+        );
+        if case != "unidentified" {
+            assert!(message.contains(role), "{message}");
+        }
+        if case == "ownership" {
+            assert!(message.contains("ownership"), "{message}");
+        }
+    }
+}
+
+#[test]
 fn a_detached_descriptor_cannot_claim_the_live_form_path() {
     let dir = common::Scratch::new("overlay-orphan");
     let src = dir.join("src");

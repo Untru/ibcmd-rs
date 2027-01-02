@@ -5,7 +5,7 @@ use ibcmd_core::storage::StorageEntry;
 use ibcmd_form_schema::FormBodyRootKind;
 use ibcmd_form_writer::{FormModule, FormTarget, replace_form_body_for_target};
 use ibcmd_format_schema::ProfileId as FormProfile;
-use ibcmd_metadata_blob::MetadataSourceContext;
+use ibcmd_metadata_blob::{ContainerDescriptors, MetadataSourceWithReader};
 use ibcmd_platform_spec::platform::PlatformSpec;
 use std::sync::Mutex;
 
@@ -533,6 +533,9 @@ impl Batch<'_> {
         };
         let mut originals = BTreeMap::new();
         for (&name, &xml) in &self.requests {
+            if let Some(reason) = context.orphans.uncertainty_for(name) {
+                bail!("{name}: cannot determine form ownership: {reason}");
+            }
             let entry = self.entry(name)?;
             let layout = EditLayout::select(
                 context.source_version,
@@ -571,19 +574,12 @@ impl Batch<'_> {
             source_version: self.descriptor_version(context.source_version),
             ..*context
         };
-        let results = parallel::install(|| {
-            rows.par_iter()
-                .filter(|row| !self.requests.contains_key(row.file_name.as_str()))
-                .filter(|row| !context.orphans.contains_row(&row.file_name))
-                .map(|row| preload(&descriptor_context, row))
-                .collect::<Result<Vec<_>>>()
-        })??;
-        let failures = results.into_iter().flatten().collect();
-        let mut source = MetadataSourceContext::from_container(
+        let descriptors = DescriptorIndex::new(&descriptor_context, rows);
+        let source = MetadataSourceWithReader::from_container(
             context.output_dir.to_owned(),
             self.files.take()?,
-        );
-        source.record_descriptor_failures(failures);
+        )
+        .with_container_descriptors(&descriptors);
         for (&name, &xml) in &self.requests {
             let (path, original, stored, requested, layout) =
                 originals.remove(name).context("missing stored Form.xml")?;
@@ -802,28 +798,118 @@ fn duplicate_warnings(name: &str, xml: &[u8], actual: &[u8]) -> Result<Vec<Strin
         .collect())
 }
 
-fn preload(context: &DumpRowContext<'_>, row: &ConfigRow) -> Result<Option<(PathBuf, String)>> {
-    let id = row.file_name.as_str();
-    let dumped = dump_table_row(context, row)
-        .with_context(|| format!("cannot preload descriptor or predefined data {id}"))?;
-    // Body rows are also probed as metadata. A predefined list is an asset,
-    // so its negative descriptor probe is expected.
-    if !is_uuid_like_ascii(id.as_bytes()) {
-        return Ok(None);
+// Keep the descriptor exporter behind the writer's actual path lookups.
+// An unrelated broken row, including one with no recoverable path, cannot
+// fail a title edit. Never install partial output from a failed export.
+struct DescriptorIndex<'a> {
+    context: &'a DumpRowContext<'a>,
+    paths: HashMap<PathBuf, Result<&'a ConfigRow, String>>,
+    cache: Mutex<Files>,
+}
+
+impl std::fmt::Debug for DescriptorIndex<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} container descriptor paths", self.paths.len())
     }
-    let Some(reason) = dumped.model_fallback.or_else(|| {
-        dumped.metadata_xml_diagnostic.map(|d| {
+}
+
+impl<'a> DescriptorIndex<'a> {
+    fn new(context: &'a DumpRowContext<'a>, rows: &'a [ConfigRow]) -> Self {
+        let mut paths = HashMap::new();
+        for row in rows {
+            let id = row.file_name.as_str();
+            if context.orphans.contains_row(id) {
+                continue;
+            }
+            let Some(relative) = descriptor_path(context, id) else {
+                continue;
+            };
+            let path = context.output_dir.join(relative);
+            let candidate = match context.orphans.uncertainty_for(id) {
+                Some(reason) => Err(format!(
+                    "cannot determine ownership of {} ({id}): {reason}",
+                    path.display()
+                )),
+                None => Ok(row),
+            };
+            paths
+                .entry(path.clone())
+                .and_modify(|previous| {
+                    *previous = Err(format!("ambiguous container descriptor {}", path.display()));
+                })
+                .or_insert(candidate);
+        }
+        Self {
+            context,
+            paths,
+            cache: Mutex::default(),
+        }
+    }
+
+    fn export(&self, row: &ConfigRow, path: &Path) -> Result<Arc<Vec<u8>>> {
+        let files = Arc::new(MemoryFiles::default());
+        let output = OutputWriter::inline_to_sink(files.clone());
+        let context = DumpRowContext {
+            output: &output,
+            ..*self.context
+        };
+        let dumped = dump_table_row(&context, row)?;
+        if is_uuid_like_ascii(row.file_name.as_bytes()) {
+            if let Some(reason) = dumped.model_fallback {
+                bail!("{reason}");
+            }
+            if let Some(d) = dumped.metadata_xml_diagnostic {
+                bail!(
+                    "{}: {} {} ({})",
+                    d.code,
+                    d.family,
+                    d.parser_stage,
+                    d.structural_signature
+                );
+            }
+        }
+        files
+            .take()?
+            .remove(path)
+            .context("export did not produce the requested file")
+    }
+}
+
+impl ContainerDescriptors for DescriptorIndex<'_> {
+    fn read(&self, path: &Path) -> Result<Option<Arc<Vec<u8>>>> {
+        let Some(candidate) = self.paths.get(path) else {
+            return Ok(None);
+        };
+        let row = candidate.as_ref().map_err(|reason| anyhow!("{reason}"))?;
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("descriptor cache lock"))?;
+        if let Some(bytes) = cache.get(path) {
+            return Ok(Some(bytes.clone()));
+        }
+        let bytes = self.export(row, path).with_context(|| {
             format!(
-                "{}: {} {} ({})",
-                d.code, d.family, d.parser_stage, d.structural_signature
+                "cannot export descriptor {} ({})",
+                path.display(),
+                row.file_name
             )
-        })
-    }) else {
-        return Ok(None);
-    };
+        })?;
+        cache.insert(path.to_owned(), bytes.clone());
+        Ok(Some(bytes))
+    }
+}
+
+fn descriptor_path(context: &DumpRowContext<'_>, id: &str) -> Option<PathBuf> {
+    if let Some((owner, suffix)) = id.split_once('.') {
+        let owner = context.body_owners.get(owner)?;
+        let route = source_assets::predefined_data_route(&owner.kind)?;
+        return (route.suffix().strip_prefix('.')? == suffix)
+            .then(|| owner.object_path.join(route.relative_path()));
+    }
     let row = context.metadata_texts_by_file_name.get(id);
     let header = row.and_then(|row| row.header.as_ref());
-    let path = context
+    context
         .model_export
         .and_then(|model| model.validation_path(id, header))
         .or_else(|| {
@@ -837,14 +923,7 @@ fn preload(context: &DumpRowContext<'_>, row: &ConfigRow) -> Result<Option<(Path
             let header = header?;
             (header.uuid == id && ibcmd_1c_text::is_source_path_segment(&header.name))
                 .then(|| PathBuf::from(folder).join(format!("{}.xml", header.name)))
-        });
-    let message = format!("cannot export descriptor {id}: {reason}");
-    let Some(path) = path else {
-        // With no trustworthy path a failed declaration cannot be isolated
-        // from an optional lookup that uses the incomplete descriptor set.
-        bail!("{message}");
-    };
-    Ok(Some((context.output_dir.join(path), message)))
+        })
 }
 
 // Only report a stored value if it differs from both the 2.20 view and

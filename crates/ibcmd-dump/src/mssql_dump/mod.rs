@@ -4606,9 +4606,6 @@ fn prepare_dump_rows(
     // the same proven owners as the source-path and descriptor readers.
     let live_texts;
     let metadata_texts = if overlay.is_some() && !orphans.unclaimed.is_empty() {
-        if !comparing_forms && let Some(reason) = &orphans.uncertainty {
-            bail!("cannot determine descriptor ownership: {reason}");
-        }
         live_texts = metadata_texts
             .iter()
             .filter(|row| !orphans.contains_row(&row.file_name))

@@ -4754,7 +4754,7 @@ pub(super) fn predefined_data_source_model(kind: &str) -> Option<PredefinedDataS
         .find_map(|(candidate, model)| (*candidate == kind).then_some(*model))
 }
 
-fn predefined_data_route(
+pub(super) fn predefined_data_route(
     kind: &str,
 ) -> Option<&'static ibcmd_compiler_families::compiler::families::assets::SourceAssetRoute> {
     ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry.route(
