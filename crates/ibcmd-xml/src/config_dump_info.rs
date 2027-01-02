@@ -41,13 +41,14 @@ pub struct Part {
     pub id: String,
 }
 
-/// A versioned stored row and its unversioned metadata parts, in source order.
+/// A stored row and its unversioned metadata parts, in source order.
 /// Parts use full metadata references; their row ownership is the semantic
 /// relation, including when a reference file nests parts more deeply.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Entry {
     pub name: String,
     pub id: String,
+    /// Empty for a native hierarchical row with no configVersion attribute.
     pub config_version: String,
     pub children: Vec<Part>,
 }
@@ -103,6 +104,14 @@ fn required(attrs: &mut BTreeMap<String, String>, key: &str) -> Result<String, C
 }
 
 impl ConfigDumpInfo {
+    fn allows_unstamped_rows(&self) -> bool {
+        self.layout.as_deref() == Some(HIERARCHICAL)
+            && matches!(
+                self.format_version.as_deref(),
+                Some("2.20" | "2.21" | "2.22")
+            )
+    }
+
     pub fn native(version: NativeVersion, entries: Vec<Entry>) -> Self {
         Self {
             layout: Some(HIERARCHICAL.into()),
@@ -212,7 +221,11 @@ impl ConfigDumpInfo {
                     let entry = Entry {
                         name: required(&mut attrs, "name")?,
                         id: required(&mut attrs, "id")?,
-                        config_version: required(&mut attrs, "configVersion")?,
+                        config_version: if doc.allows_unstamped_rows() {
+                            attrs.remove("configVersion").unwrap_or_default()
+                        } else {
+                            required(&mut attrs, "configVersion")?
+                        },
                         children: Vec::new(),
                     };
                     if !ids.insert(entry.id.clone()) {
@@ -281,8 +294,10 @@ impl ConfigDumpInfo {
             escape(&entry.name, &mut xml)?;
             xml.push_str("\" id=\"");
             escape(&entry.id, &mut xml)?;
-            xml.push_str("\" configVersion=\"");
-            escape(&entry.config_version, &mut xml)?;
+            if !entry.config_version.is_empty() || !self.allows_unstamped_rows() {
+                xml.push_str("\" configVersion=\"");
+                escape(&entry.config_version, &mut xml)?;
+            }
             if entry.children.is_empty() {
                 xml.push_str("\"/>\r\n");
                 continue;

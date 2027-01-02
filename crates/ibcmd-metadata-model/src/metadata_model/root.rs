@@ -161,7 +161,14 @@ pub fn configuration_facts(xml: &[u8]) -> Result<ConfigurationFacts> {
     Ok(ConfigurationFacts {
         uuid,
         compatibility,
-        shape: ConfigurationShape::for_compatibility(compatibility),
+        shape: if needs_current_root(properties, compatibility) {
+            let dialect = doc.version().context("missing Configuration XML version")?;
+            ConfigurationShape::for_compatibility(
+                ibcmd_platform::of_xml_dialect(dialect).compatibility_packed(),
+            )
+        } else {
+            ConfigurationShape::for_compatibility(compatibility)
+        },
         features,
     })
 }
@@ -364,11 +371,27 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
                 Brace::List(items)
             }
             Wrapper::Directory => {
-                let mut items = vec![
-                    Brace::num(1),
-                    brace_list![identity, Brace::nil_uuid()],
-                    count,
-                ];
+                let mut forms = properties.children_named("DefaultConstantsForm");
+                let form = match forms.next() {
+                    Some(element)
+                        if forms.next().is_some()
+                            || !element.children.is_empty()
+                            || !element.attrs.is_empty() =>
+                    {
+                        bail!("Configuration.DefaultConstantsForm must be a CommonForm reference");
+                    }
+                    Some(element) if !element.text.trim().is_empty() => {
+                        let id = resolve(
+                            element.text.trim(),
+                            ibcmd_schema::metadata_kind::COMMON_FORM_KIND,
+                            context,
+                        )
+                        .context("Configuration.DefaultConstantsForm")?;
+                        Brace::uuid(&id)
+                    }
+                    _ => Brace::nil_uuid(),
+                };
+                let mut items = vec![Brace::num(1), brace_list![identity, form], count];
                 items.extend(slots);
                 brace_list![Brace::num(6), Brace::List(items)]
             }
@@ -489,6 +512,16 @@ fn compatibility_of(properties: &Element, dialect: &str) -> Result<u32> {
             .ok_or_else(|| anyhow!("Configuration.CompatibilityMode is missing in XML {dialect}"))?
             .trim(),
     };
+    if properties.child(cfg::F_COMPATIBILITY_MODE.0).is_some()
+        && cfg::ROOT_COMPATIBILITY_SENTINELS
+            .from_xml(Some(text))
+            .is_some()
+    {
+        super::profile_for_version(dialect)?;
+        return CompatibilityMode::from_xml(text)
+            .map(CompatibilityMode::packed)
+            .context("unknown Configuration.CompatibilityMode sentinel");
+    }
     pack_version(text, dialect)
         .ok_or_else(|| anyhow!("Configuration.CompatibilityMode {text:?} is not VersionX_Y_Z"))
 }
@@ -552,6 +585,39 @@ fn resolve(text: &str, kind: &str, context: &DescriptorContext) -> Result<String
         .ok_or_else(|| anyhow!("{text} is not in the tree"))
 }
 
+// A V67 tuple cannot retain the terminal block-storage flag. Native
+// imports of Use keep the writer's root even in a lower compatibility mode.
+fn needs_current_root(properties: &Element, compatibility: u32) -> bool {
+    compatibility == VERSION_8_1_PACKED
+        || cfg::ROOT_COMPATIBILITY_SENTINELS
+            .from_xml(Some(text_of(properties, cfg::F_COMPATIBILITY_MODE.0)))
+            .is_some()
+        || (ConfigurationShape::for_compatibility(compatibility) == ConfigurationShape::V67
+            && properties
+                .child_text(cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE.0)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_some_and(|value| {
+                    cfg::field_default(cfg::F_BINARY_DATA_BLOCK_STORAGE_USE_MODE)
+                        .is_some_and(|(_, default)| value != default)
+                }))
+}
+
+/// 2.21 trees without a managed form body still need a storage decision.
+/// Ordinary forms in the small legacy-mode sets have record 14 alongside
+/// a V76 root. A missing base mode keeps the writer layout for extensions.
+pub(super) fn minimum_shape_2_21(properties: &Element, dialect: &str) -> ConfigurationShape {
+    if properties.child(cfg::F_COMPATIBILITY_MODE.0).is_none() {
+        return ConfigurationShape::V76;
+    }
+    match compatibility_of(properties, dialect) {
+        Ok(compatibility) if !needs_current_root(properties, compatibility) => {
+            ConfigurationShape::for_compatibility(compatibility)
+        }
+        _ => ConfigurationShape::V76,
+    }
+}
+
 pub(super) fn configuration_shape(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,
@@ -559,7 +625,7 @@ pub(super) fn configuration_shape(
     let compatibility = compatibility_of(object.properties()?, &context.version)?;
     // Old compatibility does not imply a legacy root layout. Both measured
     // Version8_1 configurations use the writing platform's current shape.
-    if compatibility == VERSION_8_1_PACKED {
+    if needs_current_root(object.properties()?, compatibility) {
         return Ok(ConfigurationShape::for_compatibility(
             context.platform().compatibility_packed(),
         ));
@@ -571,18 +637,7 @@ pub(super) fn configuration_shape(
     })
 }
 
-/// Both ordinary export and compilation require the base vocabulary.
-/// Extension export has its own controlled-property projection.
-fn validate_stored_controls(model: &ibcmd_ir::IrObject, extension: bool) -> Result<()> {
-    if !extension
-        && let Some(mode) = model.get(cfg::F_DEFAULT_RUN_MODE).and_then(IrValue::as_str)
-        && cfg::MAIN_RUN_MODES.from_xml(Some(mode)).is_none()
-    {
-        bail!(
-            "Configuration.{} {mode} requires an extension root",
-            cfg::F_DEFAULT_RUN_MODE.0
-        );
-    }
+fn validate_stored_controls(model: &ibcmd_ir::IrObject) -> Result<()> {
     if let Some(IrValue::EnumList(values)) = model.get(cfg::F_USE_PURPOSES)
         && let Some(value) = values
             .iter()
@@ -635,6 +690,18 @@ fn source_properties<'a>(
     Ok(result)
 }
 
+// The platform stores the qualified XML text itself, not a UUID.
+fn validate_appearance_template(value: &str) -> Result<()> {
+    if !value.is_empty()
+        && value
+            .strip_prefix("CommonTemplate.")
+            .is_none_or(str::is_empty)
+    {
+        bail!("Configuration.DefaultReportAppearanceTemplate has unknown target {value:?}");
+    }
+    Ok(())
+}
+
 fn properties_tuple(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,
@@ -648,20 +715,8 @@ fn properties_tuple(
     // default block already have their own codecs (for example DefaultRoles).
     let defaults = ibcmd_schema::configuration_properties_evidenced_default_block_policy();
     for name in [
-        "DynamicListsUserSettingsStorage",
-        "URLExternalDataStorage",
-        "DefaultReportAppearanceTemplate",
-        "DefaultDynamicListSettingsForm",
-        "DefaultDataHistoryChangeHistoryForm",
-        "DefaultDataHistoryVersionDataForm",
-        "DefaultDataHistoryVersionDifferencesForm",
-        "DefaultCollaborationSystemUsersChoiceForm",
         "RequiredMobileApplicationPermissions",
-        "StandaloneConfigurationRestrictionRoles",
-        "MobileApplicationURLs",
-        "MainClientApplicationWindowMode",
         "DatabaseTablespacesUseMode",
-        "DefaultConstantsForm",
     ] {
         use ibcmd_schema::ConfigurationPropertyEvidencedDefault::{Empty, Text};
         let expected = match defaults.evidenced_default_property(name) {
@@ -703,16 +758,7 @@ fn properties_tuple(
         }
     } else {
         use cfg::WindowMigration as Pair;
-        use ibcmd_schema::configuration_v85_projection as v85;
-        for name in v85::AUXILIARY_FORM_NAMES {
-            require_default(p, name, &[], &context.version)?;
-        }
         for (name, expected) in [
-            (
-                "MainClientApplicationWindowInterfaceVariant",
-                &[v85::INTERFACE_VARIANT][..],
-            ),
-            ("ClientApplicationTheme", &[v85::THEME][..]),
             (
                 cfg::F_WINDOWS_OPEN_VARIANT.0,
                 &[Pair::TABS.window, Pair::DIALOGS.window][..],
@@ -726,6 +772,12 @@ fn properties_tuple(
         }
     }
 
+    if let Some(template) = p.child(cfg::F_APPEARANCE_TEMPLATE.0) {
+        if !template.children.is_empty() || !template.attrs.is_empty() {
+            bail!("Configuration.DefaultReportAppearanceTemplate requires scalar text");
+        }
+        validate_appearance_template(&template.text)?;
+    }
     let functionalities = mobile_functionalities(p)?;
     let permissions = permissions_of(&functionalities);
     let legacy_permissions = legacy_permissions_of(&functionalities);
@@ -789,26 +841,27 @@ fn properties_tuple(
         &resolver,
     )?;
     let extension = ir.is_adopted() || ir.get(cfg::F_EXTENSION_PURPOSE).is_some();
-    validate_stored_controls(&ir, extension).map_err(unsupported)?;
+    validate_stored_controls(&ir).map_err(unsupported)?;
     let extension_compatibility = if extension {
         pack_version(
             text_of(p, cfg::F_CONFIG_EXT_COMPAT_MODE.0),
             &context.version,
         )
         .context("extension compatibility must be VersionX_Y_Z")?
-    } else if compatibility == VERSION_8_1_PACKED {
+    } else if needs_current_root(p, compatibility) {
         context.platform().compatibility_packed()
     } else {
         compatibility
     };
     let writer = super::profile_for_version(&context.version)?;
-    ir.set(
-        cfg::F_COMPATIBILITY_MODE,
-        IrValue::Enum(Some(CompatibilityMode::stored_xml_name(
-            compatibility,
-            writer,
-        )?)),
-    );
+    let sentinel = cfg::ROOT_COMPATIBILITY_SENTINELS
+        .from_xml(p.child_text(cfg::F_COMPATIBILITY_MODE.0).map(str::trim))
+        .filter(|_| !extension);
+    let mode = match sentinel.and_then(|entry| entry.xml) {
+        Some(name) => name.to_owned(),
+        None => CompatibilityMode::stored_xml_name(compatibility, writer)?,
+    };
+    ir.set(cfg::F_COMPATIBILITY_MODE, IrValue::Enum(Some(mode)));
     ir.set(
         cfg::F_CONFIG_EXT_COMPAT_MODE,
         IrValue::Enum(Some(CompatibilityMode::stored_xml_name(
@@ -860,6 +913,7 @@ fn properties_tuple(
         }),
         permission_flags(&legacy_permissions, &legacy_messages),
         functionality_table(&functionalities, shape, &messages),
+        mobile_urls(p).context("Configuration.MobileApplicationURLs")?,
         share_request_types(p)?,
     ];
     if !v79 {
@@ -886,6 +940,12 @@ fn properties_tuple(
         writer,
         &mut extra.into_iter(),
     )?;
+    if let Some(entry) = sentinel {
+        let slot =
+            cfg::property_slot(cfg::F_COMPATIBILITY_MODE).context("missing compatibility slot")?;
+        let fields = tuple.as_list_mut().context("configuration properties")?;
+        fields[slot] = Brace::atom(entry.brace);
+    }
     if shape == ConfigurationShape::V67 {
         // 8.3.27 with older compatibility omits just the V68 terminal flag.
         let fields = tuple.as_list_mut().context("configuration properties")?;
@@ -1692,6 +1752,50 @@ fn permission_map(
     Brace::List(items)
 }
 
+fn mobile_urls(p: &Element) -> Result<Brace> {
+    let mut lists = p.children_named("MobileApplicationURLs");
+    let Some(urls) = lists.next() else {
+        return Ok(brace_list![Brace::num(0)]);
+    };
+    if lists.next().is_some() || !urls.text.trim().is_empty() || !urls.attrs.is_empty() {
+        bail!("expected one MobileApplicationURLs list");
+    }
+    let mut entries = vec![Brace::num(urls.children.len() as i64)];
+    for value in &urls.children {
+        if value.name != cfg::MOBILE_URL_ELEMENT
+            || value.attr("type") != Some(cfg::MOBILE_URL_TYPE)
+            || value.attrs.len() != 1
+            || !value.text.trim().is_empty()
+            || value.children.len() != 4
+        {
+            bail!("expected a typed MobileApplicationURL with four properties");
+        }
+        let field = |name: &str| -> Result<&str> {
+            let node = value
+                .child(name)
+                .with_context(|| format!("missing {name}"))?;
+            if !node.children.is_empty() || !node.attrs.is_empty() {
+                bail!("expected a scalar {name}");
+            }
+            Ok(node.text.as_str())
+        };
+        let flag =
+            |name: &str| -> Result<Brace> { Ok(Brace::flag(parse_bool(field(name)?.trim())?)) };
+        entries.push(brace_list![
+            Brace::str(cfg::MOBILE_URL_MARKER),
+            Brace::atom(cfg::MOBILE_URL_CLASS_ID),
+            brace_list![
+                Brace::atom(cfg::MOBILE_URL_REVISION),
+                Brace::str(field("baseUrl")?),
+                flag("useAndroid")?,
+                flag("useIOS")?,
+                flag("useWindows")?,
+            ],
+        ]);
+    }
+    Ok(Brace::List(entries))
+}
+
 /// Field 59: `{<n>,{"#",<type>,{0,"<mime>","<uti>","<ext>",<variant>,<custom>}}...}`.
 fn share_request_types(p: &Element) -> Result<Brace> {
     let values = p
@@ -1904,6 +2008,28 @@ mod tests {
             compile(&object, &context)
         };
         compile_root("DefaultRunMode", "ManagedApplication").unwrap();
+        compile_root("DefaultRunMode", "Auto").unwrap();
+        assert!(compile_root("DefaultRunMode", "Unknown").is_err());
+        for (name, value) in [
+            ("ClientApplicationTheme", "Light"),
+            ("ClientApplicationTheme", "Dark"),
+            (
+                "MainClientApplicationWindowInterfaceVariant",
+                "NavigationTop",
+            ),
+        ] {
+            compile_root(name, value).unwrap();
+            assert!(compile_root(name, "Unknown").is_err());
+        }
+        assert!(compile_root("DefaultReportAppearanceTemplate", "Catalog.A").is_err());
+        assert!(
+            compile_root(
+                "StandaloneConfigurationRestrictionRoles",
+                "<Item>Catalog.A</Item>"
+            )
+            .is_err()
+        );
+        assert!(compile_root("MobileApplicationURLs", "<Value/>").is_err());
         assert!(compile_root("DefaultInterface", "Interface.Unknown").is_err());
         assert!(
             compile_root(
@@ -1913,37 +2039,13 @@ mod tests {
             .is_err()
         );
         for (name, value) in [
-            ("DefaultRunMode", "Auto"),
             ("UsePurposes", "<Value>MobilePlatformApplication</Value>"),
-            ("DynamicListsUserSettingsStorage", "SettingsStorage.A"),
-            ("URLExternalDataStorage", "SettingsStorage.A"),
-            ("DefaultDynamicListSettingsForm", "CommonForm.A"),
-            ("DefaultDataHistoryChangeHistoryForm", "CommonForm.A"),
-            ("DefaultDataHistoryVersionDataForm", "CommonForm.A"),
-            ("DefaultDataHistoryVersionDifferencesForm", "CommonForm.A"),
-            ("DefaultCollaborationSystemUsersChoiceForm", "CommonForm.A"),
-            ("DefaultReportAppearanceTemplate", "CommonTemplate.A"),
-            ("DefaultConstantsForm", "CommonForm.A"),
-            (
-                "StandaloneConfigurationRestrictionRoles",
-                "<Item>Role.A</Item>",
-            ),
             (
                 "RequiredMobileApplicationPermissions",
                 "<Value>Camera</Value>",
             ),
-            (
-                "MobileApplicationURLs",
-                "<Value><baseUrl>https://example.org</baseUrl></Value>",
-            ),
-            ("ClientApplicationTheme", "Light"),
-            ("MainClientApplicationWindowMode", "Workplace"),
             ("CompatibilityMode", "DontUse"),
             ("DatabaseTablespacesUseMode", "Use"),
-            (
-                "MainClientApplicationWindowInterfaceVariant",
-                "NavigationTop",
-            ),
         ] {
             let error = compile_root(name, value).unwrap_err();
             let message = format!("{error:#}");
@@ -2145,9 +2247,9 @@ mod tests {
     }
 
     #[test]
-    fn earlier_profiles_keep_their_numeric_compatibility_rows() {
+    fn base_service_rows_use_the_native_compatibility_numbers() {
         for dialect in ["2.20", "2.21"] {
-            for (name, number) in [("Version8_2_13", 80213), ("Version8_2_16", 80216)] {
+            for (name, number) in [("Version8_2_13", 2), ("Version8_2_16", 80214)] {
                 let xml = format!(
                     r#"<MetaDataObject version="{dialect}"><Configuration uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
                     <Properties><CompatibilityMode>{name}</CompatibilityMode></Properties>

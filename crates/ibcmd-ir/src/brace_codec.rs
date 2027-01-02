@@ -63,6 +63,13 @@ fn decode_localized(node: &Brace, label: &str) -> Result<LocalizedText> {
     decode_localized_pairs(&items[1..], |v| as_str(v, label))
 }
 
+/// Some metadata lists accept more than one class of object. Only the
+/// class component participates in the comparison.
+pub(crate) fn reference_list_accepts(kinds: &str, name: &str) -> bool {
+    name.split_once('.')
+        .is_some_and(|(kind, _)| kinds.split('|').any(|candidate| candidate == kind))
+}
+
 fn decode_design_time_ref_list(
     node: &Brace,
     expected_kind: Option<&str>,
@@ -77,7 +84,7 @@ fn decode_design_time_ref_list(
             match resolver.name_of(&uuid) {
                 Some(name) => {
                     if let Some(kind) = expected_kind
-                        && !name.starts_with(&format!("{kind}."))
+                        && !reference_list_accepts(kind, name)
                     {
                         bail!("{label}: expected `{kind}.*`, resolved `{name}`");
                     }
@@ -152,7 +159,7 @@ fn encode_design_time_ref_list(
             return Ok(name.to_ascii_lowercase());
         }
         if let Some(kind) = expected_kind
-            && !name.starts_with(&format!("{kind}."))
+            && !reference_list_accepts(kind, name)
         {
             bail!("{label}: expected `{kind}.*`, got `{name}`");
         }
@@ -423,7 +430,10 @@ pub fn decode_record_field(
             ValueKind::EnumList(map),
         ) => decode_use_purposes(node, map, label),
         (
-            F_DEFAULT_ROLES | F_ADDITIONAL_DICTIONARIES | F_CONTENT,
+            F_DEFAULT_ROLES
+            | F_ADDITIONAL_DICTIONARIES
+            | F_CONTENT
+            | ibcmd_format_schema::configuration::F_RESTRICTION_ROLES,
             ValueKind::DesignTimeRefList { expected_kind },
         ) => {
             if as_list(node, label)?.len() < 2 {
@@ -940,7 +950,22 @@ pub fn decode_tuple_members_for_profile(
                 let label = format!("{:?}.{}", schema.kind, field_id.0);
                 let val = match (spec.brace, spec.value_kind) {
                     (_, ValueKind::VersionToken) => {
-                        IrValue::Enum(Some(decode_version_token(&items[index], &label, profile)?))
+                        use ibcmd_format_schema::configuration as cfg;
+                        let sentinel = if schema.kind == ObjectKind::Configuration
+                            && *field_id == cfg::F_COMPATIBILITY_MODE
+                            && !object.is_adopted()
+                        {
+                            cfg::ROOT_COMPATIBILITY_SENTINELS
+                                .from_brace(as_atom(&items[index], &label)?)
+                                .and_then(|entry| entry.xml)
+                        } else {
+                            None
+                        };
+                        let token = match sentinel {
+                            Some(name) => name.to_owned(),
+                            None => decode_version_token(&items[index], &label, profile)?,
+                        };
+                        IrValue::Enum(Some(token))
                     }
                     (_, kind)
                         if resolver.retain_reference_lists()
@@ -1025,6 +1050,12 @@ pub fn decode_tuple_members_for_profile(
                     ) if resolver.defer_indexed_fields() => {
                         crate::db_object_codec::deferred::Source::Tuple(schema.profile)
                             .retain(&items[index])
+                    }
+                    (
+                        BraceSlot::RecordField,
+                        ValueKind::Enum(_) | ValueKind::DesignTimeRef { .. },
+                    ) if schema.kind == ObjectKind::Configuration => {
+                        decode_record_field(&items[index], spec, resolver).context(label)?
                     }
                     (BraceSlot::RecordField, _) => {
                         decode_record_field(&items[index], spec, resolver)?
@@ -3484,6 +3515,23 @@ pub fn encode_form_root_trailer(
     Ok(raw)
 }
 
+// SaveColors is carried in the base tail for the fact writer. The raw
+// codec must still reject codes that have no XML spelling.
+fn check_table_save_colors(kind: ObjectKind, revision: &str, tail: &[Brace]) -> Result<()> {
+    use ibcmd_format_schema::form_v85_rules::{FactSource, TABLE_SAVE_COLORS};
+    let rule = TABLE_SAVE_COLORS;
+    if kind == ObjectKind::FormTable
+        && let FactSource::Item(expected, slot) = rule.source
+        && revision == expected
+    {
+        let raw = as_atom(item(tail, slot, rule.element)?, rule.element)?;
+        if rule.values.from_brace(raw).is_none() {
+            bail!("Table.{}: unknown code {raw}", rule.element);
+        }
+    }
+    Ok(())
+}
+
 /// Decodes a form control's appended tail (e.g. rev-73 Table 28-slot tail or
 /// rev-48 InputField 1-slot tail) directly from `ResolvedSchema`.
 pub fn decode_form_item_tail(
@@ -3509,6 +3557,7 @@ pub fn decode_form_item_tail(
             tail.len()
         );
     }
+    check_table_save_colors(kind, revision, tail)?;
     for (index, accounting) in schema.revision.slots.iter().enumerate() {
         match accounting {
             SlotAccounting::ConstDefault(expected_raw) => {
@@ -3590,6 +3639,7 @@ pub fn encode_form_item_tail(
             tail[slot] = encode_field_value(value, spec.value_kind, profile, resolver, &label)?;
         }
     }
+    check_table_save_colors(object.kind, schema.revision.revision_tag, &tail)?;
     Ok(tail)
 }
 

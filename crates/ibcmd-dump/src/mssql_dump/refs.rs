@@ -3741,13 +3741,22 @@ pub(super) fn configuration_modes(
     // Native configurations export the reader's own extension mode, even
     // when the two stored settings differ (config_compat). An adopted root
     // instead carries the extension's setting (extension_roots).
-    let extension = if extension_root_row(text, &header_uuid) {
+    let adopted = extension_root_row(text, &header_uuid);
+    let extension = if adopted {
         mode(cfg::F_CONFIG_EXT_COMPAT_MODE)
     } else {
         Some(platform.compatibility_mode())
     };
+    // A base configuration's descriptor can use a short code which
+    // differs from the service version and from an extension's mode.
+    let own = stored(cfg::F_COMPATIBILITY_MODE)
+        .filter(|_| !adopted)
+        .and_then(|value| cfg::ROOT_COMPATIBILITY_SENTINELS.from_brace(value))
+        .and_then(|entry| entry.xml)
+        .map(str::to_owned)
+        .or_else(|| mode(cfg::F_COMPATIBILITY_MODE));
     Some(ConfigurationModes {
-        own: mode(cfg::F_COMPATIBILITY_MODE),
+        own,
         own_is_version81: stored(cfg::F_COMPATIBILITY_MODE)
             .and_then(|value| value.parse::<u32>().ok())
             == Some(ibcmd_metadata_model::metadata_model::root::VERSION_8_1_PACKED),

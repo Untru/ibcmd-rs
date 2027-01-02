@@ -66,6 +66,8 @@ struct StubMetadataSource {
     type_ids: BTreeMap<String, String>,
     ref_uuids: BTreeMap<String, String>,
     empty_styles: BTreeMap<String, String>,
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    reads: Mutex<BTreeMap<PathBuf, usize>>,
     memo: Mutex<InterfaceResolutionMemo>,
 }
 
@@ -75,6 +77,11 @@ impl MetadataSource for StubMetadataSource {
     }
 
     fn read_source(&self, path: &Path) -> std::io::Result<SourceBytes> {
+        if let Some(bytes) = self.files.get(path) {
+            let mut reads = self.reads.lock().unwrap();
+            *reads.entry(path.to_owned()).or_default() += 1;
+            return Ok(SourceBytes::Owned(bytes.clone()));
+        }
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("stub source has no file {}", path.display()),
@@ -201,6 +208,200 @@ fn export_form(
     }
     extract_form_body_xml_from_body_timed(&parsed, &ctx, None)
         .ok_or_else(|| anyhow!("expected compiled form body to export cleanly"))
+}
+
+#[test]
+fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -> Result<()> {
+    use ibcmd_form_writer::{pack_native_form_body_blob_for_patch, parse_form_body_blob};
+
+    let type_id = "20000000-0000-4000-8000-000000000002";
+    for (class, properties, old_count, new_count) in [
+        (
+            "CatalogObject",
+            "<UseForFoldersAndItems>Items</UseForFoldersAndItems>",
+            1,
+            4,
+        ),
+        ("TaskObject", "", 1, 3),
+    ] {
+        let ty = format!("cfg:{class}.Probe");
+        let mut source = StubMetadataSource::default();
+        source.type_ids.insert(ty.clone(), type_id.into());
+        let types = BTreeMap::from([(type_id.to_string(), ty.clone())]);
+        let xml = format!(
+            r#"{FORM_HEADER}{properties}<Events><Event name="OnOpen">OpenForm</Event></Events>
+            <AutoCommandBar name="Bar" id="-1"/>
+            <Attributes><Attribute name="Object" id="1"><Type><v8:Type>{ty}</v8:Type></Type>
+            <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None)?;
+        let defaults = r#",24,{"B",0},25,{"U"},26,{"B",1}"#;
+        assert!(body.contains(defaults));
+        let old = if class == "CatalogObject" {
+            body.replacen(defaults, "", 1)
+        } else {
+            body.replacen(defaults, r#",24,{"B",0}"#, 1)
+        };
+        let start = if class == "CatalogObject" { "0" } else { "24" };
+        let old = old.replacen(
+            &format!(",{new_count},{start},{{"),
+            &format!(",{old_count},{start},{{"),
+            1,
+        );
+        let export = |s: &str| export_form(s, &types, &BTreeMap::new(), None);
+        assert_eq!(export(&body)?, export(&old)?);
+        for prior in [&old, &body] {
+            let base = ibcmd_module_blob::deflate_raw(prior.as_bytes())?;
+            let packed = pack_native_form_body_blob_for_patch(
+                xml.as_bytes(),
+                None,
+                Some(&source),
+                None,
+                Some(&base),
+            )?;
+            let parsed = parse_form_body_blob(&packed.blob)?;
+            assert_eq!(
+                ibcmd_form_writer::compact_1c_value(&parsed.layout),
+                parse_form_body_plain(prior)?.layout
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_table_bar_uses_an_anonymous_group_and_the_configuration_script() -> Result<()> {
+    let form = format!(
+        r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
+        <ChildItems><GanttChartField name="Graph" id="21"><DataPath>Rows</DataPath>
+        <ContextMenu name="FieldMenu" id="22"/><ExtendedTooltip name="FieldTip" id="23"/>
+        <Table name="Grid" id="1"><DataPath>Rows</DataPath>
+        <ContextMenu name="Menu" id="2"/><ExtendedTooltip name="Tip" id="3"/>
+        {}</Table></GanttChartField></ChildItems>
+        <Attributes><Attribute name="Rows" id="1"><Type>
+        <v8:Type xmlns:d5p1="http://v8.1c.ru/8.2/data/chart">d5p1:GanttChart</v8:Type>
+        </Type></Attribute></Attributes></Form>"#,
+        table_additions("Grid", 5)
+    );
+    for (script, name) in [
+        ("Russian", "GridКоманднаяПанель"),
+        ("English", "GridCommandBar"),
+    ] {
+        let mut source = StubMetadataSource::default();
+        source.files.insert(
+            "Configuration.xml".into(),
+            format!(
+                "<MetaDataObject><Configuration><Properties><ScriptVariant>{script}</ScriptVariant>\
+                 </Properties></Configuration></MetaDataObject>"
+            )
+            .into_bytes(),
+        );
+        let compile =
+            |xml: &str| compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None);
+        assert!(compile(&form).is_err());
+        for dialect in ["2.21", "2.22"] {
+            let xml = form.replace("2.20", dialect);
+            assert!(compile_native_form_body_through(xml.as_bytes(), None, None, None).is_err());
+            let parsed = parse_form_body_plain(&compile(&xml)?)?;
+            let (_, facts) = ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(&parsed)?;
+            let table = &facts.items["1"];
+            assert_eq!(table.tail[11].as_leaf(), Some("1"));
+            assert_eq!(table.tail[12].as_leaf(), Some("2"));
+            let layout = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+            assert!(layout.contains(&format!(r#"{{22,{{0}},0,0,0,9,"{name}","#)));
+            assert!(layout.contains(",{1,0,1,0},0,1,0,0,0,3,3,0}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fresh_report_variants_follow_the_configuration_script() -> Result<()> {
+    let xml = format!(
+        r#"{FORM_HEADER}<ReportFormType>Settings</ReportFormType>
+        <Events><Event name="OnOpen">Start</Event></Events>
+        <AutoCommandBar name="Bar" id="-1"/>
+        <Attributes><Attribute name="Output" id="1"><Type><v8:Type>cfg:ReportObject.Probe</v8:Type></Type>
+        <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+    );
+    let compile = |form: &str, script: &str, extra: &str| {
+        let mut source = StubMetadataSource::default();
+        source.type_ids.insert(
+            "cfg:ReportObject.Probe".into(),
+            "20000000-0000-4000-8000-000000000003".into(),
+        );
+        source.files.insert(
+            "Configuration.xml".into(),
+            format!(
+                "<MetaDataObject><Configuration><Properties>{extra}\
+                 <ScriptVariant>{script}</ScriptVariant></Properties></Configuration></MetaDataObject>"
+            )
+            .into_bytes(),
+        );
+        let items = Path::new("Reports/Probe/Forms/View/Ext/Form/Items");
+        compile_native_form_body_through(form.as_bytes(), None, Some(&source), Some(items))
+    };
+    let english = compile(&xml, "English", "")?;
+    assert!(english.contains(r#",12,{"S","Report.Probe"},13,{"S","Default"}"#));
+    assert!(english.contains(r#"{"Основной",0,{"S","Default"}"#));
+    assert!(english.contains(r#",18,{"S","Основной"}"#));
+    for version in ["2.21", "2.22"] {
+        let active = xml.replace("2.20", version).replace(">Settings<", ">Main<");
+        let quiet = active.replace(r#"<Events><Event name="OnOpen">Start</Event></Events>"#, "");
+        let body = compile(&active, "English", "")?;
+        assert!(body.contains("Report.Probe"));
+        assert!(!body.contains("Отчет.Probe"));
+        assert!(!compile(&quiet, "English", "")?.contains("urn:form:md:"));
+    }
+    let russian = compile(&xml, "Russian", "")?;
+    assert!(russian.contains(r#",12,{"S","Отчет.Probe"},13,{"S","Основной"}"#));
+    for body in [
+        compile(&xml, "Unknown", "")?,
+        compile(
+            &xml,
+            "Russian",
+            "<ObjectBelonging>Adopted</ObjectBelonging>",
+        )?,
+        compile(
+            &xml,
+            "English",
+            "<ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose>",
+        )?,
+    ] {
+        assert!(!body.contains("urn:form:md:"));
+        assert!(!body.contains("Основной"));
+    }
+    Ok(())
+}
+
+#[test]
+fn report_defaults_keep_explicit_attribute_references() -> Result<()> {
+    let ty = "cfg:ReportObject.Probe";
+    let type_id = "20000000-0000-4000-8000-000000000003";
+    let mut source = StubMetadataSource::default();
+    source.type_ids.insert(ty.into(), type_id.into());
+    let xml = format!(
+        r#"{FORM_HEADER}<ReportFormType>Main</ReportFormType><ReportResult>13</ReportResult>
+        <AutoShowState>Auto</AutoShowState><ReportResultViewMode>Auto</ReportResultViewMode>
+        <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>
+        <Events><Event name="OnOpen">OpenForm</Event></Events>
+        <AutoCommandBar name="Bar" id="-1"/>
+        <Attributes><Attribute name="Report" id="1"><Type><v8:Type>{ty}</v8:Type></Type>
+        <MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+    );
+    let body = compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None)?;
+    let uuid = ibcmd_format_schema::form_commands::FORM_REPORT_ATTRIBUTE_REF_UUID;
+    let empty = format!(r##"{{"#",{uuid},{{0,""}}}}"##);
+    assert!(body.contains(&format!(",6,{empty},7,")));
+    assert!(body.contains(&format!(",20,{empty},21,")));
+    assert!(body.contains(r#",23,{"N",0},27,"#));
+    let types = BTreeMap::from([(type_id.to_owned(), ty.to_owned())]);
+    let exported = export_form(&body, &types, &BTreeMap::new(), None)?;
+    assert!(exported.contains("<ReportResult>13</ReportResult>"));
+    for absent in ["DetailsData", "VariantAppearance", "CustomSettingsFolder"] {
+        assert!(!exported.contains(&format!("<{absent}")));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -817,6 +1018,93 @@ fn main_table_less_dynamic_list_root_command_set_preserves_find_by_current_value
         exported_with_hierarchy.contains("<ExcludedCommand>FindByCurrentValue</ExcludedCommand>"),
         "FindByCurrentValue must stay present alongside withheld hierarchy commands"
     );
+    Ok(())
+}
+
+#[test]
+fn localized_manual_projection_requires_russian_script() -> Result<()> {
+    let xml = format!(
+        r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
+        <Attributes><Attribute name="Rows" id="1">
+            <Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+            <UseAlways><Field>Rows.Номер</Field></UseAlways>
+            <Settings xsi:type="DynamicList">
+                <ManualQuery>true</ManualQuery><DynamicDataRead>true</DynamicDataRead>
+                <MainTable>Document.Probe</MainTable>
+                <QueryText>ВЫБРАТЬ T.Ссылка, T.ПометкаУдаления, T.Номер, T.Дата, T.Проведен ИЗ Документ.Probe КАК T</QueryText>
+                <ListSettings/>
+            </Settings>
+        </Attribute></Attributes></Form>"#
+    );
+    for (script, id) in [("Russian", 2), ("English", 1)] {
+        let mut source = StubMetadataSource::default();
+        source.ref_uuids.insert(
+            "Document.Probe".into(),
+            "40000000-0000-4000-8000-000000000001".into(),
+        );
+        source.files.insert(
+            "Configuration.xml".into(),
+            format!(
+                "<MetaDataObject><Configuration><Properties><ScriptVariant>{script}</ScriptVariant>\
+                </Properties></Configuration></MetaDataObject>"
+            )
+            .into_bytes(),
+        );
+        source.files.insert(
+            "Documents/Probe.xml".into(),
+            b"<MetaDataObject><Document><Properties><Name>Probe</Name></Properties></Document></MetaDataObject>".to_vec(),
+        );
+        let body = compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None)?;
+        assert!(body.contains(&format!(r#""FieldsMapItemId0",{{"N",{id}}}"#)));
+        assert!(body.contains(&format!(r#""ReqMapFieldId0",{{"N",{id}}}"#)));
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_lists_share_a_refused_common_attribute_index() -> Result<()> {
+    let mut source = StubMetadataSource::default();
+    source.ref_uuids.insert(
+        "Document.Probe".into(),
+        "40000000-0000-4000-8000-000000000001".into(),
+    );
+    let config = Path::new("Configuration.xml");
+    let common = Path::new("CommonAttributes/Region.xml");
+    source.files.insert(
+        config.into(),
+        b"<MetaDataObject><Configuration><Properties><ScriptVariant>Russian</ScriptVariant>\
+        </Properties><ChildObjects><CommonAttribute>Region</CommonAttribute></ChildObjects>\
+        </Configuration></MetaDataObject>"
+            .to_vec(),
+    );
+    source.files.insert(
+        common.into(),
+        b"<MetaDataObject><CommonAttribute><Properties><Name>Region</Name><AutoUse>Use</AutoUse>\
+        <DataSeparation>DontUse</DataSeparation><SeparatedDataUse>Independently</SeparatedDataUse>\
+        </Properties></CommonAttribute></MetaDataObject>"
+            .to_vec(),
+    );
+    source.files.insert(
+        "Documents/Probe.xml".into(),
+        b"<MetaDataObject><Document><Properties><Name>Probe</Name><NumberLength>9</NumberLength>\
+        </Properties><ChildObjects/></Document></MetaDataObject>"
+            .to_vec(),
+    );
+    let xml = format!(
+        r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
+        <Attributes><Attribute name="Rows" id="1">
+            <Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+            <Settings xsi:type="DynamicList">
+                <ManualQuery>false</ManualQuery><DynamicDataRead>true</DynamicDataRead>
+                <MainTable>Document.Probe</MainTable><ListSettings/>
+            </Settings>
+        </Attribute></Attributes></Form>"#
+    );
+    let compile = || compile_native_form_body_through(xml.as_bytes(), None, Some(&source), None);
+    assert_eq!(compile()?, compile()?);
+    let reads = source.reads.lock().unwrap();
+    assert_eq!(reads[config], 1);
+    assert_eq!(reads[common], 1);
     Ok(())
 }
 

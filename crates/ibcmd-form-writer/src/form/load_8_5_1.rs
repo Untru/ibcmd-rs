@@ -29,8 +29,10 @@ use ibcmd_1c_text::{crlf_line_breaks, format_1c_string as quote_1c};
 use super::xml_2_21_writer::{FIELD_TAGS, XmlEdits, child_text, element_name, simple_text, slots};
 use ibcmd_form_body::FormLayout;
 use ibcmd_form_body::layout_8_5_1::{
-    Node, is_height_only_auto_font_tuple, parse_raw_node as parse_raw, short_tuple_end as tuple_end,
+    Node, is_single_property_auto_font_tuple, parse_raw_node as parse_raw,
+    short_tuple_end as tuple_end,
 };
+use ibcmd_form_schema::FormFieldSchema as Field;
 use ibcmd_format_schema::ProfileId;
 use ibcmd_format_schema::form::{self as form_schema, is_canonical_uuid as is_uuid};
 use ibcmd_format_schema::form_commands;
@@ -42,6 +44,7 @@ use ibcmd_format_schema::form_v85_rules::{
 use ibcmd_format_schema::form_v85_slots as sweep;
 use ibcmd_metadata_source::MetadataSource;
 use ibcmd_schema::form_slots;
+use ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant;
 
 const FORM_ITEM_CLASS_UUID: &str = form_schema::FORM_ITEM_CLASS_UUID;
 const FORM_COMMAND_CLASS_UUID: &str = form_schema::FORM_COMMAND_CLASS_UUID;
@@ -276,6 +279,8 @@ struct ReportState {
     report: String,
     /// `Configuration.xml`'s uuid, which the default report form URNs name.
     configuration: String,
+    /// A report's own main form with no commands, controls or handlers.
+    quiet_main: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -612,6 +617,35 @@ fn project_form(
     };
     let mut edits = XmlEdits::new_lenient(xml)?;
     let root = edits.root()?;
+    let mut documents = std::collections::BTreeSet::new();
+    for index in 0..edits.elements.len() {
+        let el = &edits.elements[index];
+        if el.tag != Field::REPRESENTABLE {
+            continue;
+        }
+        if !facts.xml_2_22
+            || layout == FormLayout::V8_3
+            || el.self_closing
+            || item_attribute(&edits, index, "id")?.is_none()
+        {
+            bail!("RepresentableDocumentField requires XML 2.22, 8.5 storage and an item id");
+        }
+        if el
+            .parent
+            .is_none_or(|p| edits.elements[p].tag != Field::CHILD_ITEMS)
+        {
+            bail!("unsupported RepresentableDocumentField parent");
+        }
+        for &child in &el.children {
+            let name = &edits.elements[child].tag;
+            if Field::document_only_property(name) {
+                bail!("unmeasured RepresentableDocumentField.{name}");
+            }
+        }
+        edits.rename_in_output(index, Field::DOCUMENT_CODEC)?;
+        edits.elements[index].tag = Field::DOCUMENT_CODEC.to_owned();
+        documents.insert(index);
+    }
     if profile == ProfileId::V8_5_4 {
         validate_2_22_properties(&edits)?;
     }
@@ -696,6 +730,9 @@ fn project_form(
             if let Some(colour) = colour {
                 store_fact_slot(rule.source, colour, None, Some(&mut item), None)?;
             }
+        }
+        if documents.contains(&element) {
+            item.tag = Field::REPRESENTABLE.to_owned();
         }
         facts.items.insert(id, item);
     }
@@ -791,9 +828,19 @@ fn report_state_of(
     let Some(configuration) = source.and_then(MetadataSource::configuration_uuid) else {
         return Ok(None);
     };
+    let quiet_main = !common
+        && form_type == ibcmd_form_schema::FormRootPropertyBagSchema::MAIN_REPORT_FORM
+        && ["Events", "CommandSet", "Commands", "ChildItems"]
+            .iter()
+            .all(|tag| edits.direct_children(root, tag).is_empty())
+        && edits
+            .direct_children(root, "AutoCommandBar")
+            .iter()
+            .all(|&bar| edits.elements[bar].children.is_empty());
     Ok(Some(ReportState {
         report,
         configuration,
+        quiet_main,
     }))
 }
 
@@ -844,6 +891,15 @@ fn store_fact_slot(
 
 pub(crate) fn extra_period_scalar(name: &str, value: Option<&str>) -> bool {
     sweep::period_companion(name, value)
+        || FACT_RULES.iter().any(|rule| {
+            rule.is_period_companion()
+                && rule.element == name
+                && value.is_none_or(|xml| {
+                    rule.values_for(ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG)
+                        .iter()
+                        .any(|entry| entry.xml == Some(xml))
+                })
+        })
         || slots::property(ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG, name).is_some_and(
             |spec| {
                 !spec.wire_mappings.is_empty()
@@ -933,6 +989,26 @@ fn apply_declarative_load_rules(
             continue;
         }
         let encoded = match rule.object {
+            FactObject::EmptyItemReference => match take_subtree(edits, element, rule.element)? {
+                Some(index)
+                    if layout != FormLayout::V8_3
+                        && edits.elements[index].self_closing
+                        && item_attribute(edits, index, "type")?.as_deref()
+                            == Some("xs:string")
+                        && item_attribute(edits, index, "nil")?.is_none() =>
+                {
+                    Some("-1".to_owned())
+                }
+                Some(_) => bail!("unsupported {tag}.{} reference", rule.element),
+                None => None,
+            },
+            FactObject::StringKey => match take(edits, element, rule.element)? {
+                Some(_) if layout == FormLayout::V8_3 => {
+                    bail!("Table.{} requires 8.5 storage", rule.element)
+                }
+                Some(value) => Some(quote_1c(&quick_xml::escape::unescape(&value)?)),
+                None => None,
+            },
             FactObject::Localized => match take_subtree(edits, element, rule.element)? {
                 Some(sub) => Some(localized_member(edits, sub).context(rule.element)?),
                 None => None,
@@ -1396,32 +1472,107 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
 }
 
 fn load_table(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFacts) -> Result<()> {
-    // Member 11 says whether the table sets its command bar visibility, 12
-    // which: false 0, true 1, auto 2 -- or, unset, the bar location's own
-    // reading (None 0, Top/Bottom 1, absent 2).
-    let bar = take(edits, element, "ShowCommandBar")?;
+    use rules::TableCommandBar;
+
+    let shown = take(edits, element, "ShowCommandBar")?;
     let location = peek(edits, element, "CommandBarLocation")?;
-    let (set, which) = match bar.as_deref() {
-        Some("false") => ("1", "0"),
-        Some("true") => ("1", "1"),
-        Some("auto") => ("1", "2"),
-        Some(other) => bail!("<Table> ShowCommandBar {other} has no 8.5 code"),
-        None => (
-            "0",
-            match location.as_deref() {
-                Some("None") => "0",
-                Some("Top" | "Bottom") => "1",
-                None => "2",
-                Some(other) => bail!("<Table> CommandBarLocation {other} has no 8.5 code"),
-            },
-        ),
-    };
-    item.tail.insert(11, set.to_owned());
-    item.tail.insert(12, which.to_owned());
+    let parent = edits.elements[element]
+        .parent
+        .map(|index| edits.elements[index].tag.as_str());
+    let bar = TableCommandBar::from_xml(parent, location.as_deref(), shown.as_deref())
+        .map_err(|error| anyhow!("Table.{error}"))?;
+    if bar.location != location.as_deref() {
+        if let Some(value) = bar.location {
+            put(edits, element, "CommandBarLocation", value)?;
+        } else {
+            take(edits, element, "CommandBarLocation")?;
+        }
+    }
+    item.tail
+        .insert(TableCommandBar::SET_SLOT, u8::from(bar.set).to_string());
+    item.tail
+        .insert(TableCommandBar::VALUE_SLOT, bar.value.to_owned());
     match take(edits, element, "ComplexSettingsViewMode")?.as_deref() {
         None => {}
         Some("Show") => item.complex_settings_view_mode = true,
         Some(other) => bail!("<Table> ComplexSettingsViewMode {other} has no 8.5 code"),
+    }
+    Ok(())
+}
+
+/// A patch retains the inherited body. Native reimport still sets the flag
+/// in its field tables. Match both IDs and require the stored location and
+/// dormant value to agree before changing that single byte.
+pub(crate) fn materialize_snapshot_bars(edits: &XmlEdits<'_>, body: &mut String) -> Result<()> {
+    use ibcmd_form_schema::{FormTableSchema, form_control_record_id};
+    use rules::TableCommandBar;
+
+    let mut requests = BTreeMap::new();
+    for (index, table) in edits.elements.iter().enumerate() {
+        let Some(parent) = table.parent else { continue };
+        if table.tag != FormTableSchema::XML_TAG
+            || !edits.direct_children(index, "ShowCommandBar").is_empty()
+        {
+            continue;
+        }
+        let owner = match edits.elements[parent].tag.as_str() {
+            Field::REPRESENTABLE => Field::DOCUMENT_CODEC,
+            tag => tag,
+        };
+        if !FIELD_TAGS.contains(&owner) {
+            continue;
+        }
+        let location = peek(edits, index, "CommandBarLocation")?;
+        let bar = TableCommandBar::from_xml(Some(owner), location.as_deref(), None)
+            .map_err(|error| anyhow!("BaseForm.Table.{error}"))?;
+        let key = (
+            item_attribute(edits, parent, "id")?.context("missing snapshot field id")?,
+            item_attribute(edits, index, "id")?.context("missing snapshot table id")?,
+        );
+        if requests.insert(key, bar).is_some() {
+            bail!("ambiguous snapshot table");
+        }
+    }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let layout = crate::FormBodyContainer::parse(body)?.layout_range;
+    if !ibcmd_form_body::layout_8_5_1::has_valid_form_root_8_5_1_trailer(&body[layout.clone()]) {
+        return Ok(());
+    }
+    let mut stack = vec![layout.start];
+    let mut matched = std::collections::BTreeSet::new();
+    let mut flags = Vec::new();
+    while let Some(start) = stack.pop() {
+        let fields = crate::scan_braced_fields(body, start)?;
+        stack.extend(fields.iter().filter_map(|range| {
+            let nested = body[range.clone()].strip_prefix('{')?;
+            (!nested.starts_with('#')).then_some(range.start)
+        }));
+        let raw = fields.iter().map(|r| &body[r.clone()]).collect::<Vec<_>>();
+        let Some(slot) = Field::modern_table_slot(&raw) else {
+            continue;
+        };
+        let Some(field_id) = form_control_record_id(&raw) else {
+            continue;
+        };
+        let table = crate::scan_braced_fields(body, fields[slot].start)?;
+        let values = table.iter().map(|r| &body[r.clone()]).collect::<Vec<_>>();
+        let Some(id) = form_control_record_id(&values) else {
+            continue;
+        };
+        let Some(bar) = requests.get(&(field_id.to_owned(), id.to_owned())) else {
+            continue;
+        };
+        if !matched.insert((field_id, id)) {
+            bail!("ambiguous stored snapshot table");
+        }
+        if let Some(flag) = crate::stored_table::snapshot_bar_flag(body, &table, bar)? {
+            flags.push(flag);
+        }
+    }
+    for flag in flags {
+        body.replace_range(flag, "1");
     }
     Ok(())
 }
@@ -1644,7 +1795,10 @@ fn is_font_8_3(members: &[Node]) -> bool {
         return false;
     }
     match kind {
-        "3" => (members.len() == 5 && mask == "0") || is_height_only_auto_font_tuple(members),
+        ibcmd_form_schema::FormFontMaskLayout::AUTO_KIND => {
+            (members.len() == 5 && mask == ibcmd_form_schema::FormFontMaskLayout::EMPTY_MASK)
+                || is_single_property_auto_font_tuple(members)
+        }
         "1" | "2" => matches!(members[3], Node::List(_)),
         _ => false,
     }
@@ -2166,7 +2320,16 @@ impl UpConversion<'_> {
                 bail!("form item {id} (kind {kind}) carries no property bag at member {slot}");
             };
             let bag_revision = bag.first().and_then(leaf).unwrap_or_default().to_owned();
-            let (bag_v8_5_1, bag_defaults) = up_bag(&revision, &kind, &bag_revision, bag.len())
+            let document = facts.is_some_and(|f| f.tag == Field::REPRESENTABLE);
+            let (bag_v8_5_1, bag_defaults) = if document {
+                if !self.facts.xml_2_22 || revision != Field::RECORD || kind != Field::DOCUMENT_KIND
+                    || bag_revision != Field::DOCUMENT_BAG || bag.len() != Field::DOCUMENT_BAG_LEN {
+                    bail!("unexpected RepresentableDocumentField property bag");
+                }
+                Some(("0", &[] as &[&str]))
+            } else {
+                up_bag(&revision, &kind, &bag_revision, bag.len())
+            }
                 .ok_or_else(|| {
                     anyhow!(
                         "form item {id} (revision {revision}, kind {kind}) carries a property bag {{{bag_revision},...}} of {} members 8.5 does not name",
@@ -2204,6 +2367,9 @@ impl UpConversion<'_> {
             {
                 bail!("form item {id} names bag member {index}, which its 8.5 bag does not append");
             }
+            if document {
+                members[Field::KIND + prefix] = Node::Leaf(Field::REPRESENTABLE_KIND.to_owned());
+            }
         } else if let Some(facts) = facts
             && (!facts.bag_tail.is_empty() || !facts.bag.is_empty())
         {
@@ -2234,6 +2400,48 @@ impl UpConversion<'_> {
     }
 }
 
+/// The state common to freshly initialized report bags in both layouts.
+pub(crate) fn report_state_values(
+    report: &str,
+    configuration: &str,
+    script: ConfigurationScriptVariant,
+) -> impl Iterator<Item = (&'static str, String)> {
+    // The stored value follows the script. The display text in keys 17
+    // and 18 stayed the same for both scripts and both language codes.
+    const DISPLAY: &str = "{\"S\",\"Основной\"}";
+    let variant = match script {
+        ConfigurationScriptVariant::Russian => DISPLAY,
+        ConfigurationScriptVariant::English => "{\"S\",\"Default\"}",
+    };
+    let variants = format!(
+        "{{\"#\",{},{{6,{},0,0,\
+{{1,{{{},{{\"Основной\",0,{variant},{{4,0,{{0}},\"\",-1,-1,0,0,\"\"}},0,0,\"\"}}}}}},\
+{{\"Pattern\"}},0,0}}}}",
+        form_commands::FORM_VALUE_LIST_TYPE_UUID,
+        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
+        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
+    );
+    let urn = |property: u8| format!("{{\"S\",\"urn:form:md:{property}:{configuration}\"}}");
+    let values = [
+        urn(14),
+        urn(13),
+        urn(16),
+        urn(15),
+        format!("{{\"S\",{}}}", quote_1c(report)),
+        variant.to_owned(),
+        "{\"B\",0}".to_owned(),
+        "{\"U\"}".to_owned(),
+        "{\"B\",0}".to_owned(),
+        variants,
+        DISPLAY.to_owned(),
+        "{\"S\",\"\"}".to_owned(),
+        format!("{{\"S\",\"{}\"}}", form_commands::NIL_UUID),
+    ];
+    ibcmd_form_schema::FormRootPropertyBagSchema::REPORT_STORED_STATE_KEYS
+        .into_iter()
+        .zip(values)
+}
+
 /// The report state of a report form's root bag (member 18: a count, then
 /// that many key/value pairs, keys ascending), as the 8.5.1.1150 BSP forms
 /// store it beside the keys the 8.3.27 writer takes from `Form.xml` (5, 6,
@@ -2245,18 +2453,9 @@ impl UpConversion<'_> {
 /// state (ERP УХ: 210 of 212, the other two external-report copies).
 fn add_report_state(members: &mut Vec<Node>, state: &ReportState) -> Result<()> {
     const BAG: usize = 18;
-    const VARIANT: &str = "{\"S\",\"Основной\"}";
     let empty_reference = format!(
         "{{\"#\",{},{{0,\"\"}}}}",
         form_commands::FORM_REPORT_ATTRIBUTE_REF_UUID
-    );
-    let variants = format!(
-        "{{\"#\",{},{{6,{},0,0,\
-{{1,{{{},{{\"Основной\",0,{{\"S\",\"Основной\"}},{{4,0,{{0}},\"\",-1,-1,0,0,\"\"}},0,0,\"\"}}}}}},\
-{{\"Pattern\"}},0,0}}}}",
-        form_commands::FORM_VALUE_LIST_TYPE_UUID,
-        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
-        form_commands::FORM_REPORT_VARIANT_LIST_ITEM_UUID,
     );
     let count: usize = members
         .get(BAG)
@@ -2281,32 +2480,21 @@ fn add_report_state(members: &mut Vec<Node>, state: &ReportState) -> Result<()> 
     if !pairs.contains_key(&7) {
         bail!("the report form root bag holds no report form type (key 7)");
     }
-    let urn = |property: u8| {
-        format!(
-            "{{\"S\",\"urn:form:md:{property}:{}\"}}",
-            state.configuration
-        )
-    };
     let defaults = [
         (5, empty_reference.clone()),
         (6, empty_reference.clone()),
-        (8, urn(14)),
-        (9, urn(13)),
-        (10, urn(16)),
-        (11, urn(15)),
-        (12, format!("{{\"S\",{}}}", quote_1c(&state.report))),
-        (13, VARIANT.to_owned()),
-        (14, "{\"B\",0}".to_owned()),
-        (15, "{\"U\"}".to_owned()),
-        (16, "{\"B\",0}".to_owned()),
-        (17, variants),
-        (18, VARIANT.to_owned()),
-        (19, "{\"S\",\"\"}".to_owned()),
         (20, empty_reference),
-        (22, format!("{{\"S\",\"{}\"}}", form_commands::NIL_UUID)),
         (23, "{\"N\",0}".to_owned()),
     ];
-    for (key, value) in defaults {
+    // This older 8.5 path fills vacancies only. Fresh imports already
+    // carry the measured script-specific values when available.
+    let stored = report_state_values(
+        &state.report,
+        &state.configuration,
+        ConfigurationScriptVariant::Russian,
+    )
+    .map(|(key, value)| (key.parse::<u32>().expect("numeric report key"), value));
+    for (key, value) in defaults.into_iter().chain(stored) {
         if let std::collections::btree_map::Entry::Vacant(entry) = pairs.entry(key) {
             entry.insert(node_of(&value)?);
         }
@@ -2413,7 +2601,19 @@ pub(crate) fn compile_form_8_5_with_defaults(
     mut defaults: crate::RootPatchDefaults,
 ) -> Result<String> {
     let xml = std::str::from_utf8(form_xml).context("8.5 Form.xml is not valid UTF-8")?;
-    let (xml20, facts) = down_convert_xml_2_21_form_as(xml, source, items_root, layout)?;
+    let (xml20, mut facts) = down_convert_xml_2_21_form_as(xml, source, items_root, layout)?;
+    // The native 2.21 and 2.22 imports leave this bag empty of variant
+    // state. Do not reintroduce it when promoting a fresh quiet main form.
+    if defaults.fresh_ordinary
+        && facts
+            .report_state
+            .as_ref()
+            .is_some_and(|state| state.quiet_main)
+        && let Some(config) = source.and_then(crate::dynamic_list::automatic::configuration)
+        && ConfigurationScriptVariant::from_metadata_name(&config.script_variant).is_some()
+    {
+        facts.report_state = None;
+    }
     // The projected root says 2.20 even when Gantt settings use 2.22.
     defaults.projected_from_xml_2_22 = is_xml_2_22_form(form_xml);
     defaults.native_8_5_layout = layout == FormLayout::V8_5_1;
@@ -2665,6 +2865,7 @@ mod tests {
         members.push(Node::Leaf("tail".to_owned()));
         let state = ReportState {
             report: "Отчет.Пример".to_owned(),
+            quiet_main: false,
             configuration: "11111111-2222-3333-4444-555555555555".to_owned(),
         };
         add_report_state(&mut members, &state).unwrap();
@@ -2716,6 +2917,8 @@ mod tests {
     fn auto_font_up_conversion_keeps_known_profiles_and_unknown_bytes() {
         for (input, expected) in [
             ("{7,3,0,1,100}", "{8,3,0,1,100}"),
+            ("{7,3,4,700,1,100}", "{8,3,4,700,1,100}"),
+            ("{7,3,8,1,1,100}", "{8,3,8,1,1,100}"),
             (
                 "{7,1,3,{1},120,\"Arial\",1,100}",
                 "{8,1,3,{1},120,\"Arial\",1,100}",
@@ -2733,6 +2936,8 @@ mod tests {
             "{8,3,2,90,1,100}",
             "{7,3,0,90,1,100}",
             "{7,3,4,90,1,100}",
+            "{7,3,8,0,1,100}",
+            "{7,3,4,700,1,110}",
             "{7,3,514,90,1,100}",
             "{7,3,2,90,91,1,100}",
             "{7,3,2,\"90\",1,100}",
@@ -2765,6 +2970,17 @@ mod tests {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\">\r\n\t<ChildItems>\r\n\t\t<Table name=\"Rows\" id=\"1\">\r\n{property}\t\t</Table>\r\n\t</ChildItems>\r\n</Form>"
         )
+    }
+
+    #[test]
+    fn explicit_table_visibility_cannot_hide_an_unknown_location() {
+        for (location, shown) in [("Side", "auto"), ("Bottom", "sometimes")] {
+            let xml = hierarchy_table(&format!(
+                "\t\t\t<CommandBarLocation>{location}</CommandBarLocation>\r\n\
+                 \t\t\t<ShowCommandBar>{shown}</ShowCommandBar>\r\n"
+            ));
+            assert!(down_convert_xml_2_21_form(&xml, None, None).is_err());
+        }
     }
 
     #[test]

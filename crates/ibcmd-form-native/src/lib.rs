@@ -2838,6 +2838,7 @@ pub fn format_table_tail(tail: &NativeTableTail<'_>) -> Option<String> {
 /// property of the source decides -- the same class of fact as the navigator
 /// record. It is written as 0, which is what the other 32 568 carry.
 pub struct NativeTableAddition<'a> {
+    pub user_visible: Option<&'a str>,
     pub id: &'a str,
     /// Member 5: search string 0, view status 1, search control 2.
     pub kind: u8,
@@ -2858,6 +2859,7 @@ pub struct NativeTableAddition<'a> {
     pub extended_tooltip: &'a str,
     /// Member 19: the id of the item `<AdditionSource><Item>` names.
     pub source_item: &'a str,
+    pub source_kind: u8,
     /// Member 20: the count of the addition's own children, then a
     /// `<kind uuid>,<record>` pair per child -- the group child grammar (1 of
     /// 1; `0` in 36 349).
@@ -2919,9 +2921,12 @@ fn format_table_addition_with_identity(
         "0",
     )?;
     Some(format!(
-        "{{5,{identity},0,0,0,{kind},{name},{title},{tooltip_title},{visible},{enabled},\
+        "{{5,{identity},0,0,{rights},{kind},{name},{title},{tooltip_title},{visible},{enabled},\
          {tooltip_representation},1,{payload},1,{context_menu},1,{extended_tooltip},2,\
          {source_member},{children},{align},3,{importance}}}",
+        rights = addition
+            .user_visible
+            .map_or_else(|| "0".to_owned(), |value| format!("1,{value}")),
         kind = addition.kind,
         name = quoted(addition.name),
         title = addition.title,
@@ -2936,7 +2941,7 @@ fn format_table_addition_with_identity(
         source_member = if addition.source_item == "-1" {
             "{-1,-1}".to_string()
         } else {
-            format!("{{{},{}}}", addition.source_item, addition.kind)
+            format!("{{{},{}}}", addition.source_item, addition.source_kind)
         },
         children = addition.children,
     ))
@@ -2978,7 +2983,20 @@ pub fn format_view_status_addition_payload(
     auto_max_width: bool,
     horizontal_stretch: Option<bool>,
 ) -> Option<String> {
-    // `1` is `Center`, as the exporter reads member 11 of the option tuple.
+    format_view_status_addition_payload_with_border(
+        horizontal_location,
+        auto_max_width,
+        horizontal_stretch,
+        ibcmd_format_schema::form::DEFAULT_BORDER_8_3_BRACE,
+    )
+}
+
+pub fn format_view_status_addition_payload_with_border(
+    horizontal_location: Option<&str>,
+    auto_max_width: bool,
+    horizontal_stretch: Option<bool>,
+    border: &str,
+) -> Option<String> {
     let location = root_code(
         horizontal_location,
         &[
@@ -2992,7 +3010,7 @@ pub fn format_view_status_addition_payload(
     Some(format!(
         "{{1,0,{stretch},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},{{3,4,{{0}}}},\
          {{7,3,0,1,100}},{{7,3,0,1,100}},\
-         {{3,0,{{0}},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}},{location},{{0,1,0}},\
+         {border},{location},{{0,1,0}},\
          {auto_max_width},0,0}}",
         auto_max_width = u8::from(auto_max_width),
         stretch = native_tristate(horizontal_stretch),
@@ -3196,9 +3214,12 @@ pub fn format_native_control_border(style: Option<&str>, width: &str) -> Option<
         None => "0".to_string(),
         Some(style) => ibcmd_1c_vocab::border::control_border_code(style)?.to_string(),
     };
-    Some(format!(
-        "{{3,0,{{0}},{code},{width},0,{DEFAULT_APPEARANCE_UUID}}}"
-    ))
+    let appearance = if code == "0" && width == "0" {
+        "00000000-0000-0000-0000-000000000000"
+    } else {
+        DEFAULT_APPEARANCE_UUID
+    };
+    Some(format!("{{3,0,{{0}},{code},{width},0,{appearance}}}"))
 }
 
 /// The `{4,…}` picture reference member 1 of a picture decoration's payload
@@ -5567,10 +5588,23 @@ pub fn format_table_item(table: &NativeTableItem<'_>) -> String {
 /// The one slot that separates it from a context menu is the marker `9`, and
 /// the tail carries `{0,0,1}` where a context menu carries `{1,1}`.
 pub fn format_empty_auto_command_bar(id: &str, name: &str) -> String {
+    empty_command_bar(
+        &format!("{{{id},{FORM_ITEM_NAMESPACE_UUID}}}"),
+        name,
+        "{0,0,1}",
+    )
+}
+
+/// The 8.5 importer creates an anonymous bar if the table omits it. Its
+/// anonymous identity bypasses the named group's payload upgrade.
+pub fn format_implicit_table_command_bar(name: &str) -> String {
+    empty_command_bar("{0}", name, "{1,0,1,0}")
+}
+
+fn empty_command_bar(identity: &str, name: &str, payload: &str) -> String {
     format!(
-        "{{22,{{{id},{ns}}},0,0,0,9,{name},{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},\
-         {{7,3,0,1,100}},{{0,0,0}},1,{{0,0,1}},0,1,0,0,0,3,3,0}}",
-        ns = FORM_ITEM_NAMESPACE_UUID,
+        "{{22,{identity},0,0,0,9,{name},{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},\
+         {{7,3,0,1,100}},{{0,0,0}},1,{payload},0,1,0,0,0,3,3,0}}",
         name = quoted(name),
     )
 }
@@ -5648,6 +5682,11 @@ const DATA_PATH_INDEX_UUID: &str = "e67e2953-cebe-4d97-bb93-12b17e6384f8";
 /// The marker a column of a `<Columns><AdditionalColumns table="…">` block
 /// carries; 3 835 segments of the corpus need it.
 const DATA_PATH_ADDITIONAL_COLUMN_UUID: &str = "5bdad865-f2c5-434b-8041-ba4aad3b6687";
+
+/// A form-declared column uses the same segment in data paths and appearance filters.
+pub fn additional_column_segment(id: &str) -> String {
+    format!("{{{id},{DATA_PATH_ADDITIONAL_COLUMN_UUID}}}")
+}
 
 /// `<Object>.SettingsComposer` -- a platform uuid, not a configuration one.
 const DATA_PATH_SETTINGS_COMPOSER_UUID: &str = "b9754f01-29e9-11d6-a3c7-0050bae0a776";
@@ -6518,7 +6557,7 @@ fn resolve_data_path_tokens<'a>(
                     DataPathContext::Meta { .. } | DataPathContext::DynamicList
                 )
             }) {
-                let segment = format!("{{{},{DATA_PATH_ADDITIONAL_COLUMN_UUID}}}", extra.id);
+                let segment = additional_column_segment(&extra.id);
                 note_data_path_step(|| {
                     let parent = attribute.and_then(|entry| entry.types.first())?;
                     Some((segment.clone(), parent.clone()))
@@ -6808,7 +6847,7 @@ fn resolve_metadata_data_path_part(
     }
     if let Some(extra) = extra {
         return Some((
-            format!("{{{},{DATA_PATH_ADDITIONAL_COLUMN_UUID}}}", extra.id),
+            additional_column_segment(&extra.id),
             data_path_context_for_types(&extra.types),
         ));
     }

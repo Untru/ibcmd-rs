@@ -5024,6 +5024,9 @@ fn document_field_option_fields_for_test(discriminator: &str) -> Vec<String> {
         // fixture used to carry the two the other way round, which is the
         // pairing the platform contradicts on all 7 of its calendar fields.
         options[6] = "0".to_string();
+        for (_, slot) in FormFieldSchema::CALENDAR_DATES {
+            options[slot] = FormFieldSchema::EMPTY_DATE.to_owned();
+        }
         options[15] = "1".to_string();
         options[16] = "6".to_string();
         options[17] = "2".to_string();
@@ -13339,6 +13342,26 @@ fn extracts_regular_table_search_history_command_set_from_layout_field() {
             "SortListDesc",
         ]
     );
+}
+
+#[test]
+fn unknown_addition_source_type_refuses_the_named_property() {
+    let item = parse_form_child_item(
+        r#"{6,{44,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,1,"Probe",{1,0},{1,0},1,1,0,1,{1,0},0,0,0,0,0,{25,99}}"#,
+        None,
+        None,
+        &BTreeMap::from([("25".to_string(), "Rows".to_string())]),
+        &BTreeMap::new(),
+        &[],
+        &BTreeMap::new(),
+    ).unwrap();
+    assert!(matches!(
+        super::format_form_child_item_xml(&item, 1, true),
+        Err(FormSchemaWriteError::UnwrittenControlProperty {
+            property: "AdditionSource.Type",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -24145,13 +24168,14 @@ fn the_smaller_owners_write_their_moved_properties_in_the_native_order() {
         r#"{22,{58,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"RowsBar",{1,0},{1,0},0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{0,0,1},0,1,0,0,0,3,3,0}"#,
     );
 
-    for tag in [
-        "SearchStringAddition",
-        "SearchControlAddition",
-        "ViewStatusAddition",
+    for (tag, code) in [
+        ("SearchStringAddition", "0"),
+        ("SearchControlAddition", "2"),
+        ("ViewStatusAddition", "1"),
     ] {
         let mut addition = base.clone();
         addition.tag = tag;
+        addition.item_type = parse_form_search_addition_type(code);
         addition.auto_command_bar_empty_element = false;
         addition.enabled = Some(false);
         addition.addition_source_item = Some("Список".to_string());
@@ -27724,6 +27748,16 @@ fn revision_ten_check_box_option_block_names_its_check_box_type() {
     assert_eq!(item.tag, "CheckBoxField");
     assert_eq!(item.name, "СтандартныйСчетФактура");
     assert_eq!(item.check_box_type, Some("Tumbler"));
+    assert!(
+        item.measured
+            .contains(&("ItemTitleHeight", measured_slots::Value::Required))
+    );
+    assert!(
+        !item
+            .measured
+            .iter()
+            .any(|(key, _)| *key == "PropertyBag.Revision")
+    );
 }
 
 /// `LocationInCommandBar` at the coordinate revision `29` keeps it in.

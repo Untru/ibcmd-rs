@@ -21,6 +21,19 @@ pub fn is_catalog_section_path(path: &str, attribute: &str, ty: &str, main: bool
         })
 }
 
+/// Native names an anonymous table bar in the configuration's script language.
+pub fn implicit_table_bar_name(
+    table: &str,
+    script: crate::metadata_record_upgrades::ConfigurationScriptVariant,
+) -> String {
+    use crate::metadata_record_upgrades::ConfigurationScriptVariant;
+    let suffix = match script {
+        ConfigurationScriptVariant::Russian => "КоманднаяПанель",
+        ConfigurationScriptVariant::English => "CommandBar",
+    };
+    format!("{table}{suffix}")
+}
+
 /// The implicit search services of a bound table, in storage
 /// order: XML tag, Designer's name suffix, and AdditionSource.Type.
 pub const IMPLICIT_TABLE_ADDITIONS: [(&str, &str, &str); 3] = [

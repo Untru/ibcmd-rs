@@ -16,11 +16,22 @@ pub const F_EXTENSION_PURPOSE: FieldId = FieldId("ConfigurationExtensionPurpose"
 pub const F_KEEP_MAPPING: FieldId = FieldId("KeepMappingToExtendedConfigurationObjectsByIDs");
 pub const F_NAME_PREFIX: FieldId = FieldId("NamePrefix");
 pub const F_CONFIG_EXT_COMPAT_MODE: FieldId = FieldId("ConfigurationExtensionCompatibilityMode");
+pub const F_WINDOW_MODE: FieldId = FieldId("MainClientApplicationWindowMode");
+pub const F_WINDOW_INTERFACE: FieldId = FieldId("MainClientApplicationWindowInterfaceVariant");
+pub const F_THEME: FieldId = FieldId("ClientApplicationTheme");
 pub const F_DEFAULT_RUN_MODE: FieldId = FieldId("DefaultRunMode");
 pub const F_USE_PURPOSES: FieldId = FieldId("UsePurposes");
 pub use crate::basic_form::{USE_PURPOSE_VALUES, USE_PURPOSES_GUID};
 pub const F_SCRIPT_VARIANT: FieldId = FieldId("ScriptVariant");
 pub const F_DEFAULT_INTERFACE: FieldId = FieldId("DefaultInterface");
+pub const MOBILE_URLS_SLOT: usize = 54;
+pub const MOBILE_URL_MARKER: &str = "#";
+pub const MOBILE_URL_REVISION: &str = "0";
+pub const MOBILE_URL_ELEMENT: &str = "Value";
+pub const MOBILE_URL_TYPE: &str = "app:MobileApplicationURL";
+pub const MOBILE_URL_CLASS_ID: &str = "75978d46-0060-4051-9c7e-ee13dd829d2b";
+pub const F_RESTRICTION_ROLES: FieldId = FieldId("StandaloneConfigurationRestrictionRoles");
+pub const F_APPEARANCE_TEMPLATE: FieldId = FieldId("DefaultReportAppearanceTemplate");
 pub const F_ADDITIONAL_DICTIONARIES: FieldId = FieldId("AdditionalFullTextSearchDictionaries");
 pub const F_DEFAULT_ROLES: FieldId = FieldId("DefaultRoles");
 pub const F_VENDOR: FieldId = FieldId("Vendor");
@@ -33,6 +44,23 @@ pub const F_COMMON_SETTINGS_STORAGE: FieldId = FieldId("CommonSettingsStorage");
 pub const F_REPORTS_USER_SETTINGS_STORAGE: FieldId = FieldId("ReportsUserSettingsStorage");
 pub const F_REPORTS_VARIANTS_STORAGE: FieldId = FieldId("ReportsVariantsStorage");
 pub const F_FORM_DATA_SETTINGS_STORAGE: FieldId = FieldId("FormDataSettingsStorage");
+pub const F_DYNAMIC_LISTS_STORAGE: FieldId = FieldId("DynamicListsUserSettingsStorage");
+pub const F_URL_STORAGE: FieldId = FieldId("URLExternalDataStorage");
+pub const F_DYNAMIC_LIST_FORM: FieldId = FieldId("DefaultDynamicListSettingsForm");
+pub const F_HISTORY_FORM: FieldId = FieldId("DefaultDataHistoryChangeHistoryForm");
+pub const F_VERSION_FORM: FieldId = FieldId("DefaultDataHistoryVersionDataForm");
+pub const F_DIFFERENCES_FORM: FieldId = FieldId("DefaultDataHistoryVersionDifferencesForm");
+pub const F_USERS_CHOICE_FORM: FieldId = FieldId("DefaultCollaborationSystemUsersChoiceForm");
+pub const AUXILIARY_FORMS: [FieldId; 8] = [
+    FieldId("AuxiliaryReportForm"),
+    FieldId("AuxiliaryReportVariantForm"),
+    FieldId("AuxiliaryReportSettingsForm"),
+    FieldId("AuxiliaryDynamicListSettingsForm"),
+    FieldId("AuxiliaryDataHistoryChangeHistoryForm"),
+    FieldId("AuxiliaryDataHistoryVersionDataForm"),
+    FieldId("AuxiliaryDataHistoryVersionDifferencesForm"),
+    FieldId("AuxiliaryCollaborationSystemUsersChoiceForm"),
+];
 pub const F_DEFAULT_REPORT_FORM: FieldId = FieldId("DefaultReportForm");
 pub const F_DEFAULT_REPORT_VARIANT_FORM: FieldId = FieldId("DefaultReportVariantForm");
 pub const F_DEFAULT_REPORT_SETTINGS_FORM: FieldId = FieldId("DefaultReportSettingsForm");
@@ -361,7 +389,7 @@ pub static EXTENSION_PURPOSE_VALUES: ValueMap = ValueMap::new(&[
     },
 ]);
 
-// Ordinary roots have two measured modes. Extensions also store Auto.
+// Ordinary roots and extensions share the three stored run modes.
 const ORDINARY: EnumEntry = EnumEntry {
     brace: "0",
     xml: Some("OrdinaryApplication"),
@@ -372,14 +400,13 @@ const MANAGED: EnumEntry = EnumEntry {
     xml: Some("ManagedApplication"),
     edt: Some("ManagedApplication"),
 };
-pub const MAIN_RUN_MODES: ValueMap = ValueMap::new(&[ORDINARY, MANAGED]);
 
 // The mobile value is evidenced only on extension reads. The ordinary
 // reader and the descriptor writer both require this smaller vocabulary.
 pub const ROOT_STORED_PURPOSES: ValueMap =
     ValueMap::new(&[crate::basic_form::PLATFORM_APPLICATION]);
 
-pub static DEFAULT_RUN_MODE_VALUES: ValueMap = ValueMap::new(&[
+pub const MAIN_RUN_MODES: ValueMap = ValueMap::new(&[
     ORDINARY,
     MANAGED,
     EnumEntry {
@@ -388,6 +415,8 @@ pub static DEFAULT_RUN_MODE_VALUES: ValueMap = ValueMap::new(&[
         edt: Some("Auto"),
     },
 ]);
+
+pub static DEFAULT_RUN_MODE_VALUES: ValueMap = MAIN_RUN_MODES;
 
 pub static SCRIPT_VARIANT_VALUES: ValueMap = ValueMap::new(&[
     EnumEntry {
@@ -400,6 +429,38 @@ pub static SCRIPT_VARIANT_VALUES: ValueMap = ValueMap::new(&[
         xml: Some("Russian"),
         edt: Some("Russian"),
     },
+]);
+
+const fn designer_option(brace: &'static str, xml: &'static str) -> EnumEntry {
+    EnumEntry {
+        brace,
+        xml: Some(xml),
+        edt: None,
+    }
+}
+
+/// Base descriptor codes. The service version row instead uses the
+/// compatibility mode's packed number, including 80214 for Version8_2_16.
+pub static ROOT_COMPATIBILITY_SENTINELS: ValueMap = ValueMap::new(&[
+    designer_option("2", "Version8_2_13"),
+    designer_option("0", "Version8_2_16"),
+]);
+
+static WINDOW_MODES: ValueMap = ValueMap::new(&[
+    designer_option("0", "Normal"),
+    designer_option("1", "Workplace"),
+    designer_option("2", "FullscreenWorkplace"),
+    designer_option("3", "Kiosk"),
+    designer_option("4", "EmbeddedWorkplace"),
+]);
+static WINDOW_INTERFACES: ValueMap = ValueMap::new(&[
+    designer_option("0", "NavigationLeft"),
+    designer_option("1", "NavigationTop"),
+]);
+static THEMES: ValueMap = ValueMap::new(&[
+    designer_option("0", "Auto"),
+    designer_option("1", "Light"),
+    designer_option("2", "Dark"),
 ]);
 
 const NIL: &str = "00000000-0000-0000-0000-000000000000";
@@ -440,8 +501,8 @@ const SLOTS_V68: &[SlotAccounting] = &[
     SlotAccounting::Field(F_DEFAULT_REPORT_VARIANT_FORM),        // 31
     SlotAccounting::Field(F_DEFAULT_REPORT_SETTINGS_FORM),       // 32
     SlotAccounting::Field(F_USE_PURPOSES),                       // 33
-    SlotAccounting::IgnoredWithDefault(NIL),                     // 34
-    SlotAccounting::IgnoredWithDefault(NIL),                     // 35
+    SlotAccounting::Field(F_DYNAMIC_LISTS_STORAGE),              // 34
+    SlotAccounting::Field(F_DYNAMIC_LIST_FORM),                  // 35
     SlotAccounting::Field(F_MODALITY_USE_MODE),                  // 36
     SlotAccounting::Field(F_DEFAULT_SEARCH_FORM),                // 37
     SlotAccounting::Field(F_INTERFACE_COMPAT_MODE),              // 38
@@ -451,18 +512,18 @@ const SLOTS_V68: &[SlotAccounting] = &[
     SlotAccounting::DeferredUnmodeled,                           // 42
     SlotAccounting::Field(F_CONFIG_EXT_COMPAT_MODE),             // 43
     SlotAccounting::Field(F_EXTENSION_PURPOSE),                  // 44
-    SlotAccounting::IgnoredWithDefault("0"),                     // 45
-    SlotAccounting::IgnoredWithDefault(NIL),                     // 46
-    SlotAccounting::IgnoredWithDefault(NIL),                     // 47
-    SlotAccounting::IgnoredWithDefault(NIL),                     // 48
+    SlotAccounting::Field(F_WINDOW_MODE),                        // 45
+    SlotAccounting::Field(F_HISTORY_FORM),                       // 46
+    SlotAccounting::Field(F_VERSION_FORM),                       // 47
+    SlotAccounting::Field(F_DIFFERENCES_FORM),                   // 48
     SlotAccounting::Field(F_KEEP_MAPPING),                       // 49
-    SlotAccounting::IgnoredWithDefault(NIL),                     // 50
+    SlotAccounting::Field(F_USERS_CHOICE_FORM),                  // 50
     SlotAccounting::DeferredUnmodeled,                           // 51
-    SlotAccounting::IgnoredWithDefault("{0,0}"),                 // 52
+    SlotAccounting::Field(F_RESTRICTION_ROLES),                  // 52
     SlotAccounting::DeferredUnmodeled, // 53: UsedMobileApplicationFunctionalities
-    SlotAccounting::IgnoredWithDefault("{0}"), // 54
-    SlotAccounting::IgnoredWithDefault(NIL), // 55
-    SlotAccounting::IgnoredWithDefault("\"\""), // 56
+    SlotAccounting::DeferredUnmodeled, // 54: MobileApplicationURLs
+    SlotAccounting::Field(F_URL_STORAGE), // 55
+    SlotAccounting::Field(F_APPEARANCE_TEMPLATE), // 56
     SlotAccounting::Field(F_BINARY_DATA_STORAGE_MODE), // 57
     SlotAccounting::IgnoredWithDefault("1"), // 58
     SlotAccounting::DeferredUnmodeled, // 59: AllowedIncomingShareRequestTypes
@@ -485,11 +546,11 @@ const SLOTS_V76: &[SlotAccounting] = &{
         .0
         .copy_from_slice(SLOTS_V68);
     slots[61] = SlotAccounting::IgnoredWithDefault("0");
-    slots[63] = SlotAccounting::IgnoredWithDefault("0");
-    slots[66] = SlotAccounting::IgnoredWithDefault("0");
+    slots[63] = SlotAccounting::Field(F_THEME);
+    slots[66] = SlotAccounting::Field(F_WINDOW_INTERFACE);
     let mut index = 69;
     while index < slots.len() {
-        slots[index] = SlotAccounting::IgnoredWithDefault(NIL);
+        slots[index] = SlotAccounting::Field(AUXILIARY_FORMS[index - 69]);
         index += 1;
     }
     slots[62] = SlotAccounting::FieldPairSecond(F_INTERFACE_COMPAT_MODE);
@@ -592,15 +653,31 @@ pub fn historical_prefix_tail(tag: &str, arity: usize) -> Option<Vec<HistoricalP
             }
             (_, SlotAccounting::Field(id))
                 if *id == F_BINARY_DATA_STORAGE_MODE
-                    || *id == F_BINARY_DATA_BLOCK_STORAGE_USE_MODE =>
+                    || *id == F_BINARY_DATA_BLOCK_STORAGE_USE_MODE
+                    || *id == F_WINDOW_MODE =>
             {
                 HistoricalPrefixTailValue::FieldDefault(*id)
             }
+            (
+                _,
+                SlotAccounting::Field(
+                    F_HISTORY_FORM | F_VERSION_FORM | F_DIFFERENCES_FORM | F_USERS_CHOICE_FORM
+                    | F_URL_STORAGE,
+                ),
+            ) => HistoricalPrefixTailValue::Literal(NIL),
             (51, SlotAccounting::DeferredUnmodeled) => HistoricalPrefixTailValue::PermissionFlags,
+            (_, SlotAccounting::Field(F_RESTRICTION_ROLES)) => {
+                HistoricalPrefixTailValue::Literal("{0,0}")
+            }
+            (_, SlotAccounting::Field(F_APPEARANCE_TEMPLATE)) => {
+                HistoricalPrefixTailValue::Literal("\"\"")
+            }
             (53, SlotAccounting::DeferredUnmodeled) => {
                 HistoricalPrefixTailValue::FunctionalityTable
             }
-            (59, SlotAccounting::DeferredUnmodeled) => HistoricalPrefixTailValue::Literal("{0}"),
+            (MOBILE_URLS_SLOT | 59, SlotAccounting::DeferredUnmodeled) => {
+                HistoricalPrefixTailValue::Literal("{0}")
+            }
             _ => return None,
         };
         tail.push(value);
@@ -722,9 +799,9 @@ const fn reference(
     }
 }
 
-// Measured Designer references. No EDT binding or extension property ID
+// Measured Designer fields. No EDT binding or extension property ID
 // is inferred from the storage slot.
-const fn designer_reference(id: FieldId, value_kind: ValueKind) -> FieldSpec {
+const fn designer_field(id: FieldId, value_kind: ValueKind) -> FieldSpec {
     FieldSpec {
         id,
         property_id: None,
@@ -741,6 +818,27 @@ const fn designer_reference(id: FieldId, value_kind: ValueKind) -> FieldSpec {
         edt: None,
         si: None,
     }
+}
+
+const fn root_reference(id: FieldId, kind: &'static str) -> FieldSpec {
+    designer_field(
+        id,
+        ValueKind::DesignTimeRef {
+            expected_kind: Some(kind),
+        },
+    )
+}
+
+const fn designer_enum(
+    id: FieldId,
+    values: &'static ValueMap,
+    default: &'static str,
+    profile: ProfileId,
+) -> FieldSpec {
+    let mut field = designer_field(id, ValueKind::Enum(values));
+    field.min_profile = profile;
+    field.xml.default_xml = Some(default);
+    field
 }
 
 const FIELDS_V8_3_27: &[FieldSpec] = &[
@@ -1026,10 +1124,10 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         }),
         si: None,
     },
-    designer_reference(
+    designer_field(
         F_ADDITIONAL_DICTIONARIES,
         ValueKind::DesignTimeRefList {
-            expected_kind: Some("CommonTemplate"),
+            expected_kind: Some("CommonTemplate|Constant"),
         },
     ),
     reference(
@@ -1056,6 +1154,8 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         "formDataSettingsStorage",
         "SettingsStorage",
     ),
+    root_reference(F_DYNAMIC_LISTS_STORAGE, "SettingsStorage"),
+    root_reference(F_URL_STORAGE, "SettingsStorage"),
     FieldSpec {
         id: F_CONTENT,
         property_id: Some("c6690627-40cf-4741-8719-4e7feb832b84"),
@@ -1096,13 +1196,26 @@ const FIELDS_V8_3_27: &[FieldSpec] = &[
         "defaultReportSettingsForm",
         "CommonForm",
     ),
+    designer_field(F_APPEARANCE_TEMPLATE, ValueKind::Str),
+    root_reference(F_DYNAMIC_LIST_FORM, "CommonForm"),
     reference(
         F_DEFAULT_SEARCH_FORM,
         DEFAULT_SEARCH_FORM_GUID,
         "defaultSearchForm",
         "CommonForm",
     ),
-    designer_reference(
+    root_reference(F_HISTORY_FORM, "CommonForm"),
+    root_reference(F_VERSION_FORM, "CommonForm"),
+    root_reference(F_DIFFERENCES_FORM, "CommonForm"),
+    root_reference(F_USERS_CHOICE_FORM, "CommonForm"),
+    designer_field(
+        F_RESTRICTION_ROLES,
+        ValueKind::DesignTimeRefList {
+            expected_kind: Some("Role"),
+        },
+    ),
+    designer_enum(F_WINDOW_MODE, &WINDOW_MODES, "Normal", ProfileId::V8_3_27),
+    designer_field(
         F_DEFAULT_INTERFACE,
         ValueKind::DesignTimeRef {
             expected_kind: Some("Interface"),
@@ -1391,7 +1504,40 @@ pub const BASE: BaseObjectSchema = BaseObjectSchema {
     child_edt_tag: None,
 };
 
+const fn auxiliary_form(id: FieldId) -> DeltaField {
+    let mut spec = root_reference(id, "CommonForm");
+    spec.min_profile = ProfileId::V8_5_1;
+    DeltaField {
+        spec,
+        xml_anchor: OrderAnchor::Before(F_WINDOW_MODE.0),
+        edt_anchor: None,
+    }
+}
+
 const DELTA_V8_5_1_FIELDS: &[DeltaField] = &[
+    auxiliary_form(AUXILIARY_FORMS[0]),
+    auxiliary_form(AUXILIARY_FORMS[1]),
+    auxiliary_form(AUXILIARY_FORMS[2]),
+    auxiliary_form(AUXILIARY_FORMS[3]),
+    auxiliary_form(AUXILIARY_FORMS[4]),
+    auxiliary_form(AUXILIARY_FORMS[5]),
+    auxiliary_form(AUXILIARY_FORMS[6]),
+    auxiliary_form(AUXILIARY_FORMS[7]),
+    DeltaField {
+        spec: designer_enum(
+            F_WINDOW_INTERFACE,
+            &WINDOW_INTERFACES,
+            "NavigationLeft",
+            ProfileId::V8_5_1,
+        ),
+        xml_anchor: OrderAnchor::Before(F_WINDOW_MODE.0),
+        edt_anchor: None,
+    },
+    DeltaField {
+        spec: designer_enum(F_THEME, &THEMES, "Auto", ProfileId::V8_5_1),
+        xml_anchor: OrderAnchor::Before(F_WINDOW_MODE.0),
+        edt_anchor: None,
+    },
     DeltaField {
         spec: FieldSpec {
             id: F_CAPTION,

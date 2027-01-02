@@ -201,7 +201,17 @@ fn compare_source_files(
                         &rendered_bytes,
                     ))
         } else {
-            strict_import_content_equal(relative, &rendered_bytes, &source_bytes, &mut warning)
+            let generated = if kind == "CF" && path.ends_with("Ext/Form.xml") {
+                ibcmd_xml::source_defaults::project_generated_table_bars(&source_bytes, || {
+                    let config = Path::new("Configuration.xml");
+                    let bytes = fs::read(copy.join(config)).ok()?;
+                    (expected.get(config)? == &digest(&bytes)).then_some(bytes)
+                })
+            } else {
+                None
+            };
+            let source = generated.as_deref().unwrap_or(&source_bytes);
+            strict_import_content_equal(relative, &rendered_bytes, source, &mut warning)
                 || (kind == "CF"
                     && relative == "Configuration.xml"
                     && ibcmd_xml::metadata::matches_configuration_reader_edition(

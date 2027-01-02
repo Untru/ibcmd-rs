@@ -389,7 +389,7 @@ fn rebuild_manifest(active: &Archive, mut rows: BTreeMap<String, Vec<u8>>) -> Re
 }
 
 fn prove_tree(expected: &Path, actual: &Path) -> Result<()> {
-    let diff = crate::mssql_extension_tree_load::diff_trees_normalized(expected, actual)?;
+    let diff = crate::mssql_extension_tree_load::diff_exported_tree(expected, actual)?;
     ensure!(
         diff.changed.is_empty() && diff.added.is_empty() && diff.removed.is_empty(),
         "compiled extension differs from its complete expected source tree: {diff:?}"

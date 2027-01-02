@@ -972,37 +972,16 @@ async fn real_mcp_client_stages_module_and_native_orchestrator_applies() {
         fn inventory(
             path: &std::path::Path,
         ) -> std::collections::BTreeMap<String, (String, String)> {
-            use quick_xml::{Reader, events::Event};
             let bytes = fs::read(path).unwrap();
-            let mut reader = Reader::from_reader(bytes.as_slice());
+            let info = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&bytes).unwrap();
             let mut result = std::collections::BTreeMap::new();
-            loop {
-                match reader.read_event().unwrap() {
-                    Event::Start(element) | Event::Empty(element)
-                        if element.name().as_ref() == b"Metadata" =>
-                    {
-                        let attrs = element
-                            .attributes()
-                            .map(|a| {
-                                let a = a.unwrap();
-                                (
-                                    String::from_utf8(a.key.as_ref().to_vec()).unwrap(),
-                                    String::from_utf8(a.value.into_owned()).unwrap(),
-                                )
-                            })
-                            .collect::<std::collections::BTreeMap<_, _>>();
-                        let version = attrs["configVersion"].clone();
-                        assert_eq!(version.len(), 40);
-                        assert!(version.bytes().all(|b| b.is_ascii_hexdigit()));
-                        assert!(
-                            result
-                                .insert(attrs["name"].clone(), (attrs["id"].clone(), version))
-                                .is_none()
-                        );
-                    }
-                    Event::Eof => break,
-                    _ => {}
+            for entry in info.entries {
+                let version = entry.config_version;
+                if !version.is_empty() {
+                    assert_eq!(version.len(), 40);
+                    assert!(version.bytes().all(|b| b.is_ascii_hexdigit()));
                 }
+                assert!(result.insert(entry.name, (entry.id, version)).is_none());
             }
             assert!(!result.is_empty());
             result

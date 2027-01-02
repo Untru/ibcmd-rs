@@ -12,9 +12,9 @@ use super::{
     TemplateSourceReference, anyhow, bail, build_metadata_text_rows,
     build_role_rights_object_reference_index, decode_base64_mime, dedup_form_item_assets,
     elapsed_ms, escape_xml_element_text, escape_xml_text, ext_picture_file_name,
-    extract_base64_payload, extract_form_body_xml_from_body_detailed_timed,
-    extract_form_item_assets, extract_form_item_assets_from_text, extract_style_body_with_model,
-    form_help_asset_paths, form_owner_reference_name, format_business_process_flowchart_xml,
+    extract_base64_payload, extract_form_body_xml_for_dialect, extract_form_item_assets,
+    extract_form_item_assets_from_text, extract_style_body_with_model, form_help_asset_paths,
+    form_owner_reference_name, format_business_process_flowchart_xml,
     format_client_application_interface_xml, format_command_interface_xml,
     format_exchange_plan_content_xml_with_extension, format_home_page_work_area_xml,
     format_role_rights_xml_for_version, fs, inflate_raw_deflate, is_configuration_module_group,
@@ -33,6 +33,9 @@ use super::{
 #[cfg(test)]
 use super::{MxlDiagnostic, MxlDiagnosticStage};
 use anyhow::Context;
+use ibcmd_compiler_families::compiler::bodies::interface_assets::{
+    StandaloneContentModel, StandalonePriority, parse_standalone_content_plaintext,
+};
 use ibcmd_compiler_families::compiler::families::assets::{
     ConfigRowId, SourceAssetRelationError, SourceAssetRole, SourceAssetRoute,
 };
@@ -187,62 +190,24 @@ pub(super) fn standalone_content_reference_uuids_from_config_rows(
     refs
 }
 
-pub(super) fn standalone_content_reference_uuids_from_blob(bytes: &[u8]) -> BTreeSet<String> {
-    let mut refs = BTreeSet::new();
-    let Ok(inflated) = inflate_raw_deflate(bytes) else {
-        return refs;
-    };
-    let Ok(text) = String::from_utf8(inflated) else {
-        return refs;
-    };
-    let Some(fields) = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0) else {
-        return refs;
-    };
-    if fields.first().map(|field| field.trim()) != Some("2") {
-        return refs;
-    }
-    let Some(count) = fields
-        .get(1)
-        .and_then(|field| field.trim().parse::<usize>().ok())
-    else {
-        return refs;
-    };
-    if fields.len() < 2 + count {
-        return refs;
-    }
-    refs.extend(
-        fields
-            .iter()
-            .skip(2)
-            .take(count)
-            .filter_map(|field| parse_non_zero_uuid(field.trim())),
-    );
+fn standalone_content_from_blob(bytes: &[u8]) -> Result<StandaloneContentModel> {
+    let inflated = inflate_raw_deflate(bytes).context("failed to inflate standalone content")?;
+    Ok(parse_standalone_content_plaintext(&inflated)?)
+}
 
-    let mut index = 2 + count;
-    let Some(child_count) = fields
-        .get(index)
-        .and_then(|field| field.trim().parse::<usize>().ok())
-    else {
-        return refs;
+pub(super) fn standalone_content_reference_uuids_from_blob(bytes: &[u8]) -> BTreeSet<String> {
+    // Discovery is best-effort. Extraction reports the precise parse error.
+    let Ok(model) = standalone_content_from_blob(bytes) else {
+        return BTreeSet::new();
     };
-    index += 1;
-    if fields.len() < index + child_count {
-        return refs;
-    }
-    refs.extend(
-        fields
-            .iter()
-            .skip(index)
-            .take(child_count)
-            .filter_map(|field| parse_non_zero_uuid(field.trim())),
-    );
-    refs.extend(
-        fields
-            .iter()
-            .skip(index + child_count)
-            .filter_map(|field| parse_non_zero_uuid(field.trim())),
-    );
-    refs
+    model
+        .used
+        .iter()
+        .chain(&model.unused)
+        .chain(model.priorities.iter().map(|(id, _)| id))
+        .chain(&model.exchange_plan)
+        .map(ToString::to_string)
+        .collect()
 }
 
 pub(super) fn dynamic_source_asset(
@@ -2963,24 +2928,14 @@ fn write_source_asset_inner(
                     asset.primary_path.display()
                 )
             })?;
-            let extraction = extract_form_body_xml_from_body_detailed_timed(
+            let mut item_assets_8_5_1 = Vec::new();
+            let extraction = extract_form_body_xml_for_dialect(
                 body,
                 &form_context,
                 adoption.as_ref(),
                 Some(timings),
-            )
-            .with_context(|| {
-                format!(
-                    "failed to extract form xml from source asset {}",
-                    asset.primary_path.display()
-                )
-            })?;
-            match extraction {
-                DetailedFormBodyExtraction::Emitted {
-                    xml,
-                    diagnostics: extraction_diagnostics,
-                } => {
-                    let (xml, item_assets_8_5_1) = match &facts_8_5_1 {
+                |xml| -> Result<String> {
+                    let (xml, assets) = match &facts_8_5_1 {
                         _ if !export_8_5 => (xml, Vec::new()),
                         Some(facts) => super::form::apply_form_facts_8_5_1_for_export(
                             xml,
@@ -3024,6 +2979,21 @@ fn write_source_asset_inner(
                             Vec::new(),
                         ),
                     };
+                    item_assets_8_5_1 = assets;
+                    Ok(xml)
+                },
+            )?
+            .with_context(|| {
+                format!(
+                    "failed to extract form xml from source asset {}",
+                    asset.primary_path.display()
+                )
+            })?;
+            match extraction {
+                DetailedFormBodyExtraction::Emitted {
+                    xml,
+                    diagnostics: extraction_diagnostics,
+                } => {
                     if let (Some(adoption), Some(extension)) = (&adoption, &extension)
                         && adoption.base_form.is_none()
                         && let Err(error) = super::extension::form::check_call_types(&xml, adoption)
@@ -4033,8 +4003,12 @@ mod mxl_source_asset_tests {
                     (Infobase, V2_22, "80307", false),
                     (Standalone, V2_20, "80307", false),
                     (Infobase, V2_20, "80316", false),
-                    (Infobase, V2_20, "0", false),
-                    (Standalone, V2_20, "0", false),
+                    // Base descriptor sentinels 0 and 2 denote the two
+                    // measured compatibility modes before 8.3.7.
+                    (Infobase, V2_20, "0", scale == 100),
+                    (Standalone, V2_20, "0", mask == 63),
+                    (Infobase, V2_20, "2", scale == 100),
+                    (Standalone, V2_20, "2", mask == 63),
                 ] {
                     let root = configuration_properties_row(68, 61, &[(26, stored)]);
                     let xml = extract_moxel_source_asset_xml(
@@ -6698,90 +6672,48 @@ pub(super) fn extract_standalone_content_xml(
     bytes: &[u8],
     references: &StandaloneContentReferences,
 ) -> Result<Vec<u8>> {
-    let inflated = inflate_raw_deflate(bytes).context("failed to inflate standalone content")?;
-    let text = String::from_utf8(inflated).context("standalone content is not valid UTF-8")?;
-    let fields = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0)
-        .ok_or_else(|| anyhow!("standalone content is not a 1C braced value"))?;
-    if fields.first().map(|field| field.trim()) != Some("2") {
-        bail!("standalone content has unsupported marker");
-    }
-    let count = fields
-        .get(1)
-        .and_then(|field| field.trim().parse::<usize>().ok())
-        .ok_or_else(|| anyhow!("standalone content has invalid item count"))?;
-    if fields.len() < 2 + count {
-        bail!("standalone content item count exceeds field count");
-    }
-
+    let mut model = standalone_content_from_blob(bytes)?;
     let mut xml = String::from(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <StandaloneContent xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"2.20\">\r\n",
     );
-    let mut selected_uuids = fields
-        .iter()
-        .skip(2)
-        .take(count)
-        .map(|uuid| uuid.trim())
-        .collect::<Vec<_>>();
-    selected_uuids.sort_unstable();
-    for uuid in selected_uuids {
-        let Some(reference) = standalone_content_item_reference(references, uuid)? else {
-            continue;
-        };
-        push_standalone_metadata_item_xml(&mut xml, "UsedItem", reference);
-    }
-    let mut index = 2 + count;
-    let mut has_extended_sections = false;
-    if let Some(child_count) = fields
-        .get(index)
-        .and_then(|field| field.trim().parse::<usize>().ok())
-    {
-        has_extended_sections = true;
-        index += 1;
-        if fields.len() < index + child_count {
-            bail!("standalone content child item count exceeds field count");
-        }
-        let mut child_uuids = fields
-            .iter()
-            .skip(index)
-            .take(child_count)
-            .map(|uuid| uuid.trim())
-            .collect::<Vec<_>>();
-        child_uuids.sort_unstable();
-        for uuid in child_uuids {
-            let Some(reference) = standalone_content_item_reference(references, uuid)? else {
-                continue;
-            };
-            push_standalone_metadata_item_xml(&mut xml, "UnusedItem", reference);
-        }
-        let mut trailing_uuids = fields
-            .iter()
-            .skip(index + child_count)
-            .filter_map(|uuid| parse_non_zero_uuid(uuid.trim()))
-            .collect::<Vec<_>>();
-        trailing_uuids.sort_unstable();
-        for uuid in trailing_uuids {
-            let Some(reference) = standalone_content_item_reference(references, &uuid)? else {
-                continue;
-            };
-            push_standalone_priority_item_xml(&mut xml, reference);
-        }
-        if child_count > 0 {
-            xml.push_str(
-                "\t<DataExchangeSettings>\r\n\
-\t\t<ExchangeOnChangeData>true</ExchangeOnChangeData>\r\n\
-\t\t<ExchangePeriod>300</ExchangePeriod>\r\n\
-\t\t<TransactionCount>1000</TransactionCount>\r\n\
-\t\t<InactiveNodesCleanupTimeout>0</InactiveNodesCleanupTimeout>\r\n\
-\t</DataExchangeSettings>\r\n",
-            );
+    for (tag, items) in [
+        ("UsedItem", &mut model.used),
+        ("UnusedItem", &mut model.unused),
+    ] {
+        items.sort_unstable();
+        for uuid in items {
+            if let Some(reference) =
+                standalone_content_item_reference(references, &uuid.to_string())?
+            {
+                push_standalone_metadata_item_xml(&mut xml, tag, reference);
+            }
         }
     }
-    if has_extended_sections {
-        xml.push_str("</StandaloneContent>");
+    model.priorities.sort_by_key(|(id, _)| *id);
+    for (uuid, priority) in model.priorities {
+        if let Some(reference) = standalone_content_item_reference(references, &uuid.to_string())? {
+            push_standalone_priority_item_xml(&mut xml, reference, priority);
+        }
+    }
+    let plan = if let Some(id) = model.exchange_plan {
+        let name = references
+            .object_refs
+            .get(&id.to_string())
+            .filter(|name| {
+                name.split_once('.').is_some_and(|(kind, object)| {
+                    kind == ibcmd_format_schema::exchange_plan::KIND
+                        && !object.is_empty()
+                        && !object.contains('.')
+                })
+            })
+            .ok_or_else(|| anyhow!("unresolved DataExchangeSettings.ExchangePlanUUID {id}"))?;
+        Some(escape_xml_text(name))
     } else {
-        xml.push_str("</StandaloneContent>\r\n");
-    }
+        None
+    };
+    xml.push_str(&model.settings.to_xml(plan.as_deref()));
+    xml.push_str("</StandaloneContent>");
     Ok(xml.into_bytes())
 }
 
@@ -6794,13 +6726,17 @@ pub(super) fn push_standalone_metadata_item_xml(xml: &mut String, tag: &str, ref
     xml.push_str(&format!("\t</{tag}>\r\n"));
 }
 
-pub(super) fn push_standalone_priority_item_xml(xml: &mut String, reference: &str) {
+fn push_standalone_priority_item_xml(
+    xml: &mut String,
+    reference: &str,
+    priority: StandalonePriority,
+) {
     xml.push_str("\t<PriorityItem>\r\n");
     xml.push_str(&format!(
         "\t\t<Metadata>{}</Metadata>\r\n",
         escape_xml_text(reference)
     ));
-    xml.push_str("\t\t<Priority>LocalServer</Priority>\r\n");
+    xml.push_str(priority.xml_line());
     xml.push_str("\t</PriorityItem>\r\n");
 }
 

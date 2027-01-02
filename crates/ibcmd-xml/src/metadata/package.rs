@@ -303,6 +303,7 @@ pub fn inspect_package_intent(
     }
 }
 
+/// Native readers omit Content references when both modes match the edition.
 /// For an ordinary 8.3.27 configuration the XML 2.21 reader reports its
 /// edition for extensions, even when both authored modes are 8.3.27.
 /// See corpus-release-sheet-colors on 8.5.1.1529. This is directional and
@@ -337,27 +338,67 @@ pub fn matches_configuration_reader_edition(source: &[u8], exported: &[u8]) -> b
     fn projected(source: &[u8]) -> Option<XmlDocument> {
         let doc = XmlReader::from_slice(source).ok()?;
         let root = doc.root();
-        if !root.attributes().iter().any(|a| {
-            matches!(a.kind(), AttributeKind::Ordinary(name) if name.raw() == "version")
-                && a.value() == "2.21"
-        }) || inspect_package_intent(&doc).ok()? != Some(PackageIntent::Configuration)
-        {
+        if inspect_package_intent(&doc).ok()? != Some(PackageIntent::Configuration) {
             return None;
         }
+        let version = root.attributes().iter().find_map(|a| match a.kind() {
+            AttributeKind::Ordinary(name) if name.raw() == "version" => Some(a.value()),
+            _ => None,
+        })?;
+        let edition = match version {
+            "2.20" => "Version8_3_27",
+            "2.21" => "Version8_5_1",
+            "2.22" => "Version8_5_4",
+            _ => return None,
+        };
         let config = single(root, "Configuration")?;
         let properties = single(config, "Properties")?;
         let mode = single(properties, "CompatibilityMode")?;
         let ext = single(properties, "ConfigurationExtensionCompatibilityMode")?;
         let namespaces = resolve_namespaces(root).ok()?;
-        for element in [mode, ext] {
-            if uri_of(element, &namespaces) != Some(MD_NAMESPACE)
-                || !element.attributes().is_empty()
-                || !matches!(element.children(), [XmlNode::Text(t)] if t.value() == "Version8_3_27")
+        let both = |value: &str| {
+            [mode, ext].into_iter().all(|element| {
+                uri_of(element, &namespaces) == Some(MD_NAMESPACE)
+                    && element.attributes().is_empty()
+                    && matches!(element.children(), [XmlNode::Text(t)] if t.value() == value)
+            })
+        };
+        let updated = if version == "2.21" && both("Version8_3_27") {
+            ext.with_children(vec![XmlNode::text("Version8_5_1")])
+        } else if both(edition) {
+            use super::common::{XR_NAMESPACE, namespace_uri_for_prefix};
+            let content = single(properties, "Content")?;
+            if uri_of(content, &namespaces) != Some(MD_NAMESPACE)
+                || !content.attributes().is_empty()
             {
                 return None;
             }
-        }
-        let updated = ext.with_children(vec![XmlNode::text("Version8_5_1")]);
+            let mut found = false;
+            for node in content.children() {
+                let item = match node {
+                    XmlNode::Text(t) if t.value().trim().is_empty() => continue,
+                    XmlNode::Element(item) => item,
+                    _ => return None,
+                };
+                let [attr] = item.attributes() else {
+                    return None;
+                };
+                if item.name().raw() != "xr:Item"
+                    || uri_of(item, &namespaces) != Some(XR_NAMESPACE)
+                    || namespace_uri_for_prefix(item, "xsi", &namespaces)
+                        != Some("http://www.w3.org/2001/XMLSchema-instance")
+                    || !matches!(attr.kind(), AttributeKind::Ordinary(name) if name.raw() == "xsi:type")
+                    || attr.value() != "xr:MDObjectRef"
+                    || !matches!(item.children(), [XmlNode::Text(t)] if !t.value().trim().is_empty())
+                {
+                    return None;
+                }
+                found = true;
+            }
+            found.then(|| content.with_children(Vec::new()))?
+        } else {
+            return None;
+        };
         let updated = replace(properties, updated);
         let updated = replace(config, updated);
         Some(doc.with_root(replace(root, updated)))
@@ -373,6 +414,39 @@ pub fn matches_configuration_reader_edition(source: &[u8], exported: &[u8]) -> b
 mod tests {
     use super::*;
     use crate::XmlReader;
+
+    #[test]
+    fn reader_edition_projects_only_matching_content_references() {
+        let matches =
+            |a: &str, b: &str| matches_configuration_reader_edition(a.as_bytes(), b.as_bytes());
+        let content =
+            r#"<Content><xr:Item xsi:type="xr:MDObjectRef">Language.A</xr:Item></Content>"#;
+        for (version, mode, other) in [
+            ("2.20", "Version8_3_27", "Version8_5_1"),
+            ("2.21", "Version8_5_1", "Version8_3_27"),
+            ("2.22", "Version8_5_4", "Version8_5_1"),
+        ] {
+            let source = format!(
+                r#"<MetaDataObject xmlns="{MD_NAMESPACE}" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{version}"><Configuration><Properties><ConfigurationExtensionCompatibilityMode>{mode}</ConfigurationExtensionCompatibilityMode><CompatibilityMode>{mode}</CompatibilityMode>{content}<Comment>Keep</Comment></Properties></Configuration></MetaDataObject>"#
+            );
+            let exported = source.replace(content, "<Content/>");
+            assert!(matches(&source, &exported));
+            assert!(!matches(&exported, &source));
+            assert!(!matches(&source, &exported.replace("Keep", "Changed")));
+            assert!(!matches(&source.replace("MDObjectRef", "Other"), &exported));
+            for tag in [
+                "CompatibilityMode",
+                "ConfigurationExtensionCompatibilityMode",
+            ] {
+                let from = format!("<{tag}>{mode}");
+                let to = format!("<{tag}>{other}");
+                assert!(!matches(
+                    &source.replace(&from, &to),
+                    &exported.replace(&from, &to)
+                ));
+            }
+        }
+    }
 
     #[test]
     fn reader_edition_accepts_only_an_ordinary_one_way_projection() {

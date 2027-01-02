@@ -1,4 +1,6 @@
-//! The native importer discards unlocalized standard-tabular-section synonyms.
+//! Localized XML on import. Existing chart patches have a separate policy.
+pub mod fresh;
+
 use ibcmd_core::source_policy::SourceOperationPolicy;
 use std::collections::BTreeMap;
 

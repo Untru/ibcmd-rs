@@ -664,6 +664,17 @@ fn verify_loaded(
                     fs::read(edited.join(path)).context("tree file")?,
                     fs::read(scratch.0.join(path)).context("exported file")?,
                 );
+                let generated = if configuration
+                    && path.ends_with(FORM_XML_SUFFIX)
+                    && diff.added.contains(path)
+                {
+                    ibcmd_xml::source_defaults::project_generated_table_bars(&mine, || {
+                        fs::read(edited.join("Configuration.xml")).ok()
+                    })
+                } else {
+                    None
+                };
+                let mine = generated.unwrap_or(mine);
                 edited_source_matches_export(path, &mine, &theirs)
                     || (package
                         && path.ends_with(FORM_XML_SUFFIX)
@@ -777,21 +788,16 @@ impl Drop for Scratch {
     }
 }
 
-/// `id` → `configVersion` of every `<Metadata>` line of a ConfigDumpInfo.xml
-/// (empty when there is none: external objects keep no such file).
+/// Top-level IDs and their stamps. Keep an unstamped row distinct from
+/// a missing inventory so it cannot inherit a stale index stamp.
 pub(crate) fn config_versions(path: &Path) -> BTreeMap<String, String> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return BTreeMap::new();
-    };
-    let attribute = |line: &str, name: &str| {
-        let marker = format!(" {name}=\"");
-        let start = line.find(&marker)? + marker.len();
-        let end = start + line[start..].find('"')?;
-        Some(line[start..end].to_owned())
-    };
-    text.lines()
-        .filter(|line| line.trim_start().starts_with("<Metadata "))
-        .filter_map(|line| Some((attribute(line, "id")?, attribute(line, "configVersion")?)))
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&bytes).ok())
+        .unwrap_or_default()
+        .entries
+        .into_iter()
+        .map(|entry| (entry.id, entry.config_version))
         .collect()
 }
 
@@ -1137,6 +1143,8 @@ fn report_module_edits(
         };
         report.applied.push(path.clone());
         if let (Some(tree), Some(base)) = (tree_versions.get(key), base_versions.get(key))
+            && !tree.is_empty()
+            && !base.is_empty()
             && tree != base
         {
             report.warnings.push(format!(
@@ -1665,6 +1673,30 @@ mod tests {
     }
 
     #[test]
+    fn form_readback_checks_nested_table_visibility_and_location() {
+        let path = "CommonForms/Example/Ext/Form.xml";
+        let same =
+            |a: &str, b: &str| edited_source_matches_export(path, a.as_bytes(), b.as_bytes());
+        for version in ["2.21", "2.22"] {
+            let form = |properties: &str| {
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}"><ChildItems><GanttChartField name="Chart" id="1"><Table name="Grid" id="2">{properties}</Table></GanttChartField></ChildItems></Form>"#
+                )
+            };
+            let auto = form("<ShowCommandBar>auto</ShowCommandBar>");
+            let hidden = form("<ShowCommandBar>false</ShowCommandBar>");
+            let none = form(
+                "<CommandBarLocation>None</CommandBarLocation><ShowCommandBar>false</ShowCommandBar>",
+            );
+            assert!(same(&form(""), &auto));
+            assert!(same(&hidden, &none));
+            assert!(!same(&form(""), &none));
+            assert!(!same(&hidden, &auto));
+            assert!(!same(&auto, &form("")));
+        }
+    }
+
+    #[test]
     fn form_readback_accepts_only_measured_221_defaults() {
         let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.21">
             <AutoCommandBar name="Bar" id="-1"><ChildItems><Button name="Dismiss" id="9"><CommandName>Form.StandardCommand.Close</CommandName></Button></ChildItems></AutoCommandBar>
@@ -1875,6 +1907,22 @@ mod tests {
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn config_versions_keeps_unstamped_owners_without_their_children() {
+        let tree = tmp("unstamped");
+        write(
+            &tree,
+            CONFIG_DUMP_INFO,
+            r#"<ConfigDumpInfo format="Hierarchical" version="2.20"><ConfigVersions>
+<Metadata name="Catalog.A" id="a"><Metadata name="Catalog.A.Attribute.Help" id="b"/></Metadata>
+</ConfigVersions></ConfigDumpInfo>"#,
+        );
+        assert_eq!(
+            config_versions(&tree.join(CONFIG_DUMP_INFO)),
+            BTreeMap::from([("a".to_owned(), String::new())])
+        );
     }
 
     fn diff(changed: &[&str], added: &[&str], removed: &[&str]) -> TreeDiff {

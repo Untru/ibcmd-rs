@@ -213,32 +213,33 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     output
 }
 
-/// A `{#base64:...}` payload laid out as the platform stores it: 64
-/// characters per line, each full line ended by `\r\r\n` -- so a payload whose
-/// length is a multiple of 64 ends with the break too (help and picture rows
-/// of both corpora).
-///
-/// That last break is the platform's current writer: of the payloads whose
-/// length is a multiple of 64, 32 of 32 БСП and 362 of 384 ERP УХ help
-/// payloads carry it, and 31 of 34 and 174 of 184 common pictures. The rest
-/// were written by an older writer the source does not tell apart.
+/// A `{#base64:...}` payload with a `\r\r\n` break after each full line
+/// of 64 characters. For Help and pictures use [`asset_base64_token`].
 pub fn platform_base64_token(bytes: &[u8]) -> String {
-    format_platform_base64(bytes, "{#base64:", "}")
+    format_platform_base64(bytes, "{#base64:", "}", false)
 }
 
 /// A base64 string with the platform's line breaks, as stored in form bags.
 pub fn platform_base64(bytes: &[u8]) -> String {
-    format_platform_base64(bytes, "", "")
+    format_platform_base64(bytes, "", "", false)
 }
 
-fn format_platform_base64(bytes: &[u8], prefix: &str, suffix: &str) -> String {
+/// Help and picture records omit the final break on a full line
+/// immediately following one or more groups of sixteen lines.
+pub fn asset_base64_token(bytes: &[u8]) -> String {
+    format_platform_base64(bytes, "{#base64:", "}", true)
+}
+
+fn format_platform_base64(bytes: &[u8], prefix: &str, suffix: &str, asset: bool) -> String {
     let encoded = encode_base64(bytes);
     let mut token =
         String::with_capacity(prefix.len() + encoded.len() + encoded.len() / 64 * 3 + suffix.len());
     token.push_str(prefix);
-    for line in encoded.as_bytes().chunks(64) {
+    let lines = encoded.len().div_ceil(64);
+    let omit_last_break = asset && lines > 1 && lines % 16 == 1;
+    for (index, line) in encoded.as_bytes().chunks(64).enumerate() {
         token.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
-        if line.len() == 64 {
+        if line.len() == 64 && !(omit_last_break && index + 1 == lines) {
             token.push_str("\r\r\n");
         }
     }

@@ -23,9 +23,9 @@ use ibcmd_compiler_families::compiler::bodies::command_interface::{
 };
 use ibcmd_compiler_families::compiler::bodies::interface_assets::{
     ClientApplicationInterfaceModel, ClientApplicationNode, ClientApplicationPanelDef,
-    HomePageWorkAreaItem, HomePageWorkAreaModel, StandaloneContentExtended, StandaloneContentModel,
-    client_application_interface_plaintext, home_page_work_area_plaintext,
-    standalone_content_plaintext,
+    DataExchangeSettings, HomePageWorkAreaItem, HomePageWorkAreaModel, StandaloneContentModel,
+    StandaloneContentRevision, StandalonePriority, client_application_interface_plaintext,
+    home_page_work_area_plaintext, standalone_content_plaintext,
 };
 use ibcmd_core::identity::ObjectUuid;
 
@@ -85,7 +85,7 @@ pub fn plaintext_through(
             })
         }
         InterfaceAssetSource::StandaloneContent => {
-            let model = standalone_content_model(&root, xml, &resolver)?;
+            let model = standalone_content_model(&root, &resolver)?;
             standalone_content_plaintext(&model)
                 .map_err(|error| anyhow!("the standalone content does not serialize: {error}"))
         }
@@ -1089,92 +1089,125 @@ fn client_application_panel(panel: &Node) -> Result<ClientApplicationNode> {
 
 fn standalone_content_model(
     root: &Node,
-    xml: &[u8],
     resolver: &Resolver<'_>,
 ) -> Result<StandaloneContentModel> {
     root.expect("StandaloneContent")?;
     root.only_attributes(&["version"])?;
     let mut children = Children::of(root)?;
-    let mut used = Vec::new();
-    while let Some(item) = children.optional("UsedItem") {
-        used.push(standalone_metadata(item, resolver, false)?);
-    }
-    let mut unused = Vec::new();
-    while let Some(item) = children.optional("UnusedItem") {
-        unused.push(standalone_metadata(item, resolver, false)?);
-    }
-    let mut local_server_priority = Vec::new();
-    while let Some(item) = children.optional("PriorityItem") {
-        local_server_priority.push(standalone_metadata(item, resolver, true)?);
-    }
-    let settings = children.optional("DataExchangeSettings");
-    children.finish()?;
-    if let Some(settings) = settings {
-        settings.only_attributes(&[])?;
-        let mut fields = Children::of(settings)?;
-        for (name, expected) in [
-            ("ExchangeOnChangeData", "true"),
-            ("ExchangePeriod", "300"),
-            ("TransactionCount", "1000"),
-            ("InactiveNodesCleanupTimeout", "0"),
-        ] {
-            let field = fields.required(name)?;
-            field.only_attributes(&[])?;
-            let value = field.leaf()?.trim();
-            ensure!(
-                value == expected,
-                "<{name}> is `{value}`; the writer has evidence only for `{expected}`"
-            );
+    let mut items = |tag: &str| -> Result<Vec<ObjectUuid>> {
+        let mut seen = BTreeSet::new();
+        let mut ids = Vec::new();
+        while let Some(item) = children.optional(tag) {
+            let (id, fields) = standalone_metadata(item, resolver)?;
+            fields.finish()?;
+            if seen.insert(id) {
+                ids.push(id);
+            }
         }
-        fields.finish()?;
-    }
-    // The exporter's own spelling decides the rest: it writes the data
-    // exchange settings exactly when the unused list is not empty, and it
-    // ends the file on a line break exactly when the record has no sections
-    // beyond the used list.
-    let has_unused_items = !unused.is_empty();
-    if settings.is_some() != has_unused_items {
-        let reason = if settings.is_some() {
-            "export omits these settings without UnusedItem"
-        } else {
-            "export adds the missing DataExchangeSettings when UnusedItem is present"
-        };
-        bail!(
-            "StandaloneContent.DataExchangeSettings has unsupported storage in XML {}: {reason}",
-            root.attribute("version").unwrap_or("unspecified")
-        );
-    }
-    let extended = if has_unused_items || !local_server_priority.is_empty() {
-        true
-    } else {
-        !xml.ends_with(b"\n")
+        Ok(ids)
     };
+    let mut used = items("UsedItem")?;
+    let unused = items("UnusedItem")?;
+    // A later PriorityItem for the same metadata replaces its server.
+    let mut priorities = BTreeMap::new();
+    while let Some(item) = children.optional("PriorityItem") {
+        let (id, mut fields) = standalone_metadata(item, resolver)?;
+        let value = fields.required("Priority")?;
+        value.only_attributes(&[])?;
+        let value = value.leaf()?.trim();
+        let priority = StandalonePriority::from_xml(value).ok_or_else(|| {
+            anyhow!("unsupported StandaloneContent.PriorityItem.Priority {value}")
+        })?;
+        fields.finish()?;
+        priorities.insert(id, priority);
+    }
+    let (exchange_plan, settings) = children
+        .optional("DataExchangeSettings")
+        .map(|node| standalone_settings(node, resolver))
+        .transpose()?
+        .unwrap_or_default();
+    children.finish()?;
+    let version = root.required_attribute("version")?;
+    let revision = StandaloneContentRevision::for_xml(version)
+        .ok_or_else(|| anyhow!("unsupported StandaloneContent XML version {version}"))?;
+    // 8.5.4 includes the plan once in UsedItem even if it also belongs
+    // to UnusedItem. Native storage order varies, so use native XML order.
+    // A stored plan alone does not add an item during export.
+    if let (StandaloneContentRevision::V3, Some(plan)) = (revision, exchange_plan) {
+        if !used.contains(&plan) {
+            used.push(plan);
+        }
+        used.sort_unstable();
+    }
     Ok(StandaloneContentModel {
+        revision,
         used,
-        extended: extended.then_some(StandaloneContentExtended {
-            unused,
-            local_server_priority,
-        }),
+        unused,
+        priorities: priorities.into_iter().collect(),
+        exchange_plan,
+        settings,
     })
 }
 
-fn standalone_metadata(item: &Node, resolver: &Resolver<'_>, priority: bool) -> Result<ObjectUuid> {
+fn standalone_settings(
+    settings: &Node,
+    resolver: &Resolver<'_>,
+) -> Result<(Option<ObjectUuid>, DataExchangeSettings)> {
+    settings.only_attributes(&[])?;
+    let mut fields = Children::of(settings)?;
+    let exchange_plan = if let Some(plan) = fields.optional("ExchangePlanUUID") {
+        plan.only_attributes(&[])?;
+        let name = plan.leaf()?.trim();
+        ensure!(
+            name.split_once('.')
+                .is_some_and(|(kind, _)| kind == ibcmd_format_schema::exchange_plan::KIND),
+            "invalid DataExchangeSettings.ExchangePlanUUID {name}"
+        );
+        let id = resolver
+            .object(name)
+            .context("DataExchangeSettings.ExchangePlanUUID")?;
+        ensure!(
+            id != nil_uuid(),
+            "nil DataExchangeSettings.ExchangePlanUUID"
+        );
+        Some(id)
+    } else {
+        None
+    };
+    let on_change = fields.required("ExchangeOnChangeData")?;
+    on_change.only_attributes(&[])?;
+    let mut number = |name: &str| -> Result<u32> {
+        let field = fields.required(name)?;
+        field.only_attributes(&[])?;
+        let text = field.leaf()?.trim();
+        text.parse::<u32>()
+            .with_context(|| format!("invalid DataExchangeSettings.{name} value {text}"))
+    };
+    let settings = DataExchangeSettings {
+        exchange_on_change_data: parse_bool(on_change)?,
+        exchange_period: number("ExchangePeriod")?,
+        transaction_count: number("TransactionCount")?,
+        inactive_nodes_cleanup_timeout: number("InactiveNodesCleanupTimeout")?,
+    };
+    fields.finish()?;
+    Ok((exchange_plan, settings))
+}
+
+fn standalone_metadata<'a>(
+    item: &'a Node,
+    resolver: &Resolver<'_>,
+) -> Result<(ObjectUuid, Children<'a>)> {
     item.only_attributes(&[])?;
     let mut children = Children::of(item)?;
     let metadata = children.required("Metadata")?;
     metadata.only_attributes(&[])?;
     let uuid = resolver.standalone_item(metadata.leaf()?.trim())?;
-    if priority {
-        let value = children.required("Priority")?;
-        value.only_attributes(&[])?;
-        let value = value.leaf()?.trim();
-        ensure!(
-            value == "LocalServer",
-            "the writer has no code for the priority `{value}`"
-        );
-    }
-    children.finish()?;
-    Ok(uuid)
+    ensure!(
+        uuid != nil_uuid(),
+        "nil StandaloneContent.{}.Metadata",
+        item.name
+    );
+    Ok((uuid, children))
 }
 
 /// Packs CommandInterface XML without a source tree: only when every section
@@ -1216,7 +1249,7 @@ mod standalone_content_tests {
     use super::*;
 
     #[test]
-    fn standalone_content_reports_settings_that_cannot_round_trip() {
+    fn standalone_content_defaults_only_absent_settings() {
         let root = PathBuf::from("in-memory-configuration");
         let constant = br#"<MetaDataObject><Constant uuid="10000000-0000-4000-8000-000000000001"/></MetaDataObject>"#;
         let files = HashMap::from([(root.join("Constants/A.xml"), Arc::new(constant.to_vec()))]);
@@ -1237,22 +1270,32 @@ mod standalone_content_tests {
             <InactiveNodesCleanupTimeout>0</InactiveNodesCleanupTimeout>
         </DataExchangeSettings>";
         let unused = item.replace("UsedItem", "UnusedItem");
-        write(item).unwrap();
-        write(&format!("{unused}{settings}")).unwrap();
-        let error = write(&format!("{item}{settings}")).unwrap_err().to_string();
-        for expected in [
-            "unsupported storage",
-            "StandaloneContent.DataExchangeSettings",
-            "XML 2.20",
-            "without UnusedItem",
-        ] {
-            assert!(error.contains(expected), "{error}");
+        for entry in [item, unused.as_str()] {
+            assert_eq!(write(&entry.repeat(2)).unwrap(), write(entry).unwrap());
         }
-        let missing = write(&unused).unwrap_err().to_string();
-        assert!(
-            missing.contains("missing DataExchangeSettings"),
-            "{missing}"
+        for content in ["", item, &unused] {
+            assert_eq!(
+                write(content).unwrap(),
+                write(&format!("{content}{settings}")).unwrap()
+            );
+        }
+        let body = write(&format!("{item}{settings}")).unwrap();
+        assert_eq!(
+            body,
+            format!(
+                "\u{feff}{{2,1,10000000-0000-4000-8000-000000000001,0,0,{NIL_UUID},1,300,1000,0,0}}"
+            )
+            .as_bytes()
         );
+        for (from, to, name) in [
+            (">true<", ">yes<", "ExchangeOnChangeData"),
+            (">300<", ">-1<", "ExchangePeriod"),
+            (">1000<", ">1.5<", "TransactionCount"),
+            (">0<", ">x<", "InactiveNodesCleanupTimeout"),
+        ] {
+            let error = write(&settings.replace(from, to)).unwrap_err();
+            assert!(format!("{error:#}").contains(name));
+        }
         let broken = settings.replace("ExchangePeriod", "Unknown");
         let invalid = write(&format!("{item}{broken}")).unwrap_err().to_string();
         assert!(invalid.contains("ExchangePeriod"), "{invalid}");

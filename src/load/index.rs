@@ -18,6 +18,7 @@
 //! dialect<TAB>2.20
 //! written<TAB><unix time, ns>
 //! version<TAB><entry><TAB><configVersion>                            (one per versioned entry)
+//! omitted<TAB><entry>                                               (deliberate inventory omission)
 //! <sha256><TAB><storage key or -><TAB><size>.<mtime ns><TAB><path>   (one per file)
 //! ```
 //!
@@ -25,7 +26,7 @@
 //! rewrites it; a tree still marked mixes two files and is refused.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -59,6 +60,7 @@ pub struct TreeIndex {
     written_ns: u128,
     /// Entry → configVersion, as the indexed file records them.
     pub versions: BTreeMap<String, String>,
+    pub inventory_omissions: BTreeSet<String>,
     files: BTreeMap<String, IndexedFile>,
 }
 
@@ -277,6 +279,7 @@ pub fn write_tree_index(
         dialect.as_str(),
         now_ns(),
         versions,
+        &report.inventory_omissions,
         &digests,
         &keys,
     )
@@ -312,6 +315,8 @@ pub fn refresh_tree_index(
         &index.dialect,
         written,
         &file_versions(base),
+        // A load can change ownership. Only an export can certify omissions.
+        &BTreeSet::new(),
         &digests,
         &keys,
     )
@@ -351,6 +356,7 @@ pub fn update_tree_index(
         &index.dialect,
         written,
         versions,
+        &index.inventory_omissions,
         &digests,
         &keys,
     )
@@ -364,6 +370,7 @@ fn write_index_text(
     dialect: &str,
     written: u128,
     versions: &BTreeMap<String, String>,
+    inventory_omissions: &BTreeSet<String>,
     digests: &BTreeMap<String, (String, String)>,
     keys: &BTreeMap<String, String>,
 ) -> Result<()> {
@@ -371,6 +378,9 @@ fn write_index_text(
         format!("{header}\nbase\t{base_sha256}\ndialect\t{dialect}\nwritten\t{written}\n");
     for (entry, version) in versions {
         text.push_str(&format!("version\t{entry}\t{version}\n"));
+    }
+    for entry in inventory_omissions {
+        text.push_str(&format!("omitted\t{entry}\n"));
     }
     for (path, (digest, stamp)) in digests {
         let key = keys.get(path).map_or("-", String::as_str);
@@ -405,12 +415,19 @@ pub fn read_tree_index(tree: &Path) -> Option<TreeIndex> {
     let base = field("base")?;
     let dialect = field("dialect")?;
     let written_ns = field("written")?.parse().ok()?;
+    // Older v3 indexes have no omitted records. Treat that as an empty
+    // set: any missing UUID forces one full export to establish the list.
+    let mut inventory_omissions = BTreeSet::new();
     let mut versions = BTreeMap::new();
     let mut files = BTreeMap::new();
     for line in lines {
         if let Some(rest) = line.strip_prefix("version\t") {
             let (entry, version) = rest.split_once('\t')?;
             versions.insert(entry.to_owned(), version.to_owned());
+            continue;
+        }
+        if let Some(entry) = line.strip_prefix("omitted\t") {
+            inventory_omissions.insert(entry.to_owned());
             continue;
         }
         let mut parts = line.splitn(4, '\t');
@@ -432,6 +449,7 @@ pub fn read_tree_index(tree: &Path) -> Option<TreeIndex> {
         dialect,
         written_ns,
         versions,
+        inventory_omissions,
         files,
     })
 }

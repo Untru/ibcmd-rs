@@ -29,8 +29,6 @@ pub(super) mod slots {
     //! Extensions to the paired-corpus facts for whole managed forms.
     //! The isolated scalar domains coincide on both builds. XML 2.22 also
     //! isolates two structured TextColor properties handled by the colour codec.
-    use std::borrow::Cow;
-
     use anyhow::{Result, bail};
     use ibcmd_schema::form_slots::{Build, Property};
 
@@ -62,18 +60,7 @@ pub(super) mod slots {
         Ok(None)
     }
 
-    // Merge insertion anchors without reordering any existing siblings. The
-    // native field header precedes the kind-specific options on all 20 kinds.
-    pub(crate) fn child_order(tag: &str) -> Option<Cow<'static, [&'static str]>> {
-        let base = ibcmd_format_schema::form_xml_order::child_order_2_21(tag);
-        let Some(properties) = Build::V854.controls().get(tag) else {
-            if tag == ibcmd_form_schema::measured_order::TOOLTIP {
-                return ibcmd_form_schema::measured_order::modern(tag, base, std::iter::empty());
-            }
-            return base;
-        };
-        ibcmd_form_schema::measured_order::modern(tag, base, properties.keys().map(String::as_str))
-    }
+    pub(crate) use ibcmd_xml::import_forms::modern_child_order as child_order;
 }
 
 pub const FIELD_TAGS: &[&str] = ibcmd_format_schema::form_v85_rules::FORM_FIELD_TAGS;
@@ -101,6 +88,24 @@ fn fact_object_xml(
 ) -> Result<Option<String>> {
     let text = node.to_text();
     Ok(match object {
+        FactObject::EmptyItemReference => match text.as_str() {
+            ibcmd_form_schema::EmptyFormString::ABSENT_ID => None,
+            ibcmd_form_schema::EmptyFormString::EMPTY_ID => Some(
+                ibcmd_form_schema::typed_value_xml("", element, "xs:string", ""),
+            ),
+            _ => bail!("unsupported {element} reference"),
+        },
+        FactObject::StringKey => {
+            let key = crate::parse_1c_quoted_string(&text)
+                .with_context(|| format!("invalid {element}"))?;
+            (!key.is_empty()).then(|| {
+                ibcmd_form_schema::format_form_scalar_xml_line(
+                    0,
+                    element,
+                    &ibcmd_1c_text::escape_xml_element_text(&key),
+                )
+            })
+        }
         FactObject::Color => {
             if text == "{3,4,{0}}" {
                 return Ok(None);
@@ -401,6 +406,33 @@ fn apply_rules(
     writes_picture_color: bool,
 ) -> Result<()> {
     let tag = edits.elements[element].tag.clone();
+    if let Some(item) = item {
+        for &(index, default) in rules::unprojected_item_defaults(&item.revision) {
+            if let Some(node) = item.tail.get(index)
+                && node.as_leaf() != Some(default)
+            {
+                bail!(
+                    "unwritten item revision {} tail member {index}",
+                    item.revision
+                );
+            }
+        }
+        let bag = item.bag_revision.as_deref();
+        for (index, &default) in
+            rules::unprojected_bag_defaults(&item.revision, item.kind.as_deref(), bag)
+                .iter()
+                .enumerate()
+        {
+            if let Some(node) = item.bag_tail.get(index)
+                && node.as_leaf() != Some(default)
+            {
+                bail!(
+                    "unwritten property bag {} tail member {index}",
+                    bag.unwrap_or_default()
+                );
+            }
+        }
+    }
     let read = |source, property: &str| {
         fact_node(source, facts, item, command).with_context(|| format!("<{property}>"))
     };
@@ -848,6 +880,15 @@ pub fn apply_form_facts_for_dialect(
     }
     for (element, id) in items {
         if let Some(item) = facts.items.get(&id) {
+            use ibcmd_form_schema::FormFieldSchema as Field;
+            if item.revision == Field::MODERN_RECORD
+                && item.kind.as_deref() == Some(Field::REPRESENTABLE_KIND)
+            {
+                if writes_picture_color || edits.elements[element].tag != Field::DOCUMENT_CODEC {
+                    bail!("RepresentableDocumentField requires XML 2.22 and a document field");
+                }
+                edits.rename_in_output(element, Field::REPRESENTABLE)?;
+            }
             apply_rules(
                 &mut edits,
                 element,
@@ -860,19 +901,33 @@ pub fn apply_form_facts_for_dialect(
                 writes_picture_color,
             )
             .map_err(|error| refusal(&edits, element, error))?;
-            if edits.elements[element].tag == "HTMLDocumentField"
-                && let Some(Node::List(tuple)) = item.bag_tail.first()
-                && let [_, _, _, code, width, _, _] = tuple.as_slice()
-                && let Some(style) = code
+            if edits.elements[element].tag == Field::DOCUMENT_CODEC
+                && let Some(border) = item.bag_tail.first()
+                && border.to_text() != ibcmd_format_schema::form::DEFAULT_BORDER_8_3_BRACE
+            {
+                let Node::List(tuple) = border else {
+                    bail!("invalid HTMLDocumentField.Border");
+                };
+                let [_, _, _, code, width, _, _] = tuple.as_slice() else {
+                    bail!("unsupported HTMLDocumentField.Border tuple");
+                };
+                let style = code
                     .as_leaf()
                     .and_then(ibcmd_form_schema::FormControlBorderStyle::from_raw_code)
-                && let Some(width) = width.as_leaf()
-                && width.parse::<u32>().is_ok()
-                && let Some(encoded) =
+                    .context("unsupported HTMLDocumentField.Border style")?;
+                let width = width
+                    .as_leaf()
+                    .filter(|raw| raw.parse::<u32>().is_ok())
+                    .context("invalid HTMLDocumentField.Border width")?;
+                let encoded =
                     ibcmd_form_native::format_native_control_border(Some(style.xml_value()), width)
-                && item.bag_tail[0].to_text() == encoded
-                && (style.xml_value() != "WithoutBorder" || width != "1")
-            {
+                        .context("unsupported HTMLDocumentField.Border")?;
+                let text = border.to_text();
+                if text != encoded
+                    && text != ibcmd_format_schema::form::ZERO_WIDTH_BORDER_WITH_APPEARANCE
+                {
+                    bail!("unsupported HTMLDocumentField.Border appearance");
+                }
                 edits.insert_child(element, "Border", &format!(
                     "<Border width=\"{width}\">\r\n\t<v8ui:style xsi:type=\"v8ui:ControlBorderType\">{}</v8ui:style>\r\n</Border>\r\n",
                     style.xml_value()

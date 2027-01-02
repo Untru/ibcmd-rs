@@ -128,6 +128,26 @@ pub fn admits_property(tag: &str, property: &str) -> bool {
 /// the 2.21 insertion order. Admit those written by the common record or
 /// its kind-specific payload. PeriodField has its own restricted schema.
 fn stored_property(tag: &str, property: &str) -> bool {
+    if (matches!(tag, "ContextMenu" | "AutoCommandBar")
+        && matches!(property, "Shortcut" | "UserVisible"))
+        || (matches!(
+            tag,
+            "ViewStatusAddition" | "SearchControlAddition" | "SearchStringAddition"
+        ) && property == "UserVisible")
+    {
+        return true;
+    }
+    if tag == "CalendarField"
+        && matches!(
+            property,
+            "BeginOfRepresentationPeriod" | "EndOfRepresentationPeriod"
+        )
+    {
+        return true;
+    }
+    if property == "Table" && FORM_FIELD_TAGS.contains(&tag) {
+        return true;
+    }
     if tag != "PeriodField"
         && FORM_FIELD_TAGS.contains(&tag)
         && matches!(
@@ -194,7 +214,7 @@ fn stored_property(tag: &str, property: &str) -> bool {
                 "GroupHorizontalAlign" | "ToolTip" | "Visible"
             )
             | ("SearchStringAddition" | "ViewStatusAddition", "ChildItems")
-            | ("ViewStatusAddition", "HorizontalStretch" | "Title")
+            | ("ViewStatusAddition", "HorizontalStretch" | "Title" | "Border")
             | (
                 "CalendarField"
                     | "FormattedDocumentField"
@@ -320,6 +340,78 @@ pub const FORM_FIELD_TAGS: &[&str] = &[
 /// shows a settings composer's user settings (`ComplexSettingsViewMode`).
 pub const COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID: &str = "2eb62aaa-e6c1-48b6-a047-435354d5ae82";
 
+/// Defaults observed on a field's directly bound table with a table handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceTableDefaults {
+    Empty,
+    PicturePath,
+    RowFilterAndPicturePath,
+}
+
+impl ServiceTableDefaults {
+    pub fn for_handler(binding: Option<&str>) -> Self {
+        use crate::builtin_types::{GANTT_CHART_TYPE_UUID, builtin_type_id};
+
+        match binding {
+            Some("v8:ValueTable") => Self::RowFilterAndPicturePath,
+            Some("v8:ValueTree" | "v8:ValueListType") => Self::PicturePath,
+            Some(ty) if builtin_type_id(ty) == Some(GANTT_CHART_TYPE_UUID) => Self::PicturePath,
+            _ => Self::Empty,
+        }
+    }
+}
+
+/// Revision 73 stores the location in the table head and visibility in
+/// two tail members. An omitted visibility is set only on field services.
+pub struct TableCommandBar {
+    pub location: Option<&'static str>,
+    pub set: bool,
+    pub value: &'static str,
+}
+
+impl TableCommandBar {
+    pub const SET_SLOT: usize = 11;
+    pub const VALUE_SLOT: usize = 12;
+
+    pub fn shown_xml(&self) -> Option<&'static str> {
+        let pair = format!("{}|{}", u8::from(self.set), self.value);
+        form_schema::TABLE_SHOW_COMMAND_BAR_VALUES
+            .from_brace(&pair)?
+            .xml
+    }
+
+    pub fn from_xml(
+        parent: Option<&str>,
+        location: Option<&str>,
+        shown: Option<&str>,
+    ) -> Result<Self, String> {
+        let location = match location {
+            None | Some("Auto") => None,
+            Some("None") => Some("None"),
+            Some("Top") => Some("Top"),
+            Some("Bottom") => Some("Bottom"),
+            Some(other) => return Err(format!("CommandBarLocation {other} has no 8.5 code")),
+        };
+        let (location, value) = match shown {
+            Some("false") => (Some("None"), "0"),
+            Some("true") if location == Some("Bottom") => (location, "1"),
+            Some("true") => (Some("Top"), "1"),
+            Some("auto") => (None, "2"),
+            None => match location {
+                Some("None") => (location, "0"),
+                Some(_) => (location, "1"),
+                None => (None, "2"),
+            },
+            Some(other) => return Err(format!("ShowCommandBar {other} has no 8.5 code")),
+        };
+        Ok(Self {
+            location,
+            set: shown.is_some() || parent.is_some_and(|tag| FORM_FIELD_TAGS.contains(&tag)),
+            value,
+        })
+    }
+}
+
 /// Whether `tag` is a `CheckBoxField` (8.5.1 has no `Auto` check box).
 pub fn is_checkbox_field_tag(tag: &str) -> bool {
     tag == "CheckBoxField"
@@ -355,6 +447,10 @@ pub enum FactSource {
 /// What an appended member holds when it is not a scalar code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactObject {
+    /// The typed empty string has a distinct negative item id.
+    EmptyItemReference,
+    /// One quoted string. The empty key is omitted.
+    StringKey,
     /// A colour tuple; the unset `{3,4,{0}}` writes nothing.
     Color,
     /// A picture tuple; the empty `{4,0,{0},...}` writes nothing.
@@ -374,6 +470,24 @@ pub struct FactObjectRule {
 
 /// Every object-valued 8.5.1 fact rule (total function over the 8.5.1 corpus).
 pub const FACT_OBJECT_RULES: &[FactObjectRule] = &[
+    FactObjectRule {
+        tags: &["UsualGroup"],
+        source: FactSource::Bag("38", 11),
+        element: "CollapsedRepresentationItem",
+        object: FactObject::EmptyItemReference,
+    },
+    FactObjectRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 4),
+        element: "IconSaveColorsKey",
+        object: FactObject::StringKey,
+    },
+    FactObjectRule {
+        tags: &["Table"],
+        source: FactSource::Item("73", 5),
+        element: "ShapeSaveColorsKey",
+        object: FactObject::StringKey,
+    },
     FactObjectRule {
         tags: &["Form"],
         source: FactSource::Root(1),
@@ -467,6 +581,10 @@ pub struct FactRule {
 }
 
 impl FactRule {
+    pub fn is_period_companion(&self) -> bool {
+        matches!(self.element, "AutoWidthInTable" | "CellMark")
+    }
+
     /// Original paired-corpus entries. The isolated sweeps extend this domain.
     pub fn values_for(&self, tag: &str) -> &'static [EnumEntry] {
         // Additional classes are bound by the versioned form slot oracle.
@@ -483,6 +601,42 @@ impl FactRule {
 // Non-default values measured against the paired 8.5.1 form records in
 // corpus-form-observed-scalars and corpus-form-bound-scalars. Unknown
 // wire codes and unknown spellings must fail in both directions.
+static SAVE_COLORS: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("ForUser"),
+        edt: None,
+    },
+    EnumEntry {
+        brace: "2",
+        xml: Some("ByKeyForUser"),
+        edt: None,
+    },
+    EnumEntry {
+        brace: "3",
+        xml: Some("DontUse"),
+        edt: None,
+    },
+]);
+
+static POINTER_TYPE: ValueMap = ValueMap::new(&[
+    EnumEntry {
+        brace: "0",
+        xml: None,
+        edt: None,
+    },
+    EnumEntry {
+        brace: "1",
+        xml: Some("Regular"),
+        edt: None,
+    },
+]);
+
 static CELL_MARK: ValueMap = ValueMap::new(&[
     EnumEntry {
         brace: "0",
@@ -617,8 +771,27 @@ pub const CELL_HYPERLINK_REPRESENTATION: FactRule = FactRule {
     load: FactLoadBehavior::Take,
 };
 
+/// Table record member shared by the fact writer and the raw tail codec.
+pub const TABLE_SAVE_COLORS: FactRule = FactRule {
+    tags: &["Table"],
+    source: FactSource::Item("73", 3),
+    element: "SaveColors",
+    replaces: &[],
+    values: &SAVE_COLORS,
+    load: FactLoadBehavior::TakeDisallowV83,
+};
+
 /// Complete declarative table of scalar/pair 8.5.1 <-> XML 2.21 fact rules.
 pub const FACT_RULES: &[FactRule] = &[
+    TABLE_SAVE_COLORS,
+    FactRule {
+        tags: &["SpreadSheetDocumentField"],
+        source: FactSource::BagMember("15", 27),
+        element: "PointerType",
+        replaces: &[],
+        values: &POINTER_TYPE,
+        load: FactLoadBehavior::TakeDisallowV83,
+    },
     // Form root: appended trailer members.
     FactRule {
         tags: &["Form"],
@@ -693,7 +866,7 @@ pub const FACT_RULES: &[FactRule] = &[
         load: FactLoadBehavior::TakeDisallowV83,
     },
     FactRule {
-        tags: &["InputField", "LabelField"],
+        tags: FORM_FIELD_TAGS,
         source: FactSource::Item("48", 1),
         element: "CellMark",
         replaces: &[],
@@ -931,7 +1104,7 @@ pub const FACT_RULES: &[FactRule] = &[
     },
     FactRule {
         tags: &["Table"],
-        source: FactSource::ItemPair("73", 11, 12),
+        source: FactSource::ItemPair("73", TableCommandBar::SET_SLOT, TableCommandBar::VALUE_SLOT),
         element: "ShowCommandBar",
         replaces: &[],
         values: &form_schema::TABLE_SHOW_COMMAND_BAR_VALUES,
@@ -1110,8 +1283,8 @@ mod tests {
     #[test]
     fn v85_fact_rules_are_well_formed() {
         assert!(is_canonical_uuid(COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID));
-        assert_eq!(FACT_OBJECT_RULES.len(), 9);
-        assert_eq!(FACT_RULES.len(), 59);
+        assert_eq!(FACT_OBJECT_RULES.len(), 12);
+        assert_eq!(FACT_RULES.len(), 61);
         let mut projections = std::collections::BTreeSet::new();
         for rule in FACT_RULES {
             for tag in rule.tags {

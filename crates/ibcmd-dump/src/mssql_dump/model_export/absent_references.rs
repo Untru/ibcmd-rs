@@ -913,6 +913,33 @@ fn missing_characteristic_sources_detach_even_named_fields() -> Result<()> {
 }
 
 #[test]
+fn configuration_stores_content_but_exports_an_empty_list_in_its_own_edition() -> Result<()> {
+    for (version, _) in DIALECTS {
+        let members = [("Constant", "A", CONSTANT)];
+        let links = r#"<Content><xr:Item xsi:type="xr:MDObjectRef">Constant.A</xr:Item></Content>"#;
+        let linked = configuration_with_properties(version, &members, links)?;
+        let empty = configuration_with_properties(version, &members, "<Content/>")?;
+        let mut context = ExportContext {
+            names: NameIndex::default(),
+            version: version.as_str().into(),
+            compat: Compat(8, 3, 27),
+        };
+        context.names.insert_name(CONSTANT, "Constant.A");
+        let linked = raw_row_text(&linked)?;
+        let empty = raw_row_text(&empty)?;
+        assert_ne!(linked, empty);
+        let exported = export_descriptor("Configuration", &linked, &context)?;
+        assert!(exported.contains("<Content/>"));
+        assert!(exported.contains("<Constant>A</Constant>"));
+        assert_eq!(
+            exported,
+            export_descriptor("Configuration", &empty, &context)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn configuration_projects_absent_roles_dictionaries_and_defaults() -> Result<()> {
     for (version, _) in DIALECTS {
         let roles = raw_member(GONE);
@@ -953,6 +980,18 @@ fn configuration_projects_absent_roles_dictionaries_and_defaults() -> Result<()>
             "AdditionalFullTextSearchDictionaries",
             "CommonTemplate.Dictionary",
         );
+        context.names.set_name(OTHER, "Constant.Dictionary");
+        let constant = export_descriptor("Configuration", &bytes, &context)?;
+        assert!(constant.contains(">Constant.Dictionary</xr:Item>"));
+        let named = configuration_with_properties(
+            version,
+            &[("Constant", "Dictionary", OTHER)],
+            "<AdditionalFullTextSearchDictionaries><xr:Item xsi:type=\"xr:MDObjectRef\">Constant.Dictionary</xr:Item></AdditionalFullTextSearchDictionaries>",
+        )?;
+        let xml = export_descriptor("Configuration", &raw_row_text(&named)?, &context)?;
+        assert!(xml.contains(">Constant.Dictionary</xr:Item>"));
+        context.names.set_name(OTHER, "Catalog.Unrelated");
+        assert!(export_descriptor("Configuration", &bytes, &context).is_err());
         let out = TestScratch::new("configuration-defaults");
         dump_full_rows(&out, vec![root], version)?;
         let xml = std::fs::read_to_string(out.join("Configuration.xml"))?;
@@ -2140,6 +2179,250 @@ fn asset_row(owner: &str, suffix: &str, text: &str) -> Result<ConfigRow> {
         &format!("{owner}.{suffix}"),
         ibcmd_module_blob::deflate_raw(text.as_bytes())?,
     ))
+}
+
+const MODERN_FORM_BODY: &str = r#"{4,{59,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,1,{1,0},1,0,1,1,1,0,1,0,{0,1,0},{0},1,{22,{-1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,9,"Bar",{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,{1,0,1,0},0,1,0,0,0,3,3,0},0,"","",0,1,"",0,0,0,0,0,0,3,3,0,1,0,100,1,1,0,0,0,{59,0},1,{1,0},{4,0,{0},"",-1,-1,1,0,""},0,0,3,0,2,4,0,0,2,0},"",{4,0,0,0},{0,0},{0,0},{0,0},{0,0},0,0}"#;
+
+fn dump_form_archive(
+    out: &Path,
+    rows: Vec<ConfigRow>,
+    version: InfobaseConfigSourceVersion,
+) -> Result<DumpedTable> {
+    dump_table_rows_with_options_mode(
+        out,
+        false,
+        "Config",
+        rows,
+        false,
+        false,
+        true,
+        true,
+        version,
+        RootMetadataInventoryScope::Full,
+        SourceAssetCompletenessScope::Full,
+        false,
+        false,
+        true,
+        SourceOrigin::FullCf,
+    )
+}
+
+#[test]
+fn only_unclaimed_modern_form_bodies_are_skipped_in_a_full_222_archive() -> Result<()> {
+    let _engine = ibcmd_cancel::engine();
+    let id = format!("{GONE}.0");
+    let version = InfobaseConfigSourceVersion::V2_22;
+    let out = TestScratch::new("detached-body");
+    let mut rows = vec![
+        configuration(version, &[])?,
+        asset_row(GONE, "0", MODERN_FORM_BODY)?,
+    ];
+    rows.extend(service_rows(version, &[ROOT, &id])?);
+    let stored = snapshot(&rows)?;
+    let dumped = dump_form_archive(&out, rows, version)?;
+    assert!(dumped.failed_rows.is_empty(), "{:?}", dumped.failed_rows);
+    let row = dumped.rows.iter().find(|row| row.file_name == id).unwrap();
+    assert_eq!(row.warning, Some(ORPHAN_DESCRIPTOR));
+    assert_eq!(
+        row.omission_identity.as_deref(),
+        Some("kind=Form name=detached form body")
+    );
+    let index = std::fs::read_to_string(out.join("ConfigDumpInfo.xml"))?;
+    assert!(index.contains(ROOT));
+    assert!(!index.contains(GONE));
+
+    let mut args = stream_args(&out.join("streamed"), version)?;
+    args.extract_module_text = true;
+    let report = dump_config_with(&args, stream_hooks(stored))?;
+    let warning = format!(
+        "{ORPHAN_DESCRIPTOR}: no source file written [id={id} kind=Form name=detached form body]"
+    );
+    assert!(report.warnings.contains(&warning), "{:?}", report.warnings);
+    let index = std::fs::read_to_string(args.output_dir.join("ConfigDumpInfo.xml"))?;
+    assert!(index.contains(ROOT));
+    assert!(!index.contains(GONE));
+    Ok(())
+}
+
+#[test]
+fn unproven_form_bodies_keep_their_inventory_errors() -> Result<()> {
+    let modern = InfobaseConfigSourceVersion::V2_22;
+    let id = format!("{GONE}.0");
+    let unknown = format!("ConfigDumpInfo entry {id} has unknown metadata owner {GONE}");
+    for (version, payload, companion, listed) in [
+        (modern, r#"{4,{59,0},"",{0}}"#, false, true),
+        (
+            InfobaseConfigSourceVersion::V2_21,
+            MODERN_FORM_BODY,
+            false,
+            true,
+        ),
+        (modern, MODERN_FORM_BODY, true, true),
+        (modern, MODERN_FORM_BODY, false, false),
+    ] {
+        let out = TestScratch::new("unproven-body");
+        let mut rows = vec![configuration(version, &[])?, asset_row(GONE, "0", payload)?];
+        let second = format!("{GONE}.1");
+        let mut names = vec![ROOT];
+        if listed {
+            names.push(&id);
+        }
+        if companion {
+            names.push(&second);
+            rows.push(asset_row(GONE, "1", "{0}")?);
+        }
+        rows.extend(service_rows(version, &names)?);
+        let dumped = dump_form_archive(&out, rows, version)?;
+        let row = dumped.rows.iter().find(|row| row.file_name == id).unwrap();
+        assert_ne!(row.warning, Some(ORPHAN_DESCRIPTOR));
+        let [failure] = dumped.failed_rows.as_slice() else {
+            panic!(
+                "expected one inventory failure, got {:?}",
+                dumped.failed_rows
+            );
+        };
+        assert_eq!(failure.file_name, "versions");
+        let expected = if listed {
+            unknown.clone()
+        } else {
+            format!("inventory mismatch: missing versions [{id}]")
+        };
+        assert!(failure.message.contains(&expected), "{}", failure.message);
+        assert!(!out.join("ConfigDumpInfo.xml").exists());
+    }
+    Ok(())
+}
+
+// Isolate the ownership decision from errors that rendering an incomplete
+// descriptor tree could produce. The same inventory has one unclaimed body.
+fn assert_declared_bodies(mut rows: Vec<ConfigRow>, declarations: &[(&str, &str)]) -> Result<()> {
+    let version = InfobaseConfigSourceVersion::V2_22;
+    for id in declarations.iter().map(|&(id, _)| id).chain([GONE]) {
+        rows.push(asset_row(id, "0", MODERN_FORM_BODY)?);
+    }
+    let names = rows.iter().map(|row| row.file_name.clone()).collect();
+    let (audit, inputs) = audit_for_model(&rows, true);
+    let plan = ModelPlan::from_rows(&rows, &audit.rows, version, true, inputs, Some(&names));
+    plan.verify_ownership(&audit.rows)?;
+    for &(id, kind) in declarations {
+        assert_eq!(plan.kind_of(id), Some(kind), "{id}");
+    }
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    let candidates = orphans.detached_form_candidates(&plan, &audit.rows, &names, |_, _| false);
+    let id = format!("{GONE}.0");
+    assert_eq!(candidates, BTreeMap::from([(id.as_str(), GONE)]));
+    Ok(())
+}
+
+fn declare_form(tree: &mut Brace, class: &str, id: &str) {
+    let collection = tree
+        .as_list_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|node| {
+            node.as_list()
+                .and_then(|list| list.first())
+                .and_then(Brace::as_atom)
+                == Some(class)
+        })
+        .expect("missing form collection");
+    *collection = Brace::List(vec![Brace::uuid(class), Brace::num(1), Brace::uuid(id)]);
+}
+
+#[test]
+fn root_and_nested_form_declarations_protect_bodies_without_descriptors() -> Result<()> {
+    let (version, profile) = DIALECTS[2];
+    let root = configuration(
+        version,
+        &[
+            ("CommonForm", "Panel", COMMON),
+            ("Catalog", "Items", CATALOG),
+        ],
+    )?;
+    let catalog = object(Kind::Catalog, profile, CATALOG, "Items")?;
+    let mut tree = parse_row(&raw_row_text(&catalog_row(profile, &catalog)?)?)?;
+    declare_form(
+        &mut tree,
+        ibcmd_format_schema::basic_form::CATALOG_FORM_CLASS,
+        LIVE,
+    );
+    assert_declared_bodies(
+        vec![root, descriptor_row(CATALOG.into(), &tree)],
+        &[(COMMON, "CommonForm"), (LIVE, "Form")],
+    )
+}
+
+#[test]
+fn external_table_cube_and_dimension_form_declarations_protect_their_bodies() -> Result<()> {
+    use ibcmd_schema::external_data_source_children as eds;
+    let version = InfobaseConfigSourceVersion::V2_22;
+    let root = parse_row(include_bytes!(
+        "../../../../../tests/fixtures/eds-matrix/root.txt"
+    ))?;
+    let source = object_names("ExternalDataSource", &root)?;
+    let mut rows = vec![
+        configuration(
+            version,
+            &[(
+                "ExternalDataSource",
+                source.full_name.split_once('.').unwrap().1,
+                &source.uuid,
+            )],
+        )?,
+        descriptor_row(source.uuid, &root),
+    ];
+    for (class, id, bytes) in [
+        (
+            eds::TABLE_FORMS_COLLECTION,
+            ATTRIBUTE,
+            include_bytes!("../../../../../tests/fixtures/eds-matrix/table.txt").as_slice(),
+        ),
+        (
+            eds::CUBE_FORMS_COLLECTION,
+            OTHER,
+            include_bytes!("../../../../../tests/fixtures/eds-matrix/cube.txt").as_slice(),
+        ),
+        (
+            eds::DIMENSION_TABLE_FORMS_COLLECTION,
+            LIVE,
+            include_bytes!("../../../../../tests/fixtures/eds-matrix/dimension.txt").as_slice(),
+        ),
+    ] {
+        let mut tree = parse_row(bytes)?;
+        declare_form(&mut tree, class, id);
+        let (owner, _) =
+            ibcmd_metadata_model::metadata_model::export::names::own_header(&tree).unwrap();
+        rows.push(descriptor_row(owner, &tree));
+    }
+    assert_declared_bodies(
+        rows,
+        &[(ATTRIBUTE, "Form"), (OTHER, "Form"), (LIVE, "Form")],
+    )
+}
+
+#[test]
+fn unreadable_owner_blocks_detached_body_classification() -> Result<()> {
+    let version = InfobaseConfigSourceVersion::V2_22;
+    let rows = vec![
+        configuration(version, &[("Catalog", "Items", CATALOG)])?,
+        binary_row(CATALOG, vec![0xff]),
+        asset_row(GONE, "0", MODERN_FORM_BODY)?,
+    ];
+    let names = rows.iter().map(|row| row.file_name.clone()).collect();
+    let (audit, inputs) = audit_for_model(&rows, true);
+    let plan = ModelPlan::from_rows(&rows, &audit.rows, version, true, inputs, Some(&names));
+    let error = plan.verify_ownership(&audit.rows).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("missing or unreadable owner {CATALOG}")
+    );
+    let orphans = OrphanDescriptors::from_plan(Some(&plan), &audit.rows, None);
+    assert!(
+        orphans
+            .detached_form_candidates(&plan, &audit.rows, &names, |_, _| false)
+            .is_empty()
+    );
+    Ok(())
 }
 
 // The stored row proves the target exists but supplies no name. Both

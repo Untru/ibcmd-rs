@@ -65,6 +65,8 @@ pub(crate) enum StageKind {
     SparsePatch,
     /// Every row compiled from the tree.
     BaseFree,
+    /// Initial XML load into an empty file infobase.
+    FreshImport,
 }
 
 /// How a file of the staged state differs from the tree.
@@ -273,6 +275,8 @@ enum Comparison {
     Live(Arc<Bindings>),
     /// Verify the export of the finished stage, including native import rewrites.
     Verify,
+    BaseFree,
+    FreshImport,
     Retained(Arc<Bindings>),
 }
 
@@ -300,7 +304,7 @@ pub(super) fn verify_base_free_stage(
         },
         state_base(base_dir.as_deref(), sql, &args.database, None),
         &staged_rows(rows),
-        proof.map_or(Comparison::Verify, Comparison::Retained),
+        proof.map_or(Comparison::BaseFree, Comparison::Retained),
     )
 }
 
@@ -363,7 +367,12 @@ pub(crate) fn verify_staged_state_locked(
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
 ) -> Result<StageVerification> {
-    verify_comparison(request, base, staged, Comparison::Verify)
+    let comparison = match request.kind {
+        StageKind::FreshImport => Comparison::FreshImport,
+        StageKind::BaseFree => Comparison::BaseFree,
+        StageKind::Patch | StageKind::SparsePatch => Comparison::Verify,
+    };
+    verify_comparison(request, base, staged, comparison)
 }
 
 fn verify_comparison(
@@ -522,8 +531,9 @@ fn compare_state(
     };
     // Delta comparisons against an existing target must still see a mode change.
     comparer.comparison = comparison;
-    comparer.allow_reader_edition = request.kind == StageKind::BaseFree
-        && matches!(version, InfobaseConfigSourceVersion::V2_21);
+    comparer.allow_reader_edition =
+        matches!(request.kind, StageKind::BaseFree | StageKind::FreshImport)
+            && matches!(version, InfobaseConfigSourceVersion::V2_21);
     let comparer = Arc::new(comparer);
     let export = export_staged_state(
         base,
@@ -770,6 +780,23 @@ impl TreeComparer {
             .with_context(|| format!("failed to read {}", path.display()))
     }
 
+    fn configuration_for_form(&self) -> Option<Vec<u8>> {
+        let path = "Configuration.xml";
+        let file = self.tree().ok()?.get(path)?;
+        if let Some(bytes) = &file.held_bytes {
+            return Some(bytes.as_ref().clone());
+        }
+        let bytes = self.read_tree_file(path).ok()?.into_vec();
+        if file
+            .sha256
+            .as_ref()
+            .is_some_and(|hash| *hash != sha256_hex(&bytes))
+        {
+            return None;
+        }
+        Some(bytes)
+    }
+
     fn bind_original(&mut self, original: &MetadataSourceContext) -> Result<()> {
         let held = original
             .original_source()
@@ -870,6 +897,18 @@ impl FileSink for TreeComparer {
         }
         let mut warning = None;
         let mut compare = |source: &[u8]| {
+            let generated = if relative.ends_with("/Ext/Form.xml")
+                && matches!(
+                    self.comparison,
+                    Comparison::BaseFree | Comparison::FreshImport | Comparison::Retained(_)
+                ) {
+                ibcmd_xml::source_defaults::project_generated_table_bars(source, || {
+                    self.configuration_for_form()
+                })
+            } else {
+                None
+            };
+            let source = generated.as_deref().unwrap_or(source);
             match &self.comparison {
                 Comparison::Select => {
                     return (!plain_content_equal(&relative, bytes, source))
@@ -899,10 +938,31 @@ impl FileSink for TreeComparer {
                         leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
                     });
                 }
-                Comparison::Verify => {}
+                Comparison::Verify | Comparison::BaseFree | Comparison::FreshImport => {}
             }
 
-            let leaves = compare_import_content(&relative, bytes, source, &mut warning)?;
+            let fresh = matches!(self.comparison, Comparison::FreshImport);
+            let descriptor = fresh && crate::metadata_model::audit::is_descriptor_xml(&relative);
+            let normalized = if fresh
+                && (descriptor
+                    || (relative.starts_with("CommonForms/")
+                        && relative.ends_with("/Ext/Form.xml")))
+            {
+                ibcmd_xml::import_synonyms::fresh::normalize(source).map(|(xml, _)| xml)
+            } else {
+                None
+            };
+            let source = normalized.as_deref().unwrap_or(source);
+            // The patch comparison may omit an empty-language section synonym.
+            // A fresh chart must retain it when the translation has content.
+            let leaves = if descriptor && relative.starts_with("ChartsOfAccounts/") {
+                if ibcmd_xml::equal_ignoring_source_formatting(bytes, source) {
+                    return None;
+                }
+                compare_xml(&relative, bytes, source)?
+            } else {
+                compare_import_content(&relative, bytes, source, &mut warning)?
+            };
             if self.allow_reader_edition
                 && relative == "Configuration.xml"
                 && ibcmd_xml::metadata::matches_configuration_reader_edition(source, bytes)
@@ -1672,7 +1732,7 @@ fn refusal_text(
                     .to_string(),
             );
         }
-        StageKind::BaseFree => lines.push(
+        StageKind::BaseFree | StageKind::FreshImport => lines.push(
             "Собранные из дерева строки не выгружаются обратно в то же дерево: сообщите об этом с перечисленными файлами."
                 .to_string(),
         ),
@@ -2022,6 +2082,61 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn fresh_verification_matches_an_emptied_section_synonym_and_omitted_form_title() {
+        let item = "\n  <v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>\n";
+        for (path, template, property, exported) in [
+            (
+                "ChartsOfAccounts/Probe.xml",
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChartOfAccounts><Properties><StandardTabularSections><xr:StandardTabularSection name="ExtDimensionTypes">PROPERTY</xr:StandardTabularSection></StandardTabularSections></Properties></ChartOfAccounts></MetaDataObject>"#,
+                "xr:Synonym",
+                "<xr:Synonym/>",
+            ),
+            (
+                "CommonForms/Probe/Ext/Form.xml",
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core">PROPERTY<Width>10</Width></Form>"#,
+                "Title",
+                "",
+            ),
+        ] {
+            let input = template.replace("PROPERTY", &format!("<{property}>{item}</{property}>"));
+            let (_root, mut target) = comparer(&[(path, input.as_bytes())], &[]);
+            target.comparison = Comparison::FreshImport;
+            produce(
+                &target,
+                path,
+                template.replace("PROPERTY", exported).as_bytes(),
+            );
+            assert!(target.finish().unwrap().differences.is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn fresh_chart_verification_requires_the_text_without_a_language() {
+        let path = "ChartsOfAccounts/Probe.xml";
+        let empty = "<v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>";
+        let keep = "<v8:item><v8:lang/><v8:content>Keep</v8:content></v8:item>";
+        let xml = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChartOfAccounts><Properties><Comment></Comment><StandardTabularSections><xr:StandardTabularSection name="ExtDimensionTypes"><xr:Synonym>{empty}{keep}</xr:Synonym></xr:StandardTabularSection></StandardTabularSections></Properties></ChartOfAccounts></MetaDataObject>"#
+        );
+        let expected = xml
+            .replace(empty, "")
+            .replace("<Comment></Comment>", "<Comment/>");
+        for (output, accepted) in [
+            (expected.clone(), true),
+            (expected.replace(keep, ""), false),
+            (
+                expected.replace("<Comment/>", "<Comment>Edit</Comment>"),
+                false,
+            ),
+        ] {
+            let (_root, mut target) = comparer(&[(path, xml.as_bytes())], &[]);
+            target.comparison = Comparison::FreshImport;
+            produce(&target, path, output.as_bytes());
+            assert_eq!(target.finish().unwrap().differences.is_empty(), accepted);
+        }
     }
 
     #[test]
@@ -2462,6 +2577,75 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn fresh_import_derives_the_nested_bar_from_the_source_configuration() {
+        const PATH: &str = "CommonForms/Test/Ext/Form.xml";
+        let form = |version: &str, services: &str| {
+            xml(&format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}">
+                <ChildItems><GanttChartField name="Graph" id="1"><Table name="Grid" id="2">
+                {services}<ExtendedTooltip name="Tip" id="4"/></Table></GanttChartField>
+                <LabelField name="Last" id="17"/></ChildItems>
+                <Attributes><Attribute name="Rows" id="30"/></Attributes></Form>"#
+            ))
+        };
+        let menu = r#"<ContextMenu name="Menu" id="3"/>"#;
+        for (version, script, suffix) in [
+            ("2.21", "English", "CommandBar"),
+            ("2.22", "Russian", "КоманднаяПанель"),
+        ] {
+            let config = xml(&format!(
+                "<MetaDataObject><Configuration><Properties><ScriptVariant>{script}</ScriptVariant></Properties></Configuration></MetaDataObject>"
+            ));
+            let source = form(version, menu);
+            let services = format!(
+                r#"<ShowCommandBar>auto</ShowCommandBar>{menu}<AutoCommandBar name="Grid{suffix}" id="18"/>"#
+            );
+            for (output, accepted) in [
+                (services.clone(), true),
+                (
+                    services.replace(&format!("Grid{suffix}"), "WrongBar"),
+                    false,
+                ),
+                (services.replace("18", "19"), false),
+                (services.replace("auto", "true"), false),
+                (services.replace("Menu\"", "Changed\""), false),
+            ] {
+                let (_root, mut target) =
+                    comparer(&[("Configuration.xml", &config), (PATH, &source)], &[]);
+                target.comparison = Comparison::FreshImport;
+                produce(&target, "Configuration.xml", &config);
+                produce(&target, PATH, &form(version, &output));
+                assert_eq!(
+                    target.finish().unwrap().differences.is_empty(),
+                    accepted,
+                    "{output}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_form_import_checks_the_derived_table_bar_in_both_guards() {
+        const PATH: &str = "CommonForms/Test/Ext/Form.xml";
+        let form = |show: &str| {
+            xml(&format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"><ChildItems><GanttChartField name="Chart" id="1"><Table name="Grid" id="2"><CommandBarLocation>Bottom</CommandBarLocation><DataPath>Rows</DataPath>{show}<ContextMenu name="Menu" id="3"/></Table></GanttChartField></ChildItems></Form>"#
+            ))
+        };
+        let source = form("");
+        for (value, matches) in [("true", true), ("false", false), ("auto", false)] {
+            let state = form(&format!("<ShowCommandBar>{value}</ShowCommandBar>"));
+            let (_root, comparer) = comparer(&[(PATH, &source)], &[]);
+            produce(&comparer, PATH, &state);
+            assert_eq!(comparer.finish().unwrap().differences.is_empty(), matches);
+            assert_eq!(
+                strict_import_content_equal(PATH, &state, &source, &mut None),
+                matches
+            );
+        }
     }
 
     #[test]
@@ -3075,6 +3259,160 @@ mod tests {
             .to_string()
     }
 
+    fn fresh_charts_keep_separate_section_synonyms() {
+        use super::super::empty_stage::{prepare_cf_bootstrap, prepare_fresh_import};
+
+        let tree = scratch("fresh-charts");
+        let mut root = fs::read_to_string(fixture().join("Configuration.xml")).unwrap();
+        let start = root.find("<ChildObjects>").unwrap() + "<ChildObjects>".len();
+        let end = root.find("</ChildObjects>").unwrap();
+        root.replace_range(
+            start..end,
+            "<Language>Русский</Language><ChartOfAccounts>CorpusAccounts</ChartOfAccounts>\
+             <ChartOfAccounts>OtherAccounts</ChartOfAccounts>",
+        );
+        fs::write(tree.join("Configuration.xml"), root).unwrap();
+        copy_tree(&fixture().join("Languages"), &tree.join("Languages"));
+        let charts = tree.join("ChartsOfAccounts");
+        fs::create_dir(&charts).unwrap();
+        let original = include_str!(
+            "../../tests/fixtures/native-evidence/8.3.27.2214/register-generated-types/native/ChartsOfAccounts/CorpusAccounts.xml"
+        );
+        fs::write(charts.join("CorpusAccounts.xml"), original).unwrap();
+        let mut other = original.replace("CorpusAccounts", "OtherAccounts");
+        for (i, id) in original
+            .split(['"', '<', '>'])
+            .filter(|s| uuid::Uuid::try_parse(s).is_ok())
+            .enumerate()
+        {
+            other = other.replace(id, &format!("10000000-0000-4000-8000-{i:012}"));
+        }
+        let second = charts.join("OtherAccounts.xml");
+        // A translation omitted on fresh import makes no conflict.
+        let empty = "<v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>";
+        fs::write(
+            &second,
+            other.replacen("</xr:Synonym>", &format!("{empty}</xr:Synonym>"), 1),
+        )
+        .unwrap();
+        let code = "chart_section_synonym_conflict";
+        let equal = prepare_fresh_import(&tree, "2.20").unwrap();
+        let failures = equal.failures().collect::<Vec<_>>();
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(equal.warnings().all(|w| w.code != code));
+        drop(equal);
+
+        let start = other.find("<xr:Synonym>").unwrap();
+        let end = other.find("</xr:Synonym>").unwrap() + "</xr:Synonym>".len();
+        other.replace_range(start..end, "<xr:Synonym/>");
+        fs::write(&second, &other).unwrap();
+        for stage in [
+            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20").unwrap(),
+        ] {
+            assert_eq!(stage.warnings().filter(|w| w.code == code).count(), 1);
+            for (name, expected) in [("CorpusAccounts.xml", true), ("OtherAccounts.xml", false)] {
+                let owner = stage
+                    .objects
+                    .iter()
+                    .find(|o| o.xml == charts.join(name))
+                    .unwrap();
+                assert!(owner.failures.is_empty(), "{:?}", owner.failures);
+                let row = owner
+                    .rows
+                    .iter()
+                    .find(|r| r.family == "descriptor")
+                    .unwrap();
+                let raw = crate::module_blob::inflate_raw(&row.blob).unwrap();
+                let text = std::str::from_utf8(&raw).unwrap();
+                assert_eq!(text.contains(r#"{1,"","Extra dimension types"}"#), expected);
+            }
+        }
+    }
+
+    fn fresh_import_omits_only_the_empty_translation() {
+        use super::super::empty_stage::{prepare_cf_bootstrap, prepare_fresh_import};
+
+        let tree = scratch("fresh-localized");
+        copy_tree(&fixture(), &tree);
+        let path = tree.join("Catalogs/CorpusList.xml");
+        let source = fs::read_to_string(&path).unwrap();
+        let keep = "<v8:item><v8:lang/><v8:content>Keep</v8:content></v8:item>";
+        let empty = "<v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>";
+        let presentation = |items: &str| {
+            source.replace(
+                "<ObjectPresentation/>",
+                &format!("<ObjectPresentation>{items}</ObjectPresentation>"),
+            )
+        };
+        let expected = presentation(keep);
+        let input = presentation(&format!("{empty}{keep}"));
+        assert_ne!(expected, input);
+        fs::write(&path, &input).unwrap();
+        for stage in [
+            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20").unwrap(),
+        ] {
+            let owner = stage.objects.iter().find(|o| o.xml == path).unwrap();
+            assert!(owner.failures.is_empty(), "{:?}", owner.failures);
+            assert_eq!(owner.warnings.len(), 1);
+            assert_eq!(owner.warnings[0].code, "empty_localized_content");
+            let compile = |xml: &str| {
+                stage
+                    .context
+                    .compile_descriptor("Catalog", &path, xml.as_bytes())
+                    .unwrap()
+            };
+            let row = owner
+                .rows
+                .iter()
+                .find(|r| r.family == "descriptor")
+                .unwrap();
+            let actual = crate::module_blob::inflate_raw(&row.blob).unwrap();
+            assert_eq!(actual, compile(&expected));
+            assert_ne!(actual, compile(&input));
+            assert_ne!(actual, compile(&source));
+        }
+    }
+
+    fn fresh_stages_verify_a_formatted_empty_catalog_synonym() {
+        use super::super::empty_stage::{prepare_cf_bootstrap, prepare_fresh_import};
+
+        let tree = scratch("fresh-empty-synonym");
+        exported_tree(&stage_rows(&fixture()), &tree);
+        let path = tree.join("Catalogs/CorpusList.xml");
+        let mut xml = fs::read_to_string(&path).unwrap();
+        let start = xml.find("<Synonym>").unwrap() + "<Synonym>".len();
+        let end = xml.find("</Synonym>").unwrap();
+        xml.replace_range(
+            start..end,
+            "\n  <v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>\n",
+        );
+        fs::write(path, xml).unwrap();
+        for stage in [
+            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20").unwrap(),
+        ] {
+            let failures = stage.failures().collect::<Vec<_>>();
+            assert!(failures.is_empty(), "{failures:#?}");
+            assert!(
+                stage
+                    .warnings()
+                    .any(|w| w.code == "empty_localized_content")
+            );
+            let rows = stage
+                .rows()
+                .map(|row| (row.file_name.clone(), row.blob.clone()))
+                .collect();
+            verify_staged_state(
+                &request(&tree, StageKind::FreshImport),
+                StateBase::Nothing,
+                &staged(&rows),
+            )
+            .unwrap();
+        }
+    }
+
     fn a_stage_that_exports_back_to_its_tree_passes() {
         let work = scratch("passes");
         let rows = stage_rows(&fixture());
@@ -3375,10 +3713,14 @@ mod tests {
         fs::write(&module, format!("{source}\r\n// edited\r\n"))?;
         let info = tree.join("ConfigDumpInfo.xml");
         let original = fs::read(&info)?;
-        fs::write(
-            &info,
-            format!(r#"<Metadata id="{}" configVersion="stale"/>"#, keys[MODULE]),
-        )?;
+        let mut stale = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&original)?;
+        let entry = stale
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == keys[MODULE])
+            .ok_or_else(|| anyhow!("missing inventory entry for {MODULE}"))?;
+        entry.config_version = "stale".to_owned();
+        fs::write(&info, stale.to_native_bytes()?)?;
         let report = crate::load::load_onto_base(&tree, &base, &work.join("module.cf"), version)
             .map_err(|error| anyhow!("{error}"))?;
         assert_eq!(report.modules, 1);
@@ -3436,6 +3778,9 @@ mod tests {
             );
             return;
         }
+        fresh_charts_keep_separate_section_synonyms();
+        fresh_import_omits_only_the_empty_translation();
+        fresh_stages_verify_a_formatted_empty_catalog_synonym();
         a_stage_that_exports_back_to_its_tree_passes();
         a_change_the_stage_does_not_carry_is_refused_and_named();
         a_change_the_stage_carries_passes();

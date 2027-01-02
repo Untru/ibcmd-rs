@@ -1091,7 +1091,7 @@ fn decode_xml_field(
                 let text = item.text.trim();
                 if let Some(expected) = expected_kind
                     && !crate::typed_value::explicit_unbound_uuid(text, resolver)
-                    && !text.starts_with(&format!("{expected}."))
+                    && !crate::brace_codec::reference_list_accepts(expected, text)
                 {
                     bail!("<{}> expected `{expected}.*`, got `{text}`", node.local);
                 }

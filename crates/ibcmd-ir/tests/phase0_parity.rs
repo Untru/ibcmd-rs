@@ -1199,15 +1199,37 @@ fn review_regressions_entities_pictures_headers_defaults_and_fail_closed_checks(
 
     let mut bad_tail = vec![Brace::num(0); 28];
     bad_tail[15] = Brace::num(2);
+    let profile = ProfileId::V8_5_1;
+    let decode =
+        |tail: &[Brace]| decode_form_item_tail(ObjectKind::FormTable, "73", tail, profile, &r68);
+    for code in 0..=3 {
+        bad_tail[3] = Brace::num(code);
+        let table = decode(&bad_tail).unwrap();
+        assert_eq!(
+            encode_form_item_tail(&table, &bad_tail, profile, &r68).unwrap(),
+            bad_tail
+        );
+    }
     bad_tail[3] = Brace::num(7);
     assert!(
-        decode_form_item_tail(
-            ObjectKind::FormTable,
-            "73",
-            &bad_tail,
-            ProfileId::V8_5_1,
-            &r68
-        )
-        .is_err()
+        decode(&bad_tail)
+            .unwrap_err()
+            .to_string()
+            .contains("SaveColors")
+    );
+    let table = IrObject::new(ObjectKind::FormTable, "");
+    assert!(
+        encode_form_item_tail(&table, &bad_tail, profile, &r68)
+            .unwrap_err()
+            .to_string()
+            .contains("SaveColors")
+    );
+    bad_tail[3] = Brace::num(0);
+    bad_tail[16] = Brace::num(7);
+    assert!(
+        decode(&bad_tail)
+            .unwrap_err()
+            .to_string()
+            .contains("expected constant")
     );
 }

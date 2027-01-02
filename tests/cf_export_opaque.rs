@@ -627,6 +627,10 @@ fn a_removed_module_cannot_block_its_same_named_replacement() {
             ),
         ));
         check_storage_warning(&temp.0, entries, &body, "orphan_descriptor");
+        let input = temp.0.join("snapshot.cf");
+        let indexed_tree = temp.0.join("indexed");
+        indexed(&input, &indexed_tree, "2.20");
+        assert_same_file_unchanged(&input, &indexed_tree);
         for tree in ["cf", "streamed"] {
             let tree = temp.0.join(tree);
             assert!(tree.join(path).is_file());
@@ -1254,6 +1258,175 @@ fn a_service_name_does_not_excuse_a_malformed_deletion_list() {
     assert_eq!(row["disposition"], "failed");
     assert!(row["message"].as_str().unwrap().contains("id=deleted"));
     assert!(!tree.join(".ibcmd/index.tsv").exists());
+}
+
+fn assert_same_file_unchanged(input: &Path, tree: &Path) {
+    let report = success(run(input, tree, "2.20", &["--update"]));
+    assert_eq!(report["update"]["mode"], "unchanged", "{report}");
+}
+
+#[test]
+fn unknown_tail_is_omitted_and_an_old_index_refreshes_only_once() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("tail.cf");
+    let tree = temp.0.join("tree");
+    let mut entries = canonical_configuration_entries("Demo");
+    entries.push(packed(OPAQUE, "unrecognized clean-room body"));
+    entries.push(packed(
+        "versions",
+        &format!(
+            r#"{{1,2,"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION},"{OPAQUE}",{FIRST_VERSION}}}"#
+        ),
+    ));
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    indexed(&input, &tree, "2.20");
+    let xml = fs::read_to_string(tree.join("ConfigDumpInfo.xml")).unwrap();
+    assert!(!xml.contains(OPAQUE));
+    assert_same_file_unchanged(&input, &tree);
+
+    let path = tree.join(".ibcmd/index.tsv");
+    let index = fs::read_to_string(&path).unwrap();
+    let old = index.replace(&format!("omitted\t{OPAQUE}\n"), "");
+    assert_ne!(old, index);
+    fs::write(path, old).unwrap();
+    let report = success(run(&input, &tree, "2.20", &["--update"]));
+    assert_eq!(report["update"]["mode"], "full", "{report}");
+    assert_same_file_unchanged(&input, &tree);
+}
+
+#[test]
+fn update_accepts_a_supplier_body_under_the_configuration_group() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("supplier.cf");
+    let tree = temp.0.join("tree");
+    let list = format!("{GROUP}.4");
+    let body = format!("{GROUP}.{NEXT_VERSION}");
+    let mut entries = canonical_configuration_entries("Demo");
+    entries.push(packed(
+        &list,
+        &format!(r#"{{6,0,1,{NEXT_VERSION},0,{CONFIG},"1","Vendor","First",0,0,0,0,1,0,0,0,1,0,1,0,1,1,1,1}}"#),
+    ));
+    let inner = packed(&body, "supplier body").data.unwrap();
+    let outer = encode_payload(
+        PayloadEncoding::RawDeflate,
+        &inner,
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    entries.push(Format15Element::named(&body, Some(outer)));
+    entries.push(packed(
+        "versions",
+        &format!(r#"{{1,4,"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION},"{list}",{FIRST_VERSION},"{body}",{FIRST_VERSION}}}"#),
+    ));
+    fs::write(
+        &input,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+    indexed(&input, &tree, "2.20");
+    assert_eq!(
+        fs::read(tree.join("Ext/ParentConfigurations/First.cf")).unwrap(),
+        b"supplier body"
+    );
+    let xml = fs::read_to_string(tree.join("ConfigDumpInfo.xml")).unwrap();
+    assert!(xml.contains(&list) && !xml.contains(&body));
+    assert_same_file_unchanged(&input, &tree);
+
+    // The body exemption must never cover the supplier list itself.
+    assert_missing_row_repaired(&input, &tree, &list);
+}
+
+#[test]
+fn identical_update_repairs_missing_fileless_help_in_an_old_inventory() {
+    let temp = TempDirectory::new();
+    let input = temp.0.join("empty.cf");
+    let tree = temp.0.join("tree");
+    let id = format!("{GROUP}.3");
+    fs::write(
+        &input,
+        root_body_archive(&id, "\u{feff}{5,0,0}", NEXT_VERSION),
+    )
+    .unwrap();
+    indexed(&input, &tree, "2.20");
+    assert!(!tree.join("Ext/Help.xml").exists());
+    assert_missing_row_repaired(&input, &tree, &id);
+}
+
+fn assert_missing_row_repaired(input: &Path, tree: &Path, id: &str) {
+    let path = tree.join("ConfigDumpInfo.xml");
+    let original = fs::read(&path).unwrap();
+    let mut info = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&original).unwrap();
+    assert!(info.entries.iter().any(|entry| entry.id == id));
+    info.entries.retain(|entry| entry.id != id);
+    fs::write(&path, info.to_native_bytes().unwrap()).unwrap();
+
+    let report = success(run(input, tree, "2.20", &["--update"]));
+    assert_eq!(report["update"]["mode"], "full");
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_same_file_unchanged(input, tree);
+}
+
+#[test]
+fn update_refreshes_the_inventory_when_only_the_count_changed() {
+    let temp = TempDirectory::new();
+    let tree = temp.0.join("tree");
+    let make = |count| {
+        let mut entries = canonical_configuration_entries("Demo");
+        entries.push(packed(
+            "versions",
+            &format!(r#"{{1,{count},"",{NEXT_VERSION},"{CONFIG}",{FIRST_VERSION}}}"#),
+        ));
+        let file = temp.0.join(format!("{count}.cf"));
+        let bytes = write_format15_to_vec(&Format15Document::new(7, entries)).unwrap();
+        fs::write(&file, bytes).unwrap();
+        file
+    };
+    let full = make(2);
+    let short = make(1);
+    indexed(&full, &tree, "2.20");
+    let path = tree.join("ConfigDumpInfo.xml");
+    let original = fs::read(&path).unwrap();
+    success(run(&short, &tree, "2.20", &["--update"]));
+    let info = fs::read_to_string(&path).unwrap();
+    assert!(info.contains(CONFIG) && !info.contains("configVersion="));
+
+    // A previous exporter could have indexed the same CF with no root entry.
+    let empty = ibcmd_xml::config_dump_info::ConfigDumpInfo::native(
+        ibcmd_xml::config_dump_info::NativeVersion::V2_20,
+        Vec::new(),
+    );
+    fs::write(&path, empty.to_native_bytes().unwrap()).unwrap();
+    success(run(&short, &tree, "2.20", &["--update"]));
+    assert_eq!(fs::read_to_string(&path).unwrap(), info);
+    success(run(&full, &tree, "2.20", &["--update"]));
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(tree.join(".user/notes.txt")).unwrap(),
+        "retained unindexed user file"
+    );
+
+    // 8.5.4 projects a blob stamp for the short row. The raw index
+    // stamps still agree, so changing only the count must force a render.
+    let modern = temp.0.join("modern");
+    indexed(&short, &modern, "2.22");
+    let path = modern.join("ConfigDumpInfo.xml");
+    let projected = fs::read(&path).unwrap();
+    let mut legacy = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&projected).unwrap();
+    assert!(!legacy.entries[0].config_version.is_empty());
+    legacy.entries[0].config_version.clear();
+    fs::write(&path, legacy.to_native_bytes().unwrap()).unwrap();
+    success(run(&short, &modern, "2.22", &["--update"]));
+    assert_eq!(fs::read(&path).unwrap(), projected);
+    success(run(&full, &modern, "2.22", &["--update"]));
+    let control = temp.0.join("control");
+    success(run(&full, &control, "2.22", &[]));
+    let counted = fs::read(control.join("ConfigDumpInfo.xml")).unwrap();
+    assert_ne!(counted, projected);
+    assert_eq!(fs::read(path).unwrap(), counted);
 }
 
 #[test]

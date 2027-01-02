@@ -34,6 +34,7 @@ pub use handler_slots::{
 };
 mod spreadsheet_readback;
 mod structural_forms;
+mod table_bars;
 pub use adopted_form_command_sets::project_inherited_table_command_sets;
 pub use adopted_form_commands::{
     project_excluded_table_button_command_names, project_implicit_button_command_names,
@@ -47,6 +48,8 @@ pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{
     managed_form_load_equal, project_form_bound_write_events, project_form_structural_readback,
 };
+pub use table_bars::project_generated_table_bars;
+pub(crate) use table_bars::project_table_bars;
 
 /// Apply the matching main form's native adoption rules in compile order.
 /// The additional EDT rules apply only to a verified conversion stage.
@@ -363,7 +366,14 @@ fn namespace(e: &XmlElement) -> Option<&str> {
         _ => None,
     })
 }
-fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
+enum Comparison {
+    Metadata,
+    FormEdit,
+    FormReadback,
+}
+
+fn compare(expected: &[u8], actual: &[u8], mode: Comparison) -> bool {
+    let body = !matches!(mode, Comparison::Metadata);
     let (Ok(expected), Ok(actual)) = (
         XmlReader::from_slice(expected),
         XmlReader::from_slice(actual),
@@ -386,6 +396,11 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
         && elements(root)
             .next()
             .is_some_and(|e| e.name().raw() == "Form");
+    let projected = match mode {
+        Comparison::FormReadback => project_table_bars(root),
+        _ => None,
+    };
+    let root = projected.as_ref().unwrap_or(root);
     let completed = normalized(
         root,
         root,
@@ -404,7 +419,13 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
 /// Full form-body input equivalence after completing only measured omitted
 /// Designer values. Explicit non-defaults and every unknown property remain.
 pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
-    compare(expected, actual, true)
+    compare(expected, actual, Comparison::FormReadback)
+}
+
+/// Compare a stored export to an edit before import. A newly explicit table
+/// property must trigger a rebuild even when import would supply that value.
+pub fn form_edit_equal(stored: &[u8], edited: &[u8]) -> bool {
+    compare(stored, edited, Comparison::FormEdit)
 }
 
 #[cfg(test)]
@@ -555,7 +576,7 @@ fn adopted_form_with_snapshot_admits_only_default_before_call_types() {
 /// Metadata descriptor equivalence; the 2.21 Form compatibility mode is the
 /// only completed property. Opaque XML resources never use this comparison.
 pub fn metadata_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
-    compare(expected, actual, false)
+    compare(expected, actual, Comparison::Metadata)
 }
 
 /// Compare a form after completing the measured anonymous table and label
@@ -567,44 +588,44 @@ pub fn implicit_form_control_services_input_equal(expected: &[u8], actual: &[u8]
         .is_some_and(|projected| crate::equal_ignoring_source_formatting(&projected, actual))
 }
 
+fn max_item_id(node: &XmlElement) -> Option<u64> {
+    if matches!(
+        node.name().raw(),
+        "Attributes" | "Commands" | "Parameters" | "CommandInterface"
+    ) {
+        return Some(0);
+    }
+    if node.name().raw() == "BaseForm" || attr(node, "xml:space").is_some() {
+        return None;
+    }
+    let own = if attr(node, "name").is_some() {
+        match attr(node, "id") {
+            Some("-1") | None => 0,
+            Some(id) => id.parse::<u64>().ok().filter(|id| *id > 0)?,
+        }
+    } else {
+        0
+    };
+    elements(node).try_fold(own, |max, child| Some(max.max(max_item_id(child)?)))
+}
+
+fn service(kind: &str, name: &str, next_id: &mut u64, body: Vec<XmlNode>) -> Option<XmlNode> {
+    *next_id = next_id.checked_add(1)?;
+    identified_service(kind, name, *next_id, body)
+}
+
+fn identified_service(kind: &str, name: &str, id: u64, body: Vec<XmlNode>) -> Option<XmlNode> {
+    Some(XmlNode::Element(XmlElement::with_parts(
+        QName::new(kind).ok()?,
+        vec![
+            Attribute::ordinary(QName::new("name").ok()?, name),
+            Attribute::ordinary(QName::new("id").ok()?, id.to_string()),
+        ],
+        body,
+    )))
+}
+
 pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>> {
-    fn max_item_id(node: &XmlElement) -> Option<u64> {
-        if matches!(
-            node.name().raw(),
-            "Attributes" | "Commands" | "Parameters" | "CommandInterface"
-        ) {
-            return Some(0);
-        }
-        if node.name().raw() == "BaseForm" || attr(node, "xml:space").is_some() {
-            return None;
-        }
-        let own = if attr(node, "name").is_some() {
-            match attr(node, "id") {
-                Some("-1") | None => 0,
-                Some(id) => id.parse::<u64>().ok().filter(|id| *id > 0)?,
-            }
-        } else {
-            0
-        };
-        elements(node).try_fold(own, |max, child| Some(max.max(max_item_id(child)?)))
-    }
-
-    fn service(kind: &str, name: &str, next_id: &mut u64, body: Vec<XmlNode>) -> Option<XmlNode> {
-        *next_id = next_id.checked_add(1)?;
-        identified_service(kind, name, *next_id, body)
-    }
-
-    fn identified_service(kind: &str, name: &str, id: u64, body: Vec<XmlNode>) -> Option<XmlNode> {
-        Some(XmlNode::Element(XmlElement::with_parts(
-            QName::new(kind).ok()?,
-            vec![
-                Attribute::ordinary(QName::new("name").ok()?, name),
-                Attribute::ordinary(QName::new("id").ok()?, id.to_string()),
-            ],
-            body,
-        )))
-    }
-
     fn plain_element(kind: &str, children: Vec<XmlNode>) -> Option<XmlNode> {
         Some(XmlNode::Element(XmlElement::with_parts(
             QName::new(kind).ok()?,

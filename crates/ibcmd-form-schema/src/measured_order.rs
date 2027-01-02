@@ -2,6 +2,34 @@
 //! formats-xml/src/form/write/native_order.rs, with Designer spellings
 //! (notably Unavalable, URL and AutoRefreshPeriod). Never sort a collection
 //! or change the relative order of children emitted by the typed codecs.
+
+/// The writer starts each direct child on its own line at exactly
+/// this indentation. Only inspect those line starts for insertion.
+/// The finished document is parsed once, in measurement_checks.
+pub fn siblings(xml: &str, indent: usize) -> Option<Vec<(&str, usize)>> {
+    let parent = "\t".repeat(indent.saturating_sub(1));
+    let mut children = Vec::new();
+    let mut offset = 0;
+    for line in xml.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let Some(content) = line.strip_prefix(&parent) else {
+            continue;
+        };
+        if content.starts_with("</") {
+            children.push(("", start));
+            return Some(children);
+        }
+        if let Some(open) = content.strip_prefix("\t<")
+            && !open.starts_with('/')
+        {
+            let end = open.find([' ', '/', '>'])?;
+            children.push((&open[..end], start));
+        }
+    }
+    None
+}
+
 const FIELD: &str = "DataPath Visible UserVisible DefaultItem Enabled ReadOnly SkipOnInput
     Title TitleTextColor TitleBackColor TitleFont TitleLocation TitleHeight ToolTip ToolTipRepresentation
     WarningOnEditRepresentation WarningOnEdit Shortcut CommandSet HorizontalAlign VerticalAlign
@@ -162,6 +190,9 @@ pub fn modern(
             ("ScaleVariant", anchor),
         ],
         "Table" => &[
+            ("SaveColors", anchor),
+            ("IconSaveColorsKey", anchor),
+            ("ShapeSaveColorsKey", anchor),
             ("MinWidth", "Height"),
             ("OnMainServerUnavalableBehavior", "MobileDeviceTableType"),
             ("MaxCardHeight", anchor),
@@ -181,6 +212,7 @@ pub fn modern(
             ("BackPictureEffect", "Hyperlink"),
             ("CardRepresentationType", "Hyperlink"),
             ("BackPicture", "ExtendedTooltip"),
+            ("CollapsedRepresentationItem", "ExtendedTooltip"),
         ],
         _ => &[],
     };

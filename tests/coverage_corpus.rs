@@ -35,6 +35,114 @@ pub(crate) use coverage_compare::{
     TempDirectory, cf_export, cf_export_with_selector, decode_base64, read_tree,
 };
 
+// The coverage tree comparison excludes ConfigDumpInfo. Native 8.3.27.2214
+// loads this shorter count with all rows present, but no configVersion on
+// the suffix. The saved database has the same XML and explicit nil stamps.
+#[test]
+fn cf_inventory_keeps_uncounted_catalog_children_and_bodies() {
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_module_blob::{deflate_raw, inflate_raw};
+    use ibcmd_restructure::brace::{Brace, parse_row, serialize_row};
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+    use ibcmd_xml::config_dump_info::ConfigDumpInfo;
+
+    let set = coverage_paths::root().join("coverage/8.3.27.2214/corpus-reference-network");
+    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        std::io::Cursor::new(cf),
+        ResourceLimits::default(),
+        StorageProfileId::parse("storage:cf-cli").unwrap(),
+    )
+    .unwrap();
+    let catalog = "84e6a4df-ddd4-5999-aed4-b44383ba0cf7";
+    let temp = TempDirectory::new();
+    for variant in ["short", "nil"] {
+        let mut elements = Vec::new();
+        for entry in archive.entries() {
+            let mut data = entry.payload().to_vec();
+            if entry.name() == "versions" {
+                let mut row = parse_row(&inflate_raw(&data).unwrap()).unwrap();
+                let fields = row.as_list_mut().unwrap();
+                let count = fields[2..]
+                    .chunks_exact(2)
+                    .position(|pair| pair[0].as_str() == Some(catalog))
+                    .unwrap();
+                assert_eq!(count, 10);
+                if variant == "short" {
+                    fields[1] = Brace::atom(count);
+                } else {
+                    for pair in fields[2..].chunks_exact_mut(2).skip(count) {
+                        pair[1] = Brace::nil_uuid();
+                    }
+                }
+                data = deflate_raw(&serialize_row(&row)).unwrap();
+            }
+            elements.push(Format15Element::named(entry.name(), Some(data)));
+        }
+        let file = temp.0.join(format!("{variant}.cf"));
+        let tree = temp.0.join(variant);
+        let bytes = write_format15_to_vec(&Format15Document::new(7, elements)).unwrap();
+        fs::write(&file, bytes).unwrap();
+        cf_export(&file, &tree, "2.20").unwrap();
+        assert!(tree.join("Catalogs/CovNetworkConsumer.xml").is_file());
+        let bytes = fs::read(tree.join(DUMP_INFO)).unwrap();
+        let info = ConfigDumpInfo::parse(&bytes).unwrap();
+        assert_eq!(info.entries.len(), 20);
+        let xml = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(xml.matches(" configVersion=").count(), 9);
+        let owner = info.entries.iter().find(|e| e.id == catalog).unwrap();
+        assert!(owner.config_version.is_empty());
+        assert_eq!(owner.children.len(), 1);
+        assert_eq!(
+            owner.children[0].name,
+            "Catalog.CovNetworkConsumer.Attribute.Mixed"
+        );
+        assert!(info.entries.iter().any(|e| {
+            e.name == "CommonModule.CovHandlers.Module" && e.config_version.is_empty()
+        }));
+        // Native 8.3.27.2214 create --load --apply, then config export.
+        // Saving and loading again produced the same 3,288 bytes.
+        assert_eq!(
+            sha256_hex(&bytes),
+            "5b84e90a326878f7c275bdb7c477f8e8c61cd4e96ac5d55725c1ceb07bd368c3"
+        );
+        // Native 8.5.1 keeps the same omissions. 8.5.4 derives the
+        // missing stamps from the uncompressed object bodies.
+        for (version, expected) in [
+            (
+                "2.21",
+                "d0b20725354483886b3be0f80b0b1466cd01665397058a80d3bdd4294394fe50",
+            ),
+            (
+                "2.22",
+                "78cdf7e2a83c108194fd12e9e30e0efe9afa529c9f98adf2e34e6a532e43067d",
+            ),
+        ] {
+            let out = temp.0.join(format!("{variant}-{version}"));
+            cf_export(&file, &out, version).unwrap();
+            let bytes = fs::read(out.join(DUMP_INFO)).unwrap();
+            assert_eq!(sha256_hex(&bytes), expected, "{variant} {version}");
+        }
+    }
+}
+
+#[test]
+fn native_archive_with_one_uncounted_form_body_keeps_its_inventory_entry() {
+    let set = coverage_paths::root().join("coverage/8.3.27.2214/corpus-managed-forms");
+    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+    let temp = TempDirectory::new();
+    let file = temp.0.join("forms.cf");
+    let tree = temp.0.join("xml");
+    fs::write(&file, cf).unwrap();
+    cf_export(&file, &tree, "2.20").unwrap();
+    // Native 8.3.27.2214 lists all 48 rows and stamps 47 of them.
+    let bytes = fs::read(tree.join(DUMP_INFO)).unwrap();
+    assert_eq!(
+        sha256_hex(&bytes),
+        "a62cfff9eb3cdc8ebab482b2118eaa059ba3aa9e43241e91373dc54e5ab51b5a"
+    );
+}
+
 // A saved process with no child edits takes the base-preserving descriptor
 // path. Compare the stored row as well as its projection: a self-roundtrip
 // alone would miss rewriting an unrelated slot.
@@ -4859,6 +4967,110 @@ pub(crate) fn assert_legacy_forms_854(files: &BTreeMap<String, Vec<u8>>) {
         format!("{:x}", digest.finalize()),
         "7a53bff24a965e356426150048101cea4e7e10be837fbba017a8e3f617b85ed5"
     );
+}
+
+fn gantt_table_source() -> (String, String) {
+    // Combine the chart binding and the table services from the pinned sets.
+    // Neither the column nor the handler belongs to this contrast.
+    let root = coverage_paths::root().join("coverage/8.3.27.2214");
+    let donor = |set: &str, form: &str| {
+        fs::read_to_string(root.join(format!("{set}/native/CommonForms/{form}/Ext/Form.xml")))
+            .unwrap()
+    };
+    let mut source = donor("corpus-form-facets", "CovFacetGanttBeforeExpand");
+    let table = donor("corpus-managed-forms", "CovValueTableChildDataPath");
+    let end = table.find("</SearchControlAddition>").unwrap() + "</SearchControlAddition>".len();
+    let services = table[table.find("<ContextMenu ").unwrap()..end]
+        .replace("Probe", "Grid")
+        .replace(r#"id="3""#, r#"id="17""#);
+    source.replace_range(
+        source.find("<Events>").unwrap()..source.find("</GanttChartField>").unwrap(),
+        &format!(
+            "<Table name=\"Grid\" id=\"18\">\r\n<DataPath>Schedule</DataPath>\r\n{services}\r\n</Table>\r\n"
+        ),
+    );
+    (source, services)
+}
+
+#[test]
+fn import_out_verifies_the_generated_gantt_table_bar() {
+    let (source, _) = gantt_table_source();
+    let temp = TempDirectory::new();
+    let tree = temp.0.join("source");
+    let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/home_page/two_variable/input.cf");
+    let seed = cf_export(&input, &tree, "2.21").unwrap();
+    let (relative, template) = seed
+        .files
+        .iter()
+        .find(|(name, _)| name.starts_with("CommonForms/") && name.ends_with("/Ext/Form.xml"))
+        .unwrap();
+    // Keep the canonical 2.21 namespaces and replace just one common form.
+    let header = std::str::from_utf8(template)
+        .unwrap()
+        .split_once("<AutoCommandBar")
+        .unwrap()
+        .0;
+    let body = &source[source.find("<AutoCommandBar").unwrap()..];
+    let xml = format!("{header}{body}")
+        .lines()
+        .filter(|line| !line.contains("<AutoCommandBar name=\"Grid"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    assert_eq!(xml.matches("<AutoCommandBar ").count(), 1);
+    fs::write(tree.join(relative), xml).unwrap();
+    let cf = temp.0.join("output.cf");
+    let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "--platform",
+            "8.5.1.1529",
+            "--out",
+        ])
+        .arg(&cf)
+        .arg(&tree)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let back = cf_export(&cf, &temp.0.join("out"), "2.21").unwrap();
+    let form = std::str::from_utf8(&back.files[relative]).unwrap();
+    assert!(form.contains(r#"<AutoCommandBar name="GridКоманднаяПанель" id="19"/>"#));
+    assert!(form.contains("<ShowCommandBar>auto</ShowCommandBar>"));
+}
+
+#[test]
+fn imported_gantt_table_materializes_its_command_bar_default() {
+    use ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1;
+    use ibcmd_form_writer::compile_native_form_body_through;
+
+    let (source, services) = gantt_table_source();
+    let compile = |xml: &str| {
+        let body = compile_native_form_body_through(xml.as_bytes(), None, None, None).unwrap();
+        ibcmd_form_body::parse_form_body_plain(&body).unwrap()
+    };
+    assert!(compile(&source).layout.starts_with("{50,"));
+    for dialect in ["2.21", "2.22"] {
+        let missing = source.replace("2.20", dialect);
+        let explicit = missing.replace(
+            &services,
+            &format!("<ShowCommandBar>auto</ShowCommandBar>\r\n{services}"),
+        );
+        let body = compile(&missing);
+        let (_, facts) = down_convert_form_body_8_5_1(&body).unwrap();
+        let table = &facts.items["18"];
+        assert_eq!(table.revision, "73");
+        assert_eq!(table.tail[11].as_leaf(), Some("1"), "{dialect}");
+        assert_eq!(table.tail[12].as_leaf(), Some("2"), "{dialect}");
+        assert_eq!(body.layout, compile(&explicit).layout, "{dialect}");
+    }
 }
 
 #[test]

@@ -91,7 +91,7 @@ use uuid::Uuid;
 
 use crate::role_rights_writer::SourceTreeRoleRightsSource;
 
-pub(crate) use ibcmd_1c_text::{encode_base64, platform_base64_token};
+pub(crate) use ibcmd_1c_text::{asset_base64_token, encode_base64};
 // The module blob codec, the raw deflate helpers and digests, the
 // raw-deflated packer and the versions-blob patcher are the
 // `ibcmd-module-blob` crate's; the packers call them by these names.
@@ -394,6 +394,7 @@ pub struct MetadataSourceContext {
     /// not: pages of one tree link the same objects over and over.
     help_references: Arc<Mutex<BTreeMap<String, Result<HelpReference, String>>>>,
     external_help_owner: Option<Arc<str>>,
+    configuration_xml: Arc<ConfigurationXml>,
     /// `Configuration.xml`'s own uuid, read once (`None` when it cannot be).
     configuration_uuid: Arc<std::sync::OnceLock<Option<String>>>,
     script_variant: Arc<
@@ -418,6 +419,16 @@ pub struct MetadataSourceContext {
     /// Operation-local cached descriptor context/index built by `ibcmd-metadata-model`.
     descriptor_context_cache:
         Arc<std::sync::OnceLock<Result<Arc<dyn std::any::Any + Send + Sync>, String>>>,
+}
+
+/// Keep the configuration bytes out of debug output.
+#[derive(Default)]
+struct ConfigurationXml(std::sync::OnceLock<std::io::Result<Arc<Vec<u8>>>>);
+
+impl std::fmt::Debug for ConfigurationXml {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ConfigurationXml")
+    }
 }
 
 /// Source files read into memory, by path: shared, and printed as a count.
@@ -448,6 +459,7 @@ impl MetadataSourceContext {
             style_items: Arc::new(std::sync::OnceLock::new()),
             help_references: Arc::new(Mutex::new(BTreeMap::new())),
             external_help_owner: None,
+            configuration_xml: Arc::default(),
             configuration_uuid: Arc::new(std::sync::OnceLock::new()),
             script_variant: Arc::default(),
             moxel_object_refs: Arc::new(std::sync::OnceLock::new()),
@@ -476,9 +488,7 @@ impl MetadataSourceContext {
     ) -> Option<ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant> {
         use ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant;
         *self.script_variant.get_or_init(|| {
-            let bytes = self
-                .read_source(&self.source_root.join("Configuration.xml"))
-                .ok()?;
+            let bytes = self.configuration_xml().ok()?;
             let document = xml::MetadataXml::parse(&bytes).ok()?;
             let object = document.object().ok()?;
             if object.name != ibcmd_schema::metadata_kind::CONFIGURATION_KIND {
@@ -662,9 +672,7 @@ impl MetadataSourceContext {
     fn configuration_uuid(&self) -> Option<String> {
         self.configuration_uuid
             .get_or_init(|| {
-                let xml = self
-                    .read_source(&self.source_root.join("Configuration.xml"))
-                    .ok()?;
+                let xml = self.configuration_xml().ok()?;
                 let properties = parse_simple_metadata_xml_properties(&xml).ok()?;
                 (properties.kind == "Configuration").then_some(properties.uuid)
             })
@@ -1352,6 +1360,20 @@ impl MetadataSource for MetadataSourceContext {
 
     fn read_source(&self, path: &Path) -> std::io::Result<SourceBytes> {
         MetadataSourceContext::read_source(self, path)
+    }
+
+    fn configuration_xml(&self) -> std::io::Result<SourceBytes> {
+        let cached = self.configuration_xml.0.get_or_init(|| {
+            self.read_source(&self.source_root.join("Configuration.xml"))
+                .map(|bytes| match bytes {
+                    SourceBytes::Shared(bytes) => bytes,
+                    SourceBytes::Owned(bytes) => Arc::new(bytes),
+                })
+        });
+        match cached {
+            Ok(bytes) => Ok(SourceBytes::Shared(bytes.clone())),
+            Err(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
+        }
     }
 
     fn configuration_uuid(&self) -> Option<String> {
@@ -3847,7 +3869,7 @@ impl MetadataSourceContext {
             .ok_or_else(|| anyhow!("unsupported Configuration reference: {reference}"))?;
         let path = self.source_root.join("Configuration.xml");
         let xml = self
-            .read_source(&path)
+            .configuration_xml()
             .with_context(|| format!("failed to read Configuration XML {}", path.display()))?;
         let properties = parse_simple_metadata_xml_properties(&xml)?;
         if properties.kind != "Configuration" || properties.name != expected_name {
@@ -5781,7 +5803,7 @@ pub fn pack_ext_picture_blob_from_xml_and_bytes(
     // and each list that ends with one closed on its own line.
     let plain = format!(
         "\u{feff}{{1,\r\n{header},\r\n{{\r\n{}\r\n}}\r\n}}",
-        platform_base64_token(bytes)
+        asset_base64_token(bytes)
     )
     .into_bytes();
     let blob = deflate_raw(&plain)?;
@@ -5964,7 +5986,7 @@ pub fn pack_help_blob_from_parts(
         text.push(',');
         text.push_str(&format_1c_string(page));
         text.push_str(",\r\n");
-        text.push_str(&platform_base64_token(content));
+        text.push_str(&asset_base64_token(content));
     }
     text.push(',');
     text.push_str(&files.len().to_string());
@@ -5972,7 +5994,7 @@ pub fn pack_help_blob_from_parts(
         text.push(',');
         text.push_str(&format_1c_string(file_name));
         text.push_str(",1,\r\n");
-        text.push_str(&platform_base64_token(content));
+        text.push_str(&asset_base64_token(content));
     }
     text.push_str(if files.is_empty() { "}" } else { "\r\n}" });
     let plain = text.into_bytes();
@@ -16503,6 +16525,32 @@ mod tests {
         assert_eq!(text, "{#base64:UEsDBA==}");
         assert_eq!(packed.plain_bytes, text.len());
 
+        Ok(())
+    }
+
+    #[test]
+    fn asset_base64_break_at_the_end_of_a_line_group() -> anyhow::Result<()> {
+        for size in [768, 813, 814, 815, 816, 817, 864, 1584] {
+            let bytes = vec![7; size];
+            let encoded = super::encode_base64(&bytes);
+            let mut payload = encoded
+                .as_bytes()
+                .chunks(64)
+                .map(|line| std::str::from_utf8(line).unwrap())
+                .collect::<Vec<_>>()
+                .join("\r\r\n");
+            if matches!(size, 768 | 864) {
+                payload.push_str("\r\r\n");
+            }
+            let token = format!("{{#base64:{payload}}}");
+            let picture =
+                super::pack_ext_picture_blob_from_xml_and_bytes(b"<ExtPicture/>", &bytes)?;
+            let help = super::pack_help_blob_from_parts(&[("en".to_string(), bytes)], &[])?;
+            for packed in [picture.blob, help.blob] {
+                let text = String::from_utf8(super::inflate_raw(&packed)?)?;
+                assert!(text.contains(&token), "size {size}");
+            }
+        }
         Ok(())
     }
 
