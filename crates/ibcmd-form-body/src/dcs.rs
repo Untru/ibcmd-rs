@@ -19,7 +19,9 @@ use ibcmd_core::diagnostic::{MetadataSourceFailureClass, ObjectPath};
 use ibcmd_core::opaque::OpaqueFacets;
 use ibcmd_core::provenance::{CanonicalAnchor, SourceProvenance};
 use ibcmd_core::value::{CanonicalText, EnumToken};
-use ibcmd_form_schema::appearance::physical_reference_uuid;
+use ibcmd_form_schema::appearance::{
+    COLOR_TYPE, VALUE_NAME, is_filter_value, physical_reference_uuid,
+};
 use ibcmd_xml::{
     DcsChildParseOutcome, DcsInlineSettingsFragment, DcsInnerSchemaError, DcsSchemaTemplateError,
     DcsSettingsChildrenError, DcsSettingsChildrenParts, DcsSettingsDocumentAnalysisError,
@@ -1689,7 +1691,6 @@ struct DcsElementFrame {
     xsi_type_local: Option<String>,
     xsi_type_namespace: Option<Vec<u8>>,
     dynamic_namespaces: Vec<DcsDynamicNamespace>,
-    is_data_ui_color_value: bool,
     /// The element's `xsi:type` is `{data/core}Type` or `{data/core}TypeSet`,
     /// which makes its character data a QName. A settings `right` value spells
     /// a type this way, where the element's own name says nothing about it.
@@ -2488,10 +2489,13 @@ impl<'a> DataCompositionXmlWriter<'a> {
                 return None;
             }
         }
-        if self
-            .element_stack
-            .last()
-            .is_some_and(|frame| frame.is_data_ui_color_value)
+        if let Some(frame) = self.element_stack.last()
+            && frame.xsi_type_namespace.as_deref() == Some(DATA_UI_NS)
+            && frame.xsi_type_local.as_deref().map(str::as_bytes) == Some(COLOR_TYPE)
+            && let Some(ns) = frame.namespace.as_deref()
+            && ((ns == DCS_CORE_NS && frame.local.as_slice() == VALUE_NAME)
+                || (*mode == DataCompositionDocumentMode::FormListSettingsChild
+                    && is_filter_value(ns, &frame.local)))
         {
             let value = text.trim();
             let value_start = text.find(value)?;
@@ -3103,7 +3107,6 @@ fn data_composition_element_frame(
 ) -> Option<DcsElementFrame> {
     let mut xsi_type_local = None;
     let mut xsi_type_namespace = None;
-    let mut is_data_ui_color_value = false;
     let mut is_data_core_type_value = false;
     for attribute in event.attributes().with_checks(false) {
         let attribute = attribute.ok()?;
@@ -3111,10 +3114,6 @@ fn data_composition_element_frame(
         if namespace_ref(&attr_namespace) == Some(XSI_NS) && attr_local.as_ref() == b"type" {
             let value = attribute.decode_and_unescape_value(reader.decoder()).ok()?;
             let expanded = resolve_data_composition_qname(reader, &value)?;
-            is_data_ui_color_value = namespace == Some(DCS_CORE_NS)
-                && local == b"value"
-                && expanded.namespace.as_deref() == Some(DATA_UI_NS)
-                && expanded.local == "Color";
             is_data_core_type_value = expanded.namespace.as_deref() == Some(DATA_CORE_NS)
                 && matches!(expanded.local.as_str(), "Type" | "TypeSet");
             xsi_type_namespace = expanded.namespace;
@@ -3129,7 +3128,6 @@ fn data_composition_element_frame(
         xsi_type_local,
         xsi_type_namespace,
         dynamic_namespaces: written_start.dynamic_namespaces,
-        is_data_ui_color_value,
         is_data_core_type_value,
         output_namespace_offset: written_start.output_namespace_offset,
         // Set by `write_document`'s `Event::Start` arm, the only caller
@@ -3988,6 +3986,31 @@ mod tests {
         assert!(render(&storage, &other).is_none());
         assert!(render(&storage.replace(id, "bad"), &empty).is_none());
         assert!(render(&storage.replace("ui:Font", "ui:Border"), &empty).is_none());
+    }
+
+    #[test]
+    fn form_filter_colors_resolve_style_ids_in_scalar_and_list_operands() {
+        let id = "12345678-9abc-4def-8012-3456789abcde";
+        let storage = format!(
+            "<Settings xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
+             xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+             xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+             xmlns:ui=\"http://v8.1c.ru/8.1/data/ui\">\r\n\
+             \t<conditionalAppearance><item><filter>\
+             <item><right xsi:type=\"ui:Color\">0:{id}</right></item>\
+             <item><right xsi:type=\"v8:ValueListType\">\
+             <v8:value xsi:type=\"ui:Color\">0:{id}</v8:value>\
+             </right></item></filter></item></conditionalAppearance>\r\n</Settings>"
+        );
+        let refs = BTreeMap::from([(id.to_owned(), "StyleItem.Accent".to_owned())]);
+        let xml = transliterate_form_attributes_conditional_appearance_document(
+            storage.as_bytes(),
+            &refs,
+            "",
+        )
+        .expect("form filter");
+        assert!(xml.contains(r#"<dcsset:right xsi:type="v8ui:Color">style:Accent</dcsset:right>"#));
+        assert!(xml.contains(r#"<v8:value xsi:type="v8ui:Color">style:Accent</v8:value>"#));
     }
 
     #[test]

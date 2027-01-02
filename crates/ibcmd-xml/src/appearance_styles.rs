@@ -4,8 +4,8 @@ use std::ops::Range;
 
 use crate::edits::{XmlEditError, borrowed_span};
 use ibcmd_form_schema::appearance::{
-    DATA_UI_NS, DCS_CORE_NS, DCS_SETTINGS_NS, FONT_REF, FORM_NS, LEFT, RIGHT, SECTION_NAME, TYPE,
-    VALUE_NAME, XS_NS, XSI_NS, physical_reference_uuid,
+    COLOR_TYPE, DATA_UI_NS, DCS_CORE_NS, DCS_SETTINGS_NS, FILTER_NAME, FONT_REF, FORM_NS,
+    SECTION_NAME, TYPE, VALUE_NAME, XS_NS, XSI_NS, is_filter_value, physical_reference_uuid,
 };
 use ibcmd_form_schema::embedded_spreadsheet::{STYLE_COLOR_NAMESPACE, canonical_color_prefix};
 use quick_xml::NsReader;
@@ -49,7 +49,7 @@ fn value_type(reader: &NsReader<&[u8]>, node: &BytesStart<'_>) -> ReadResult<Opt
             let (ns, ty) = reader.resolve_element(QName(value.trim().as_bytes()));
             if let ResolveResult::Bound(uri) = ns {
                 return Ok(match (uri.as_ref(), ty.as_ref()) {
-                    (DATA_UI_NS, b"Color") => Some(Value::Color),
+                    (DATA_UI_NS, COLOR_TYPE) => Some(Value::Color),
                     (DATA_UI_NS, b"Font") => Some(Value::Font),
                     (XS_NS, b"string") => Some(Value::String),
                     _ => None,
@@ -80,12 +80,17 @@ pub fn references(form: &str) -> Result<Vec<Reference>, XmlEditError> {
 }
 
 fn read(form: &str, mut comparison: Option<&mut Comparison>) -> ReadResult<Vec<Reference>> {
-    if !form.contains("ConditionalAppearance") && !form.contains("conditionalAppearance") {
+    if !form.contains("ConditionalAppearance")
+        && !form.contains("conditionalAppearance")
+        && !form.contains("ListSettings")
+    {
         return Ok(Vec::new());
     }
     let xml = form.trim_start_matches('\u{feff}');
     let mut reader = NsReader::from_str(xml);
     let mut section = None;
+    let mut list_settings = false;
+    let mut filter_depth = 0usize;
     let mut references = Vec::new();
     loop {
         let event = reader.read_event()?;
@@ -93,13 +98,15 @@ fn read(form: &str, mut comparison: Option<&mut Comparison>) -> ReadResult<Vec<R
         let node = match event {
             Event::Start(node) | Event::Empty(node) => node,
             Event::End(node) => {
-                if let (ResolveResult::Bound(uri), local) = reader.resolve_element(node.name())
-                    && matches!(
-                        (uri.as_ref(), local.as_ref()),
-                        (FORM_NS, SECTION_NAME) | (DCS_SETTINGS_NS, b"conditionalAppearance")
-                    )
-                {
-                    section = None;
+                if let (ResolveResult::Bound(uri), local) = reader.resolve_element(node.name()) {
+                    match (uri.as_ref(), local.as_ref()) {
+                        (FORM_NS, SECTION_NAME) | (DCS_SETTINGS_NS, b"conditionalAppearance") => {
+                            section = None;
+                        }
+                        (FORM_NS, b"ListSettings") => list_settings = false,
+                        (DCS_SETTINGS_NS, FILTER_NAME) => filter_depth -= 1,
+                        _ => {}
+                    }
                 }
                 continue;
             }
@@ -112,25 +119,32 @@ fn read(form: &str, mut comparison: Option<&mut Comparison>) -> ReadResult<Vec<R
         let (ResolveResult::Bound(uri), local) = reader.resolve_element(node.name()) else {
             continue;
         };
-        let is_core = uri.as_ref() == DCS_CORE_NS;
-        let in_list = match (uri.as_ref(), local.as_ref(), section) {
-            (FORM_NS, SECTION_NAME, _) | (DCS_SETTINGS_NS, b"conditionalAppearance", _)
-                if !empty =>
-            {
+        let position = match (uri.as_ref(), local.as_ref()) {
+            (FORM_NS, b"ListSettings") if !empty => {
+                list_settings = true;
+                continue;
+            }
+            (DCS_SETTINGS_NS, FILTER_NAME) if !empty => {
+                filter_depth += 1;
+                continue;
+            }
+            (FORM_NS, SECTION_NAME) | (DCS_SETTINGS_NS, b"conditionalAppearance") if !empty => {
                 if section.is_some() {
                     return Err("nested conditional appearance".into());
                 }
                 section = Some(uri.as_ref() == DCS_SETTINGS_NS);
                 continue;
             }
-            (DCS_CORE_NS, VALUE_NAME, Some(list)) => list,
-            (DCS_SETTINGS_NS, LEFT | RIGHT, _) | (DCS_CORE_NS, VALUE_NAME, _)
-                if comparison.is_some() =>
-            {
-                false
+            (DCS_CORE_NS, VALUE_NAME) => section,
+            // A list also has a filter outside its conditional appearance.
+            (ns, name) if filter_depth > 0 && is_filter_value(ns, name) => {
+                section.or(list_settings.then_some(true))
             }
             _ => continue,
         };
+        if position.is_none() && comparison.is_none() {
+            continue;
+        }
         let ty = value_type(&reader, &node)?;
         if !empty
             && matches!(ty, Some(Value::String))
@@ -142,9 +156,9 @@ fn read(form: &str, mut comparison: Option<&mut Comparison>) -> ReadResult<Vec<R
             }
             continue;
         }
-        if !is_core || section.is_none() {
+        let Some(in_list) = position else {
             continue;
-        }
+        };
         let font;
         let raw = match ty {
             Some(Value::Color) if !empty => scalar(&mut reader, xml)?.trim(),
@@ -309,6 +323,51 @@ mod tests {
             "unknown:Accent",
         ] {
             assert!(references(&form.replace("REF", invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn typed_filter_operands_keep_their_scope_and_owner() {
+        let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"
+            xmlns:s="http://v8.1c.ru/8.1/data-composition-system/settings"
+            xmlns:v8="http://v8.1c.ru/8.1/data/core"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xmlns:ui="http://v8.1c.ru/8.1/data/ui"
+            xmlns:xs="http://www.w3.org/2001/XMLSchema"
+            xmlns:p="http://v8.1c.ru/8.1/data/ui/style">
+            <Attributes><Attribute><Settings><ListSettings>
+            <s:filter><s:right xsi:type="ui:Color">p:List</s:right></s:filter>
+            </ListSettings></Settings></Attribute>
+            <ConditionalAppearance><s:filter>
+            <s:right xsi:type="ui:Font" ref="p:Caption"/>
+            <s:right xsi:type="v8:ValueListType">
+              <v8:value xsi:type="ui:Color">p:Accent</v8:value>
+              <v8:value xsi:type="xs:string">p:Literal</v8:value>
+              <v8:value xsi:type="ui:Font" ref="p:Body"/>
+            </s:right></s:filter></ConditionalAppearance></Attributes></Form>"#;
+        let refs = references(form).unwrap();
+        assert_eq!(
+            refs.iter()
+                .map(|r| (r.name.as_str(), r.in_list))
+                .collect::<Vec<_>>(),
+            [
+                ("List", true),
+                ("Caption", false),
+                ("Accent", false),
+                ("Body", false)
+            ]
+        );
+        let native = form
+            .replace("xmlns:p=", "xmlns:style=")
+            .replace(">p:", ">style:")
+            .replace("ref=\"p:", "ref=\"style:")
+            .replace("style:Literal", "p:Literal");
+        assert!(equivalent(form.as_bytes(), native.as_bytes()));
+        for value in ["Caption", "Accent", "Body", "Literal"] {
+            assert!(!equivalent(
+                form.as_bytes(),
+                native.replace(value, "Other").as_bytes()
+            ));
         }
     }
 

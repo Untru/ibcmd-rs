@@ -957,7 +957,14 @@ fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
     let root = fixture()?;
     let published = compile(&root)?;
     let version = InfobaseConfigSourceVersion::V2_20;
-    let files = partial::export_before(&published, version)?;
+    let mut files = partial::export_before(&published, version)?;
+    let style = include_bytes!(
+        "../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-area-style-item-uuid/seed/StyleItems-CorpusAccent.xml"
+    );
+    files.insert(
+        "StyleItems/CorpusAccent.xml".into(),
+        Arc::new(style.to_vec()),
+    );
     let held = Arc::new(HeldSourceRoot::open_compiler_operation(&root)?);
     let source = SelectedSource {
         selection: select_native_file(held.canonical_root(), &[FORM.to_owned()], true)?,
@@ -1024,6 +1031,23 @@ fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
         pack(&literal, &context)?.blob,
         pack(&standard, &context)?.blob
     );
+    let operand = |value: &str| {
+        let right = r#"<dcsset:right xsi:type="xs:string">A</dcsset:right>"#;
+        assert!(form.contains(right));
+        format!(
+            "{list}<ConditionalAppearance>{}",
+            form.replace(right, value)
+        )
+    };
+    let named = operand(r#"<dcsset:right xsi:type="v8ui:Color">style:CorpusAccent</dcsset:right>"#);
+    let stored = named.replace(
+        "style:CorpusAccent",
+        "0:4a9d8536-ff59-4a90-a1cf-646d241dc53c",
+    );
+    assert_eq!(
+        pack(&alias(&named), &context)?.blob,
+        pack(&stored, &context)?.blob
+    );
     let shadowed = form.replace(
         r#"<dcscor:value xsi:type="v8ui:Color">style:NegativeTextColor"#,
         r#"<dcscor:value xmlns:style="http://v8.1c.ru/8.1/data/ui/colors/web" xsi:type="v8ui:Color">style:Red"#,
@@ -1033,6 +1057,19 @@ fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
     assert!(!partial::previous_form_styles(shadowed.as_bytes())?.contains("Red"));
     pack(&shadowed, &context)?;
     for (missing, xml) in [
+        ("FilterColor", named.replace("CorpusAccent", "FilterColor")),
+        (
+            "FilterFont",
+            alias(&operand(
+                r#"<dcsset:right xsi:type="v8ui:Font" ref="style:FilterFont"/>"#,
+            )),
+        ),
+        (
+            "ListColor",
+            operand(
+                r#"<dcsset:right xsi:type="v8:ValueListType"><v8:value xsi:type="v8ui:Color">style:ListColor</v8:value></dcsset:right>"#,
+            ),
+        ),
         (
             "AliasedList",
             alias(&standard.replacen("NegativeTextColor", "AliasedList", 1)),
