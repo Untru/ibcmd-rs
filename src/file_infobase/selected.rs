@@ -490,6 +490,26 @@ fn plan_members(
                 assets.predefined(&owner, &xml, retained)?;
                 assets.external(&owner)?;
             }
+            if shape.0 == crate::metadata_model::root::ConfigurationShape::V68
+                && matches!(kind.as_str(), "Form" | "Template")
+                && source.version != InfobaseConfigSourceVersion::V2_20
+            {
+                let blob = owner_delta.get_mut(&id).context("missing staged owner")?;
+                let original = crate::module_blob::inflate_raw(blob)?;
+                let mut row = crate::metadata_model::brace::parse_row_strict(&original)?;
+                let folder = path.split_once('/').context("missing owner collection")?.0;
+                ibcmd_metadata_model::metadata_model::common::restamp_owned_descriptor(
+                    &kind,
+                    folder,
+                    &mut row,
+                    source.version.as_str(),
+                )
+                .with_context(|| format!("cannot upgrade carried {kind} {path}"))?;
+                let upgraded = crate::metadata_model::brace::serialize_row(&row);
+                if upgraded != original {
+                    *blob = crate::module_blob::deflate_raw(&upgraded)?;
+                }
+            }
         }
         if owner.kind == COMMON_TEMPLATE_KIND {
             // A selected scalar body is not a selected descriptor edit.

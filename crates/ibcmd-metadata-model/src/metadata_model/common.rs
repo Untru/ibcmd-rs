@@ -481,6 +481,76 @@ pub const MAIN_SERVER_UNAVAILABLE_BEHAVIORS: &[(&str, i64)] =
 
 pub use ibcmd_format_schema::metadata_kind::OwnerFormWrapper as FormWrapper;
 
+/// Re-encode only the owned record, retaining the owner's envelope. A carried
+/// record must round-trip through the previous profile before its upgrade.
+pub fn restamp_owned_descriptor(
+    kind: &str,
+    folder: &str,
+    row: &mut Brace,
+    version: &str,
+) -> Result<()> {
+    use ibcmd_format_schema::metadata_kind::form_wrapper_for_dialect;
+    use ibcmd_ir::db_object_codec::{decode_form_descriptor_row, encode_form_record};
+    use ibcmd_schema::metadata_kind::{FORM_KIND, TEMPLATE_KIND};
+
+    fn fields(row: &mut Brace) -> Result<&mut [Brace]> {
+        Ok(row
+            .as_list_mut()
+            .context("expected a form wrapper")?
+            .as_mut_slice())
+    }
+
+    let target = super::profile_for_version(version)?;
+    match kind {
+        TEMPLATE_KIND if target == ProfileId::V8_5_4 => {
+            let object = brace_codec::decode_template_descriptor_row(row, target)?;
+            let modern = brace_codec::encode_template_descriptor_row(&object, target)?;
+            if modern != *row {
+                Template::from_owned_brace(row)?;
+                *row = modern;
+            }
+        }
+        FORM_KIND if target >= ProfileId::V8_5_1 => {
+            let [_, body, _] = fields(row)? else {
+                anyhow::bail!("invalid owned form envelope");
+            };
+            let record =
+                match form_wrapper_for_dialect(folder, version).context("unknown form owner")? {
+                    FormWrapper::Bare => body,
+                    FormWrapper::Versioned => {
+                        let [_, record] = fields(body)? else {
+                            anyhow::bail!("invalid versioned form wrapper");
+                        };
+                        record
+                    }
+                    FormWrapper::WithPresentation => {
+                        let [_, inner] = fields(body)? else {
+                            anyhow::bail!("invalid presentation form wrapper");
+                        };
+                        let [_, record, _] = fields(inner)? else {
+                            anyhow::bail!("missing form presentation");
+                        };
+                        record
+                    }
+                };
+            let form = ObjectKind::FormDescriptor;
+            let object = decode_form_descriptor_row(record, form, target)?;
+            let modern = encode_form_record(&object, target)?;
+            if modern != *record {
+                let old = ProfileId::V8_3_27;
+                let previous = decode_form_descriptor_row(record, form, old)?;
+                anyhow::ensure!(
+                    !previous.is_adopted() && encode_form_record(&previous, old)? == *record,
+                    "unrepresented carried form fields"
+                );
+                *record = modern;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn form_record(
     object: &ObjectXml<'_>,
     context: &DescriptorContext,

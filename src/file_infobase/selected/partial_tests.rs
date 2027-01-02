@@ -706,6 +706,18 @@ fn partial_85_form_preserves_module_and_resolves_its_owner_without_descriptors()
             .iter()
             .find(|r| r.file_name == key)
             .context("missing form row")?;
+        let owner = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == id)
+            .context("missing form owner")?;
+        let header = String::from_utf8(crate::module_blob::inflate_raw(&owner.binary)?)?;
+        let revision = if build == "8.5.1.1621" {
+            "{14,"
+        } else {
+            "{15,"
+        };
+        assert!(header.contains(revision), "{build}");
         let old = crate::module_blob::parse_form_body_blob(&before[&key])?;
         let new = crate::module_blob::parse_form_body_blob(&body.binary)?;
         assert!(!old.module_text.is_empty());
@@ -936,6 +948,21 @@ fn partial_85_schema_rewrites_a_carried_template_without_a_source_palette() -> R
             .iter()
             .find(|r| r.file_name == key)
             .context("missing schema body")?;
+        let owner = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == key.trim_end_matches(".0"))
+            .context("missing schema owner")?;
+        let header = String::from_utf8(crate::module_blob::inflate_raw(&owner.binary)?)?;
+        let revision = if build == "8.5.1.1621" { "{2," } else { "{3," };
+        assert!(
+            header
+                .trim_start_matches('\u{feff}')
+                .trim_start_matches("{1,")
+                .trim_start()
+                .starts_with(revision),
+            "{build}"
+        );
         let bytes = crate::module_blob::inflate_raw(&row.binary)?;
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains(ibcmd_1c_text::PALETTE_COLORS_NS), "{build}");
