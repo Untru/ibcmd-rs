@@ -76,3 +76,34 @@ fn replacement_checks_the_final_blob_and_names_a_lost_property() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn literal_line_breaks_survive_both_comparisons() -> Result<()> {
+    for version in ["2.20", "2.21"] {
+        let xml = format!(
+            "\u{feff}<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" version=\"{version}\"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>A\nB</v8:content></v8:item></Title><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let crlf = xml.replace("A\nB", "A\r\nB");
+        let stored = deflate_raw(b"{4,{50,0},\"\",0}")?;
+        let mut renders = 0;
+        let result = replace_form_body(
+            &stored,
+            xml.as_bytes(),
+            FormModule::Keep,
+            None,
+            None,
+            false,
+            |blob| {
+                renders += 1;
+                if renders == 2 {
+                    assert!(parse_form_body_blob(blob)?.layout.contains("A\r\nB"));
+                }
+                Ok(crlf.as_bytes().to_vec())
+            },
+        );
+        assert_eq!(renders, 2);
+        let error = result.err().context("accepted a changed line break")?;
+        assert!(error.to_string().contains("line ending"), "{error:#}");
+    }
+    Ok(())
+}

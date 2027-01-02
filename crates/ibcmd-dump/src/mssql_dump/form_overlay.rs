@@ -2,11 +2,12 @@
 //! by CF overlay. The production asset writer supplies both XML and Items.
 use super::*;
 use ibcmd_core::storage::StorageEntry;
-use ibcmd_form_writer::{FormModule, replace_form_body};
+use ibcmd_form_writer::{FormModule, FormTarget, replace_form_body_for_target};
 use ibcmd_metadata_blob::MetadataSourceContext;
 use ibcmd_metadata_model::metadata_model::root::ConfigurationShape;
 use std::sync::Mutex;
 
+use crate::legacy_version::InfobaseConfigSourceVersion as Version;
 use ibcmd_form_body::FormItemAsset;
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
 
@@ -43,9 +44,9 @@ fn requested_items(xml: &[u8]) -> Result<BTreeSet<Item>> {
     let mut pending = vec![(document.root(), false, "")];
     let mut items = BTreeSet::new();
     while let Some((node, base, owner)) = pending.pop() {
-        let base = base || node.name().local() == "BaseForm";
+        let base = base || node.name().local() == ibcmd_form_schema::FORM_BASE_ELEMENT;
         let owner = attribute(node, "name").unwrap_or(owner);
-        if node.name().local() == "Abs" {
+        if node.name().local() == ibcmd_form_schema::FORM_ITEM_FILE_ELEMENT {
             let mut file = String::new();
             for child in node.children() {
                 match child {
@@ -199,6 +200,13 @@ impl FileSink for MemoryFiles {
 }
 
 impl MemoryFiles {
+    fn xml(&self, path: &Path) -> Result<Vec<u8>> {
+        self.take()?
+            .remove(path)
+            .map(Arc::unwrap_or_clone)
+            .context("missing rebuilt Form.xml")
+    }
+
     fn take(&self) -> Result<Files> {
         let mut files = self.0.lock().map_err(|_| anyhow!("form source lock"))?;
         Ok(std::mem::take(&mut *files))
@@ -209,7 +217,14 @@ pub(super) struct Batch<'a> {
     entries: BTreeMap<&'a str, &'a StorageEntry>,
     requests: BTreeMap<&'a str, &'a [u8]>,
     files: Arc<MemoryFiles>,
-    result: BTreeMap<String, Vec<u8>>,
+    result: OverlayForms,
+    promote_to: Option<Version>,
+}
+
+#[derive(Default)]
+pub struct OverlayForms {
+    pub rows: BTreeMap<String, Vec<u8>>,
+    pub warnings: Vec<String>,
 }
 
 fn row(name: &str, binary: Vec<u8>) -> Result<ConfigRow> {
@@ -227,15 +242,15 @@ pub fn rebuild_overlay_forms(
     image: &StorageImage,
     requests: BTreeMap<&str, &[u8]>,
     extension: bool,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    use crate::legacy_version::InfobaseConfigSourceVersion as Version;
+) -> Result<OverlayForms> {
     use ibcmd_form_writer::form::load_8_5_1::{is_xml_2_21_form, is_xml_2_22_form};
 
     let mut batch = Batch {
         entries: BTreeMap::new(),
         requests,
         files: Arc::default(),
-        result: BTreeMap::new(),
+        result: OverlayForms::default(),
+        promote_to: None,
     };
     let mut descriptors = BTreeMap::new();
     for entry in image.entries() {
@@ -268,8 +283,14 @@ pub fn rebuild_overlay_forms(
         );
     }
     let version = version.context("missing Form.xml request")?;
-    if version != Version::V2_20 {
-        batch.require_modern(version, extension, &descriptors)?;
+    let storage = batch.storage_version(extension, &descriptors)?;
+    anyhow::ensure!(
+        version == Version::V2_20 || storage != Version::V2_20,
+        "Form.xml {} requires 8.5 storage, container is 8.3",
+        version.as_str()
+    );
+    if version == Version::V2_20 && storage != version {
+        batch.promote_to = Some(storage);
     }
     let mut rows = descriptors
         .into_iter()
@@ -292,7 +313,7 @@ pub fn rebuild_overlay_forms(
         false,
         false,
         true,
-        version,
+        batch.promote_to.unwrap_or(version),
         RootMetadataInventoryScope::Scoped,
         SourceAssetCompletenessScope::Scoped,
         false,
@@ -316,13 +337,14 @@ impl Batch<'_> {
         row(name, self.entry(name)?.packed_payload().to_vec())
     }
 
-    fn require_modern(
+    fn storage_version(
         &self,
-        version: InfobaseConfigSourceVersion,
         extension: bool,
         descriptors: &BTreeMap<String, Vec<u8>>,
-    ) -> Result<()> {
-        use ibcmd_metadata_model::metadata_model::{brace::parse_row, root::export::stored_shape};
+    ) -> Result<Version> {
+        use ibcmd_metadata_model::metadata_model::{
+            brace::parse_row, root::export::stored_shape_and_v79,
+        };
         use ibcmd_mssql_extensions::mssql_extension_stage::validate_overlay_configinfo_manifest;
         use ibcmd_restructure::configuration_service::{parse_root_plain, parse_version_plain};
 
@@ -341,18 +363,20 @@ impl Batch<'_> {
             (root.configuration_uuid, service.compatibility)
         };
         ibcmd_restructure::configuration_service::CompatibilityMode::from_stored(compatibility)?;
-        if ConfigurationShape::for_compatibility(compatibility) != ConfigurationShape::V76 {
-            let descriptor = descriptors
-                .get(&id)
-                .context("missing Configuration descriptor")?;
-            let shape = stored_shape(&parse_row(&inflate_raw_deflate(descriptor)?)?)?;
-            anyhow::ensure!(
-                shape == ConfigurationShape::V76,
-                "Form.xml {} requires 8.5 storage, container is 8.3",
-                version.as_str()
-            );
-        }
-        Ok(())
+        let descriptor = descriptors
+            .get(&id)
+            .with_context(|| format!("missing Configuration descriptor {id}"))?;
+        let (shape, v79) = stored_shape_and_v79(&parse_row(&inflate_raw_deflate(descriptor)?)?)
+            .with_context(|| format!("cannot identify Configuration layout {id}"))?;
+        Ok(if v79 {
+            Version::V2_22
+        } else if shape == ConfigurationShape::V76
+            || ConfigurationShape::for_compatibility(compatibility) == ConfigurationShape::V76
+        {
+            Version::V2_21
+        } else {
+            Version::V2_20
+        })
     }
 
     pub(super) fn add_predefined(
@@ -379,11 +403,26 @@ impl Batch<'_> {
         context: &DumpRowContext<'_>,
         rows: &[ConfigRow],
     ) -> Result<()> {
+        let promote_to = self
+            .promote_to
+            .map(|version| {
+                ibcmd_format_schema::ProfileId::from_xml_version(version.as_str())
+                    .context("missing 8.5 Form.xml profile")
+            })
+            .transpose()?;
+        let request_context = DumpRowContext {
+            source_version: if self.promote_to.is_some() {
+                Version::V2_20
+            } else {
+                context.source_version
+            },
+            ..*context
+        };
         let mut originals = BTreeMap::new();
         let mut edited = false;
         for (&name, &xml) in &self.requests {
             let stored = self.entry(name)?.packed_payload();
-            let (path, evidence) = render(context, name, stored, &self.files)
+            let (path, evidence) = render(&request_context, name, stored, &self.files)
                 .with_context(|| failure_context(name))?;
             let original = self
                 .files
@@ -429,33 +468,88 @@ impl Batch<'_> {
                 originals.remove(name).context("missing stored Form.xml")?;
             let items = path.with_extension("").join("Items");
             let adopted = adopted_form(name);
-            let mut before = Some(original);
-            let result = replace_form_body(
+            let mut before = Some(original.clone());
+            let mut warnings = Vec::new();
+            let result = replace_form_body_for_target(
                 self.entry(name)?.packed_payload(),
                 xml,
                 FormModule::Keep,
                 Some(&source),
                 Some(&items),
-                adopted,
+                FormTarget {
+                    adopted,
+                    promote_to,
+                },
                 |blob| {
                     if let Some(original) = before.take() {
                         return Ok(original.as_ref().clone());
                     }
-                    let (path, rebuilt) = render(context, name, blob, &self.files)?;
+                    let (path, rebuilt) = render(&request_context, name, blob, &self.files)?;
                     rebuilt.check_diagnostics(&stored, xml)?;
                     rebuilt.check_items(&requested, Some(&stored))?;
-                    self.files
-                        .take()?
-                        .remove(&path)
-                        .map(Arc::unwrap_or_clone)
-                        .context("missing rebuilt Form.xml")
+                    let actual = self.files.xml(&path)?;
+                    if self.promote_to.is_some() {
+                        let modern = |bytes| {
+                            let (path, evidence) = render(context, name, bytes, &self.files)?;
+                            Ok::<_, anyhow::Error>((self.files.xml(&path)?, evidence))
+                        };
+                        let (old, baseline) = modern(self.entry(name)?.packed_payload())?;
+                        let (new, after) = modern(blob)?;
+                        after.check_diagnostics(&baseline, xml)?;
+                        warnings.extend(reset_warnings(name, &old, &original, &new)?);
+                    }
+                    Ok(actual)
                 },
             );
             let packed = result.with_context(|| failure_context(name))?;
-            self.result.insert(name.to_owned(), packed.blob);
+            self.result.warnings.extend(warnings);
+            self.result.rows.insert(name.to_owned(), packed.blob);
         }
         Ok(())
     }
+}
+
+// Only report a stored value if it differs from both the 2.20 view and
+// the new 8.5 export. Walk through changed containers to name the leaf.
+fn reset_warnings(name: &str, old: &[u8], legacy: &[u8], new: &[u8]) -> Result<Vec<String>> {
+    fn matching<'a>(parent: Option<&'a XmlElement>, item: &XmlElement) -> Option<&'a XmlElement> {
+        children(parent?).find(|e| {
+            e.name() == item.name()
+                && attribute(e, "id") == attribute(item, "id")
+                && attribute(e, "name") == attribute(item, "name")
+        })
+    }
+    let old = XmlReader::from_slice(old)?;
+    let legacy = XmlReader::from_slice(legacy)?;
+    let new = XmlReader::from_slice(new)?;
+    let mut warnings = BTreeSet::new();
+    let mut pending = vec![(
+        old.root(),
+        Some(legacy.root()),
+        Some(new.root()),
+        "Form".to_owned(),
+    )];
+    while let Some((parent, legacy, new, path)) = pending.pop() {
+        for item in children(parent) {
+            let visible = matching(legacy, item);
+            let actual = matching(new, item);
+            if visible.is_some_and(|e| ibcmd_xml::source_elements_equal(e, item))
+                || actual.is_some_and(|e| ibcmd_xml::source_elements_equal(e, item))
+            {
+                continue;
+            }
+            let mut field = format!("{path}/{}", item.name().local());
+            if let Some(owner) = attribute(item, "name") {
+                field.push_str(&format!("[{owner}]"));
+            }
+            if visible.is_some() && children(item).next().is_some() {
+                pending.push((item, visible, actual, field));
+            } else {
+                warnings.insert(format!("{name}: Form.xml 2.20 reset {field}"));
+            }
+        }
+    }
+    Ok(warnings.into_iter().collect())
 }
 
 fn render(

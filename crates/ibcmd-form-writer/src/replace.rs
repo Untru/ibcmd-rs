@@ -47,6 +47,85 @@ pub fn replace_form_body(
     source: Option<&dyn MetadataSource>,
     items: Option<&Path>,
     adopted: bool,
+    export: impl FnMut(&[u8]) -> Result<Vec<u8>>,
+) -> Result<PackedRawDeflatedBlob> {
+    replace_form_body_for_target(
+        stored,
+        xml,
+        module,
+        source,
+        items,
+        FormTarget {
+            adopted,
+            promote_to: None,
+        },
+        export,
+    )
+}
+
+pub struct FormTarget {
+    pub adopted: bool,
+    /// Set only for XML 2.20 supplied to a modern container.
+    pub promote_to: Option<ibcmd_format_schema::ProfileId>,
+}
+
+/// Migrate the two independent Form documents with the same IR rules used
+/// when exporting a carried 8.3 layout on 8.5. Retain the original request
+/// for read-back, including the dialect of its snapshot.
+fn promote(xml: &[u8], profile: ibcmd_format_schema::ProfileId) -> Result<Vec<u8>> {
+    use ibcmd_format_schema::{ProfileId, form_xml_order::child_order_2_21};
+    use ibcmd_xml::{
+        Attribute, AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlWriter,
+    };
+
+    let xml = std::str::from_utf8(xml)?;
+    let migrate = |text: &str| {
+        ibcmd_ir::form_xml_codec::migrate_form_xml(
+            text,
+            ProfileId::V8_3_27,
+            profile,
+            child_order_2_21,
+        )
+    };
+    let versioned = |element: &XmlElement, children| {
+        let attributes = element
+            .attributes()
+            .iter()
+            .map(|a| match a.kind() {
+                AttributeKind::Ordinary(name)
+                    if name.raw() == ibcmd_form_schema::FORM_VERSION_ATTRIBUTE =>
+                {
+                    Attribute::ordinary(name.clone(), profile.xml_version())
+                }
+                _ => a.clone(),
+            })
+            .collect();
+        XmlElement::with_parts(element.name().clone(), attributes, children)
+    };
+    let document = XmlReader::from_slice(migrate(xml)?.as_bytes())?;
+    let root = document.root();
+    let mut children = root.children().to_vec();
+    if let Some((_, base)) = adopted_form::split_form_base_xml(xml)? {
+        let base = XmlReader::from_slice(migrate(&base)?.as_bytes())?;
+        for node in &mut children {
+            if let XmlNode::Element(element) = node
+                && element.name().local() == ibcmd_form_schema::FORM_BASE_ELEMENT
+            {
+                *element = versioned(element, base.root().children().to_vec());
+            }
+        }
+    }
+    let document = document.with_root(versioned(root, children));
+    Ok(XmlWriter::to_vec(&document, LexicalPolicy::Preserve)?)
+}
+
+pub fn replace_form_body_for_target(
+    stored: &[u8],
+    xml: &[u8],
+    module: FormModule<'_>,
+    source: Option<&dyn MetadataSource>,
+    items: Option<&Path>,
+    target: FormTarget,
     mut export: impl FnMut(&[u8]) -> Result<Vec<u8>>,
 ) -> Result<PackedRawDeflatedBlob> {
     anyhow::ensure!(
@@ -67,21 +146,69 @@ pub fn replace_form_body(
 
     // Formatting a fresh 8.3 body normalizes line endings even inside quoted
     // literals. Insert the requested token only after that pass.
-    let fresh = pack_native_form_body_blob_options(xml, None, source, items, None, adopted)?;
-    let candidate = match module {
+    let compile = |input: &[u8]| {
+        let promoted = target
+            .promote_to
+            .map(|profile| promote(input, profile))
+            .transpose()?;
+        let fresh = pack_native_form_body_blob_options(
+            promoted.as_deref().unwrap_or(input),
+            None,
+            source,
+            items,
+            None,
+            target.adopted,
+        )?;
+        if promoted.is_some() {
+            use ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1;
+            anyhow::ensure!(
+                is_form_body_8_5_1(&parse_form_body_blob(&fresh.blob)?),
+                "expected root 59"
+            );
+        }
+        Ok::<_, anyhow::Error>(fresh)
+    };
+    let fresh = if target.promote_to.is_some() {
+        compile(xml).context("cannot build root 59 from Form.xml 2.20")?
+    } else {
+        compile(xml)?
+    };
+    let token = match module {
         FormModule::Keep => {
             let plain = unpack(stored)?;
             let range = FormBodyContainer::parse(&plain)?.module_range;
-            splice(fresh.blob, &plain[range])?
+            plain[range].to_owned()
         }
-        FormModule::Set(text) => splice(fresh.blob, &module_literal(text)?)?,
+        FormModule::Set(text) => module_literal(text)?,
     };
+    let candidate = splice(fresh.blob, &token)?;
     let actual = export(&candidate.blob).context("cannot export rebuilt Form.xml")?;
-    if !ibcmd_xml::equal_ignoring_source_formatting(xml, &actual)
-        && !ibcmd_xml::source_defaults::overlay_form_readback_equal(xml, &actual)
-    {
+    if !ibcmd_xml::equal_ignoring_source_formatting(xml, &actual) {
+        // Never equate different multiline values. The storage writer alone
+        // chooses the line endings of quoted strings.
+        let normalized = |text: &[u8]| -> Result<String> {
+            Ok(std::str::from_utf8(text)?.replace("\r\n", "\n"))
+        };
+        let line_breaks = ibcmd_xml::equal_ignoring_source_formatting(
+            normalized(xml)?.as_bytes(),
+            normalized(&actual)?.as_bytes(),
+        );
+        if !line_breaks && ibcmd_xml::source_defaults::overlay_form_readback_equal(xml, &actual) {
+            // Explicit defaults may disappear only if the omitted spelling
+            // produces precisely the same fresh body, before module splicing.
+            let implicit = compile(&actual).context("cannot verify implicit Form.xml defaults")?;
+            let expected = splice(implicit.blob, &token)?;
+            anyhow::ensure!(
+                inflate_raw(&candidate.blob)? == inflate_raw(&expected.blob)?,
+                "Form.xml defaults changed the rebuilt body"
+            );
+            return Ok(candidate);
+        }
         let difference = ibcmd_xml::readback_difference(xml, &actual)
             .unwrap_or_else(|| "invalid Form.xml".to_owned());
+        if line_breaks {
+            anyhow::bail!("Form.xml line ending differs after rebuilding: {difference}");
+        }
         anyhow::bail!("Form.xml differs after rebuilding: {difference}");
     }
     Ok(candidate)

@@ -61,6 +61,11 @@ pub fn supports_form_xml_version(version: &str) -> bool {
 pub const FORM_EVENT_ELEMENT: &str = "Event";
 pub const FORM_EVENT_CALL_TYPE_ATTRIBUTE: &str = "callType";
 
+/// Designer form envelope and file references, shared by export and import.
+pub const FORM_BASE_ELEMENT: &str = "BaseForm";
+pub const FORM_VERSION_ATTRIBUTE: &str = "version";
+pub const FORM_ITEM_FILE_ELEMENT: &str = "Abs";
+
 pub const FORM_LOCALIZED_ITEM: &str = "item";
 
 pub fn is_form_child_localized_property(name: &str) -> bool {

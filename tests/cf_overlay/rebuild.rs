@@ -289,19 +289,67 @@ fn modern_form_versions_build_root_59() {
         let out = dir.join("out.cf");
         let back = dir.join("back");
         tree(&src, version, mode);
-        bootstrap(&src, &base, platform);
+        let fresh = dir.join("fresh.cf");
+        let expected = dir.join("expected.cf");
+        bootstrap(&src, &fresh, platform);
+        mark(&fresh, &base);
         export(&base, &back, platform);
         let file = back.join(FORM);
         let xml = fs::read_to_string(&file).unwrap();
         assert!(xml.contains("BeforeTitle"));
-        fs::write(&file, xml.replace("BeforeTitle", "AfterTitle")).unwrap();
-        success(overlay(&base, &out, &file, KEY, platform));
+        let edit = xml.replace("BeforeTitle", "AfterTitle");
+        fs::write(src.join(FORM), &edit).unwrap();
+        bootstrap(&src, &expected, platform);
+        success(overlay(&base, &out, &src.join(FORM), KEY, platform));
+        assert_eq!(body(&out, KEY), body(&expected, KEY), "{version}");
         let body = layout(&out, KEY);
         assert!(
             body.contains("AfterTitle") && body.starts_with("{59,"),
             "{version}"
         );
     }
+}
+
+#[test]
+fn legacy_request_keeps_or_rebuilds_modern_storage_and_reports_resets() {
+    let dir = common::Scratch::new("overlay-modern-container");
+    let src = dir.join("src");
+    let base = dir.join("base.cf");
+    let back = dir.join("back");
+    let out = dir.join("changed.cf");
+    let noop = dir.join("noop.cf");
+    tree(&src, "2.21", "Version8_5_1");
+    let xml = fs::read_to_string(src.join(FORM)).unwrap();
+    fs::write(
+        src.join(FORM),
+        xml.replace(
+            "</CommandName>",
+            "</CommandName><ButtonImportance>Supplementary</ButtonImportance>",
+        ),
+    )
+    .unwrap();
+    bootstrap(&src, &base, "8.5.1");
+    assert!(layout(&base, KEY).starts_with("{59,"));
+    export(&base, &back, "8.3.27");
+    let file = back.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    assert!(xml.contains("version=\"2.20\"") && !xml.contains("Supplementary"));
+    success(overlay(&base, &noop, &file, KEY, "8.3.27"));
+    assert_eq!(body(&noop, KEY), body(&base, KEY));
+    assert!(xml.contains("BeforeTitle"));
+    fs::write(&file, xml.replace("BeforeTitle", "ModernTitle")).unwrap();
+    let changed = overlay(&base, &out, &file, KEY, "8.3.27");
+    let report = String::from_utf8_lossy(&changed.stdout).into_owned();
+    success(changed);
+    assert!(
+        report.contains("ButtonImportance") && report.contains("warnings"),
+        "{report}"
+    );
+    assert!(layout(&out, KEY).starts_with("{59,"));
+    let modern = dir.join("modern");
+    export(&out, &modern, "8.5.1");
+    let actual = fs::read_to_string(modern.join(FORM)).unwrap();
+    assert!(actual.contains("ModernTitle") && !actual.contains("Supplementary"));
 }
 
 #[test]

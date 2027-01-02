@@ -142,7 +142,7 @@ pub use form_body::{
 mod form_body_entry;
 mod form_extension;
 mod form_overlay;
-pub use form_overlay::rebuild_overlay_forms;
+pub use form_overlay::{OverlayForms, rebuild_overlay_forms};
 #[doc(hidden)]
 pub use refs::constant_row_always_used;
 mod eds_export;

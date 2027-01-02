@@ -187,6 +187,8 @@ pub struct CfOverlayReport {
     pub overlay: Option<OverlayReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<CfOverlayPublicationReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub errors: Vec<CfDiagnostic>,
 }
 
@@ -2042,6 +2044,7 @@ struct OverlaySource {
 struct CliOverlayCodec<'a> {
     image: &'a ibcmd_core::storage::StorageImage,
     forms: Option<BTreeMap<String, Vec<u8>>>,
+    warnings: Vec<String>,
     unchanged_forms: BTreeSet<String>,
     sources: BTreeMap<&'a str, &'a OverlaySource>,
     is_extension: bool,
@@ -2092,14 +2095,14 @@ impl OverlayCodec for CliOverlayCodec<'_> {
                         .filter(|(_, input)| input.family == OverlaySourceFamily::FormXml)
                         .map(|(&name, input)| (name, input.bytes.as_slice()))
                         .collect();
-                    self.forms = Some(
-                        crate::mssql_dump::rebuild_overlay_forms(
-                            self.image,
-                            requests,
-                            self.is_extension,
-                        )
-                        .map_err(|error| format!("{error:#}"))?,
-                    );
+                    let rebuilt = crate::mssql_dump::rebuild_overlay_forms(
+                        self.image,
+                        requests,
+                        self.is_extension,
+                    )
+                    .map_err(|error| format!("{error:#}"))?;
+                    self.warnings = rebuilt.warnings;
+                    self.forms = Some(rebuilt.rows);
                 }
                 let blob = self
                     .forms
@@ -2298,6 +2301,7 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
     let mut codec = CliOverlayCodec {
         image: archive.image(),
         forms: None,
+        warnings: Vec::new(),
         unchanged_forms: BTreeSet::new(),
         sources: sources
             .iter()
@@ -2327,6 +2331,7 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
         profile,
         overlay: Some(published.overlay),
         publication: Some(publication),
+        warnings: codec.warnings,
         errors: Vec::new(),
     }))
 }
@@ -2469,6 +2474,7 @@ fn overlay_failure_many(
             profile,
             overlay: None,
             publication: None,
+            warnings: Vec::new(),
             errors,
         })),
     }
