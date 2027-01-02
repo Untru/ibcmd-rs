@@ -294,6 +294,40 @@ impl Assets<'_> {
         }
     }
 
+    pub(super) fn external(&mut self, owner: &StoredObject) -> Result<()> {
+        use crate::module_blob as blob;
+        for route in SourceAssetRegistry.routes_for_family(&owner.kind) {
+            let path = format!("{}/{}", owner.folder, route.relative_path());
+            if !self.selected.contains(&path) {
+                continue;
+            }
+            let bytes = match (owner.kind.as_str(), route.role()) {
+                ("CommonPicture", SourceAssetRole::Picture) => {
+                    let xml = self.input(&path)?;
+                    let file = blob::parse_ext_picture_file_name_from_xml(&xml)?;
+                    let picture = self.input(&format!("{}/Ext/Picture/{file}", owner.folder))?;
+                    blob::pack_ext_picture_blob_from_xml_and_bytes(&xml, &picture)?.blob
+                }
+                ("Role", SourceAssetRole::Rights) => {
+                    let xml = self.input(&path)?;
+                    blob::pack_role_rights_blob_base_free(&xml, self.context)?.blob
+                }
+                ("Subsystem", SourceAssetRole::CommandInterface) => {
+                    let xml = self.input(&path)?;
+                    blob::pack_interface_asset_blob(
+                        blob::InterfaceAssetSource::CommandInterface,
+                        &xml,
+                        Some(self.context),
+                    )?
+                    .blob
+                }
+                _ => continue,
+            };
+            self.stage(format!("{}{}", owner.uuid, route.suffix()), bytes)?;
+        }
+        Ok(())
+    }
+
     fn module(&mut self, path: &str, key: String, xml: &[u8]) -> Result<()> {
         let bytes = self.input(path)?;
         let packed = crate::mssql::pack_selected_module_body(Path::new(path), &key, xml, &bytes)?;

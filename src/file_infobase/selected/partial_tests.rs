@@ -286,3 +286,104 @@ fn selected_predefined_data_keeps_the_catalog_header() -> Result<()> {
     assert_eq!(rows[&key], *expected[&key]);
     Ok(())
 }
+
+#[test]
+fn picture_rights_and_command_interface_follow_their_registered_rows() -> Result<()> {
+    use crate::stored_objects::StoredObject;
+    let root = fixture()?;
+    let png = "CommonPictures/Icon/Ext/Picture/Icon.png";
+    fs::create_dir_all(root.join(png).parent().unwrap())?;
+    fs::write(root.join(png), b"PNG")?;
+    let cases = [
+        (
+            "CommonPicture",
+            "CommonPictures/Icon",
+            "Picture.xml",
+            ".0",
+            r#"<ExtPicture xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20"><Picture><xr:Abs>Icon.png</xr:Abs><xr:LoadTransparent>true</xr:LoadTransparent></Picture></ExtPicture>"#,
+        ),
+        (
+            "Role",
+            "Roles/Reader",
+            "Rights.xml",
+            ".0",
+            r#"<Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="2.20">
+         <setForNewObjects>false</setForNewObjects><setForAttributesByDefault>true</setForAttributesByDefault>
+         <independentRightsOfChildObjects>false</independentRightsOfChildObjects></Rights>"#,
+        ),
+        (
+            "Subsystem",
+            "Subsystems/Tools",
+            "CommandInterface.xml",
+            ".1",
+            r#"<CommandInterface xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+         <CommandsVisibility><Command name="Catalog.CorpusList.StandardCommand.OpenList"><Visibility><xr:Common>false</xr:Common></Visibility></Command></CommandsVisibility></CommandInterface>"#,
+        ),
+    ];
+    for (kind, folder, file, suffix, xml) in cases {
+        let name = folder.split_once('/').unwrap().1;
+        let owner = StoredObject {
+            kind: kind.into(),
+            name: name.into(),
+            full_name: format!("{kind}.{name}"),
+            uuid: uuid::Uuid::new_v4().to_string(),
+            path: format!("{folder}.xml"),
+            folder: folder.into(),
+        };
+        let path = format!("{folder}/Ext/{file}");
+        fs::create_dir_all(root.join(&path).parent().unwrap())?;
+        fs::write(root.join(&path), xml)?;
+        fs::write(
+            root.join(&owner.path),
+            format!(
+                r#"<MetaDataObject version="2.20"><{kind} uuid="{}"><Properties><Name>{name}</Name></Properties></{kind}></MetaDataObject>"#,
+                owner.uuid
+            ),
+        )?;
+        let held = Arc::new(HeldSourceRoot::open_compiler_operation(&root)?);
+        let source = SelectedSource {
+            selection: select_native_file(
+                held.canonical_root(),
+                std::slice::from_ref(&path),
+                true,
+            )?,
+            held,
+            version: InfobaseConfigSourceVersion::V2_20,
+            partial: true,
+        };
+        let context =
+            crate::module_blob::MetadataSourceContext::with_original_source(source.held.clone());
+        let key = format!("{}{suffix}", owner.uuid);
+        let mut delta = BTreeMap::new();
+        let mut originals = BTreeMap::new();
+        let selected = BTreeSet::from([path.clone()]);
+        let mut published = BTreeMap::new();
+        for retained in [false, true] {
+            if retained {
+                published.insert(
+                    key.clone(),
+                    Arc::new(crate::module_blob::deflate_raw(b"stored")?),
+                );
+            }
+            let result = partial::Assets {
+                source: &source,
+                context: &context,
+                selected: &selected,
+                published: &published,
+                originals: &mut originals,
+                delta: &mut delta,
+            }
+            .external(&owner);
+            if retained {
+                result?;
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert!(originals.contains_key(&path));
+        assert_eq!(originals.contains_key(png), kind == "CommonPicture");
+        assert_eq!(delta.len(), 1);
+        assert!(!crate::module_blob::inflate_raw(&delta[&key])?.is_empty());
+    }
+    Ok(())
+}
