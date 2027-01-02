@@ -1457,6 +1457,20 @@ fn versioned_form<'a>(
     Some((source, adopted))
 }
 
+/// Only fresh forms owned by this extension can synthesize a command bar.
+pub(crate) fn project_owned_table_bars(
+    root: &Path,
+    relative: &str,
+    source: &[u8],
+) -> Option<Vec<u8>> {
+    let (source, false) = versioned_form(root, relative, source)? else {
+        return None;
+    };
+    ibcmd_xml::source_defaults::project_extension_table_bars(&source, || {
+        std::fs::read(root.join("Configuration.xml")).ok()
+    })
+}
+
 /// A standalone archive must match the complete projected source. A descriptor
 /// may supply the dialect, but adding a version alone is not a handler change.
 pub(crate) fn projected_handlers_match(
@@ -1594,6 +1608,9 @@ fn project_form_readback<'a>(
     use std::borrow::Cow;
 
     let mut expected = Cow::Borrowed(expected);
+    if let Some(projected) = project_owned_table_bars(root, relative, &expected) {
+        expected = Cow::Owned(projected);
+    }
     if descriptors.source.has_external_form_sources()
         && let Some(owner) = relative.strip_suffix("/Ext/Form.xml")
     {

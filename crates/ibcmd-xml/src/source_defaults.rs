@@ -48,8 +48,10 @@ pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{
     managed_form_load_equal, project_form_bound_write_events, project_form_structural_readback,
 };
-pub use table_bars::project_generated_table_bars;
 pub(crate) use table_bars::project_table_bars;
+pub use table_bars::{
+    project_extension_table_bars, project_generated_table_bars, table_bar_script,
+};
 
 /// Apply the matching main form's native adoption rules in compile order.
 /// The additional EDT rules apply only to a verified conversion stage.
@@ -588,7 +590,7 @@ pub fn implicit_form_control_services_input_equal(expected: &[u8], actual: &[u8]
         .is_some_and(|projected| crate::equal_ignoring_source_formatting(&projected, actual))
 }
 
-fn max_item_id(node: &XmlElement) -> Option<u64> {
+fn max_item_id(node: &XmlElement, allow_zero_table: bool) -> Option<u64> {
     if matches!(
         node.name().raw(),
         "Attributes" | "Commands" | "Parameters" | "CommandInterface"
@@ -600,13 +602,18 @@ fn max_item_id(node: &XmlElement) -> Option<u64> {
     }
     let own = if attr(node, "name").is_some() {
         match attr(node, "id") {
+            // The reader preserves a zero table ID. Other zero IDs compete
+            // with the generated service for the next free number.
+            Some("0") if allow_zero_table && node.name().raw() == "Table" => 0,
             Some("-1") | None => 0,
             Some(id) => id.parse::<u64>().ok().filter(|id| *id > 0)?,
         }
     } else {
         0
     };
-    elements(node).try_fold(own, |max, child| Some(max.max(max_item_id(child)?)))
+    elements(node).try_fold(own, |max, child| {
+        Some(max.max(max_item_id(child, allow_zero_table)?))
+    })
 }
 
 fn service(kind: &str, name: &str, next_id: &mut u64, body: Vec<XmlNode>) -> Option<XmlNode> {
@@ -853,7 +860,7 @@ pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>
     {
         return None;
     }
-    let initial_id = max_item_id(root)?;
+    let initial_id = max_item_id(root, false)?;
     let attributes: Vec<_> = elements(root)
         .filter(|node| node.name().raw() == "Attributes")
         .flat_map(elements)

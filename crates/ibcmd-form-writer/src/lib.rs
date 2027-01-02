@@ -4049,10 +4049,9 @@ fn format_native_table_record(
         }
         None if data_paths.fresh_modern => {
             let script = source
-                .and_then(dynamic_list::automatic::configuration)
-                .and_then(|config| {
-                    ConfigurationScriptVariant::from_metadata_name(&config.script_variant)
-                })
+                .and_then(|source| source.configuration_xml().ok())
+                .and_then(|xml| ibcmd_xml::source_defaults::table_bar_script(&xml))
+                .map(|(_, script)| script)
                 .ok_or_else(|| missing_service("a table with no command bar or known script"))?;
             let name =
                 ibcmd_schema::form_source_defaults::implicit_table_bar_name(&item.name, script);

@@ -363,6 +363,7 @@ pub struct LoadReport {
     pub forms: usize,
     /// The tree's files whose text was loaded, sorted.
     pub applied: Vec<String>,
+    pub(crate) added_forms: Vec<String>,
     /// The objects compiled from the tree (edits a module overlay cannot
     /// carry), as source prefixes: `Catalogs/Товары`, `Configuration.xml`.
     pub compiled_objects: Vec<String>,
@@ -595,6 +596,28 @@ fn projected_form_matches(
     )
 }
 
+fn added_form_bars(
+    root: &Path,
+    path: &str,
+    source: &[u8],
+    diff: &TreeDiff,
+    configuration: bool,
+    extension: bool,
+) -> Option<Vec<u8>> {
+    if !path.ends_with(FORM_XML_SUFFIX) || !diff.added.iter().any(|added| added == path) {
+        return None;
+    }
+    if configuration {
+        ibcmd_xml::source_defaults::project_generated_table_bars(source, || {
+            fs::read(root.join("Configuration.xml")).ok()
+        })
+    } else if extension {
+        crate::extension::build::project_owned_table_bars(root, path, source)
+    } else {
+        None
+    }
+}
+
 /// The loaded file exported back: the files of every object the load
 /// compiled (all of them for an external object) must be the tree's.
 fn verify_loaded(
@@ -664,17 +687,15 @@ fn verify_loaded(
                     fs::read(edited.join(path)).context("tree file")?,
                     fs::read(scratch.0.join(path)).context("exported file")?,
                 );
-                let generated = if configuration
-                    && path.ends_with(FORM_XML_SUFFIX)
-                    && diff.added.contains(path)
-                {
-                    ibcmd_xml::source_defaults::project_generated_table_bars(&mine, || {
-                        fs::read(edited.join("Configuration.xml")).ok()
-                    })
-                } else {
-                    None
-                };
-                let mine = generated.unwrap_or(mine);
+                let mine = added_form_bars(
+                    edited,
+                    path,
+                    &mine,
+                    diff,
+                    configuration,
+                    package && !external,
+                )
+                .unwrap_or(mine);
                 edited_source_matches_export(path, &mine, &theirs)
                     || (package
                         && path.ends_with(FORM_XML_SUFFIX)
@@ -962,6 +983,12 @@ fn load_onto_base_with_context(
     let forms = include_hidden_forms(edited, &mut diff, hidden)?;
     let plan = classify(&diff, &keys);
     let mut report = LoadReport {
+        added_forms: diff
+            .added
+            .iter()
+            .filter(|path| path.ends_with(FORM_XML_SUFFIX))
+            .cloned()
+            .collect(),
         base_export,
         ..LoadReport::default()
     };
@@ -1670,6 +1697,52 @@ mod tests {
             );
             assert_eq!(compare(&separate, &form(after)), (false, vec![]));
         }
+    }
+
+    #[test]
+    fn load_verifies_a_generated_bar_only_on_an_added_form() {
+        let root = tmp("added-table-bar");
+        let path = "CommonForms/Example/Ext/Form.xml";
+        let config = "<MetaDataObject><Configuration><Properties><ScriptVariant>English</ScriptVariant></Properties></Configuration></MetaDataObject>";
+        write(&root, "Configuration.xml", config);
+        let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.22"><ChildItems><Table name="Grid" id="0"><ContextMenu name="Menu" id="3"/></Table></ChildItems></Form>"#;
+        let exported = form.replace(
+            "</Table>",
+            r#"<AutoCommandBar name="GridCommandBar" id="4"/></Table>"#,
+        );
+        let added = diff(&[], &[path], &[]);
+        let changed = diff(&[path], &[], &[]);
+        let project = |diff: &TreeDiff, ordinary| {
+            added_form_bars(&root, path, form.as_bytes(), diff, ordinary, !ordinary)
+        };
+        let projected = project(&added, true).unwrap();
+        assert!(edited_source_matches_export(
+            path,
+            &projected,
+            exported.as_bytes()
+        ));
+        assert!(!edited_source_matches_export(
+            path,
+            &projected,
+            exported.replace("GridCommandBar", "Other").as_bytes()
+        ));
+        assert!(project(&changed, true).is_none());
+
+        write(&root, "Configuration.xml", &config.replace("<Properties>", "<Properties><ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>"));
+        let descriptor = r#"<MetaDataObject version="2.22"><CommonForm><Properties><ObjectBelonging>Own</ObjectBelonging></Properties></CommonForm></MetaDataObject>"#;
+        write(&root, "CommonForms/Example.xml", descriptor);
+        assert!(edited_source_matches_export(
+            path,
+            &project(&added, false).unwrap(),
+            exported.as_bytes()
+        ));
+        assert!(project(&changed, false).is_none());
+        write(
+            &root,
+            "CommonForms/Example.xml",
+            &descriptor.replace("Own", "Adopted"),
+        );
+        assert!(project(&added, false).is_none());
     }
 
     #[test]

@@ -178,6 +178,40 @@ fn compare_source_files(
             "source comparison bytes changed: {relative}"
         );
         let mut warning = None;
+        let generated = if path.ends_with("Ext/Form.xml") {
+            let checked = |file: &Path| {
+                let bytes = fs::read(copy.join(file)).ok()?;
+                (expected.get(file)? == &digest(&bytes)).then_some(bytes)
+            };
+            let config = || checked(Path::new("Configuration.xml"));
+            match kind {
+                "CF" => {
+                    ibcmd_xml::source_defaults::project_generated_table_bars(&source_bytes, config)
+                }
+                "CFE" => {
+                    let own = path
+                        .parent()
+                        .and_then(Path::parent)
+                        .and_then(|owner| checked(&owner.with_extension("xml")))
+                        .and_then(|bytes| {
+                            crate::extension::build::form_descriptor_adopted(&bytes).ok()
+                        })
+                        == Some(false);
+                    if own {
+                        ibcmd_xml::source_defaults::project_extension_table_bars(
+                            &source_bytes,
+                            config,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let source_bytes = generated.unwrap_or(source_bytes);
         let same = if kind == "CFE"
             && path
                 .extension()
@@ -201,17 +235,7 @@ fn compare_source_files(
                         &rendered_bytes,
                     ))
         } else {
-            let generated = if kind == "CF" && path.ends_with("Ext/Form.xml") {
-                ibcmd_xml::source_defaults::project_generated_table_bars(&source_bytes, || {
-                    let config = Path::new("Configuration.xml");
-                    let bytes = fs::read(copy.join(config)).ok()?;
-                    (expected.get(config)? == &digest(&bytes)).then_some(bytes)
-                })
-            } else {
-                None
-            };
-            let source = generated.as_deref().unwrap_or(&source_bytes);
-            strict_import_content_equal(relative, &rendered_bytes, source, &mut warning)
+            strict_import_content_equal(relative, &rendered_bytes, &source_bytes, &mut warning)
                 || (kind == "CF"
                     && relative == "Configuration.xml"
                     && ibcmd_xml::metadata::matches_configuration_reader_edition(
@@ -686,6 +710,52 @@ mod tests {
                 .is_empty()
         );
         assert!(compare(&both, &form(after)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cfe_generated_table_bar_requires_an_owned_form_and_matches_the_script() -> Result<()> {
+        let _engine = ibcmd_cancel::engine();
+        let scratch = TestScratch::new("cfe-table-bar");
+        let copy = scratch.join("source");
+        let rendered = scratch.join("rendered");
+        let path = "CommonForms/Example/Ext/Form.xml";
+        let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><ChildItems><Table name="Grid" id="1"><ContextMenu name="Menu" id="2"/></Table></ChildItems></Form>"#;
+        let config = "<MetaDataObject><Configuration><Properties><ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose><ScriptVariant>English</ScriptVariant></Properties></Configuration></MetaDataObject>";
+        for root in [&copy, &rendered] {
+            fs::create_dir_all(root.join("CommonForms/Example/Ext"))?;
+            fs::write(root.join("Configuration.xml"), config)?;
+        }
+        fs::write(copy.join(path), form)?;
+        for (owner, name, accepted) in [
+            ("Own", "GridCommandBar", true),
+            ("Adopted", "GridCommandBar", false),
+            ("Own", "Other", false),
+        ] {
+            for root in [&copy, &rendered] {
+                fs::write(
+                    root.join("CommonForms/Example.xml"),
+                    format!(
+                        r#"<MetaDataObject version="2.21"><CommonForm><Properties><ObjectBelonging>{owner}</ObjectBelonging></Properties></CommonForm></MetaDataObject>"#
+                    ),
+                )?;
+            }
+            fs::write(
+                rendered.join(path),
+                form.replace(
+                    "</Table>",
+                    &format!(r#"<AutoCommandBar name="{name}" id="3"/></Table>"#),
+                ),
+            )?;
+            let result = compare_source_files(
+                &copy,
+                &rendered,
+                seal_tree(&copy, None, true)?.file_digests(),
+                seal_tree(&rendered, None, true)?.file_digests(),
+                "CFE",
+            );
+            assert_eq!(result.is_ok(), accepted, "{owner} {name}: {result:?}");
+        }
         Ok(())
     }
 

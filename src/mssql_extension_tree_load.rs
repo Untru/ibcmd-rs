@@ -1089,6 +1089,13 @@ fn exported_form_matches(
 ) -> bool {
     let document = relative.starts_with("Documents/");
     let active = files.active_export.join(relative);
+    let generated = if files.submitted(relative) && active.try_exists().is_ok_and(|exists| !exists)
+    {
+        crate::extension::build::project_owned_table_bars(files.tree, relative, source)
+    } else {
+        None
+    };
+    let source = generated.as_deref().unwrap_or(source);
     let equal = |expected: &[u8]| {
         ibcmd_xml::source_defaults::extension_form_equal(expected, output, document)
             || std::fs::read(&active).is_ok_and(|active| {

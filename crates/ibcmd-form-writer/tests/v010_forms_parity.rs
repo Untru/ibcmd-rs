@@ -378,15 +378,20 @@ fn missing_table_bar_uses_an_anonymous_group_and_the_configuration_script() -> R
         </Type></Attribute></Attributes></Form>"#,
         table_additions("Grid", 5)
     );
-    for (script, name) in [
-        ("Russian", "GridКоманднаяПанель"),
-        ("English", "GridCommandBar"),
+    for (script, name, marker) in [
+        ("Russian", "GridКоманднаяПанель", ""),
+        ("English", "GridCommandBar", ""),
+        (
+            "Russian",
+            "GridКоманднаяПанель",
+            "<ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>",
+        ),
     ] {
         let mut source = StubMetadataSource::default();
         source.files.insert(
             "Configuration.xml".into(),
             format!(
-                "<MetaDataObject><Configuration><Properties><ScriptVariant>{script}</ScriptVariant>\
+                "<MetaDataObject><Configuration><Properties>{marker}<ScriptVariant>{script}</ScriptVariant>\
                  </Properties></Configuration></MetaDataObject>"
             )
             .into_bytes(),

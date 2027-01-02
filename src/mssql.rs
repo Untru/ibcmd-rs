@@ -4705,7 +4705,7 @@ fn stage_source_objects_patch(
                     &manifest,
                     original,
                     &staged,
-                    &additions.deleted_names,
+                    (&additions.deleted_names, &plan.added),
                 )
             });
             match verified {
