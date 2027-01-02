@@ -20418,6 +20418,37 @@ fn resolves_code27_tabular_section_attribute_reference() {
 }
 
 #[test]
+fn exchange_plan_rights_keep_the_short_tabular_section_header() {
+    let child = MetadataHeader {
+        uuid: "33333333-4444-4444-8444-333333333333".to_owned(),
+        name: "Text".to_owned(),
+        synonyms: Vec::new(),
+        comment: String::new(),
+    };
+    for revision in ["7", "8"] {
+        let text = concat!(
+            r#"{11,{0,0,11111111-2222-4222-8222-111111111111},"Ref",{0},"","#,
+            r#"{0,{1,{0,0,32343b7b-9491-5aa7-a72d-d3214528c38a},"Rows",{0},"",0,0}},0,{0},{0}},"#,
+            r#"{888744e1-b616-11d4-9436-004095e12fc7,1,{{REV,{27,{2,"#,
+            r#"{3,{1,0,33333333-4444-4444-8444-333333333333},"Text",{0},"",0,0,00000000-0000-0000-0000-000000000000,0}}}}}}"#,
+        ).replace("REV", revision);
+        let reference = standalone_child_reference(
+            "ExchangePlan",
+            "Plan",
+            &text,
+            text.find("{1,0,").unwrap(),
+            &child,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            reference.as_deref(),
+            Some("ExchangePlan.Plan.TabularSection.Rows.Attribute.Text")
+        );
+    }
+}
+
+#[test]
 fn resolves_non_dataprocessor_tabular_section_attribute_reference_from_attribute_list_marker() {
     let tabular_uuid = "11111111-2222-4222-8222-111111111111";
     let attribute_uuid = "33333333-4444-4444-8444-333333333333";
