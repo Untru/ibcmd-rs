@@ -69,9 +69,8 @@ impl SelectedSource {
         };
         let mut version = None;
         for owner in selection.owners() {
-            let xml = held.source_bytes(owner)?;
-            let dialect = crate::mssql::source_xml_version_from_bytes(&xml)?
-                .with_context(|| format!("{owner}: missing XML dialect"))?;
+            let dialect =
+                partial::owner_dialect(&held, owner, partial && config.file_infobase.is_some())?;
             let found = <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(&dialect, true)
                 .map_err(|_| anyhow!("{owner}: unsupported XML dialect {dialect}"))?;
             if let Some((source, target)) = required {
@@ -363,7 +362,21 @@ fn plan_published(
             "selected path {path} does not identify the exact stored owner {}",
             owner.path
         );
-        let xml = source.held.source_bytes(path)?;
+        let xml = if partial
+            && owner.kind == "Form"
+            && !selected.contains(path)
+            && source.held.baseline().file(path)?.is_none()
+        {
+            let retained = partial::retained_descriptor(&owner, &mut stored)?;
+            ensure!(
+                crate::mssql::source_xml_version_from_bytes(&retained)?.as_deref()
+                    == Some(source.version.as_str()),
+                "stored form descriptor dialect differs from the selected layout"
+            );
+            Arc::new(retained)
+        } else {
+            source.held.source_bytes(path)?
+        };
         let (id, kind, name) = if owner.kind == "CommonModule" {
             let props = crate::module_blob::parse_common_module_properties(&xml)?;
             (props.uuid, owner.kind.clone(), props.name)

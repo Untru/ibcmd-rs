@@ -228,6 +228,20 @@ fn selected_template_is_typed_by_the_retained_child() -> Result<()> {
     Ok(())
 }
 
+fn copy_except(root: &Path, missing: &str) -> Result<TestScratch> {
+    let sparse = TestScratch::new("sparse-form");
+    for file in walkdir::WalkDir::new(root) {
+        let file = file?;
+        let path = file.path().strip_prefix(root)?;
+        if file.file_type().is_file() && path != Path::new(missing) {
+            let target = sparse.join(path);
+            fs::create_dir_all(target.parent().unwrap())?;
+            fs::copy(file.path(), target)?;
+        }
+    }
+    Ok(sparse)
+}
+
 #[test]
 fn sparse_layout_retains_the_active_module() -> Result<()> {
     let root = fixture()?;
@@ -239,16 +253,7 @@ fn sparse_layout_retains_the_active_module() -> Result<()> {
     let body = format!("{id}.0");
     edit(&root, FORM, "Corpus list probe FE3", "New layout")?;
     let expected = compile(&root)?;
-    let sparse = TestScratch::new("layout-only");
-    for file in walkdir::WalkDir::new(&*root) {
-        let file = file?;
-        let path = file.path().strip_prefix(&*root)?;
-        if file.file_type().is_file() && path != Path::new(MODULE) {
-            let target = sparse.join(path);
-            fs::create_dir_all(target.parent().unwrap())?;
-            fs::copy(file.path(), target)?;
-        }
-    }
+    let sparse = copy_except(&root, MODULE)?;
     let rows = partial(&sparse, &[FORM], &before)?;
     let old = crate::module_blob::parse_form_body_blob(&before[&body])?;
     let new = crate::module_blob::parse_form_body_blob(&rows[&body])?;
@@ -385,5 +390,30 @@ fn picture_rights_and_command_interface_follow_their_registered_rows() -> Result
         assert_eq!(delta.len(), 1);
         assert!(!crate::module_blob::inflate_raw(&delta[&key])?.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn sparse_form_layout_can_use_the_retained_descriptor() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    edit(&root, FORM, "Corpus list probe FE3", "Sparse title")?;
+    let expected = partial(&root, &[FORM], &before)?;
+    let sparse = copy_except(&root, DESCRIPTOR)?;
+    assert_eq!(
+        partial::owner_dialect(
+            &HeldSourceRoot::open_compiler_operation(&sparse)?,
+            DESCRIPTOR,
+            true
+        )?,
+        "2.20"
+    );
+    let rows = partial(&sparse, &[FORM], &before)?;
+    for (name, bytes) in expected {
+        if name != "versions" {
+            assert_eq!(rows[&name], bytes);
+        }
+    }
+    assert!(partial(&sparse, &[DESCRIPTOR], &before).is_err());
     Ok(())
 }

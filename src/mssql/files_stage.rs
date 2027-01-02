@@ -226,7 +226,7 @@ impl FilesSelection {
             .replace('\\', "/");
         let mut files = Vec::new();
         for file in &self.files {
-            if owner_of(root, file)? == relative {
+            if owner_of(root, file, false)? == relative {
                 if !crate::mssql_source_change::measured_main_source_path(file)
                     || file.ends_with("/Ext/Form.xml")
                     || file.ends_with("/Ext/Form/Module.bsl")
@@ -423,7 +423,7 @@ fn object_files(root: &Path, relative: &str) -> Vec<String> {
 /// else the nearest folder above it named as a metadata file, else (for the
 /// root `Ext`) the configuration's. The candidate is chosen by its name; a
 /// candidate the directory does not hold is refused, not passed over.
-fn owner_of(root: &Path, relative: &str) -> Result<String, FilesRefused> {
+fn owner_of(root: &Path, relative: &str, file_partial: bool) -> Result<String, FilesRefused> {
     if is_owner_xml(relative) {
         return Ok(relative.to_string());
     }
@@ -432,7 +432,13 @@ fn owner_of(root: &Path, relative: &str) -> Result<String, FilesRefused> {
         folder = &folder[..cut];
         let candidate = format!("{folder}.xml");
         if is_owner_xml(&candidate) {
-            if root.join(&candidate).is_file() {
+            // A listed managed layout in a partial file import may bind to
+            // its retained descriptor. Never fall back to the parent object.
+            if root.join(&candidate).is_file()
+                || (file_partial
+                    && super::is_form_metadata_xml(&candidate)
+                    && relative == format!("{folder}/Ext/Form.xml"))
+            {
                 return Ok(candidate);
             }
             return Err(unsupported(format!(
@@ -642,7 +648,7 @@ fn select_with(
         } else if file_database && native == Some(true) && !relative.contains('/') {
             return Err(failed(format!("file {relative} has no metadata owner")));
         } else {
-            owner_of(root, &relative)?
+            owner_of(root, &relative, file_database && native == Some(true))?
         });
         // A metadata file loads its object whole: the files of its folder
         // the directory holds, nested objects' too (8.5.1.1529).
@@ -659,7 +665,7 @@ fn select_with(
                 {
                     continue;
                 }
-                let owner = owner_of(root, &file)?;
+                let owner = owner_of(root, &file, file_database && native == Some(true))?;
                 if owner != relative && is_owner_xml(&owner) {
                     loaded.push(owner.to_lowercase());
                 }

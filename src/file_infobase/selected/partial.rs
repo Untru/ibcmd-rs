@@ -20,6 +20,38 @@ pub(super) fn owner_name(path: &str) -> Option<String> {
     Some(name)
 }
 
+pub(super) fn owner_dialect(
+    held: &HeldSourceRoot,
+    owner: &str,
+    file_partial: bool,
+) -> Result<String> {
+    let version = if file_partial && held.baseline().file(owner)?.is_none() {
+        let stem = owner
+            .strip_suffix(".xml")
+            .context("missing descriptor extension")?;
+        let xml = held.source_bytes(&format!("{stem}/Ext/Form.xml"))?;
+        let layout = crate::metadata_model::xml::parse_element_tree(&xml)?;
+        ensure!(layout.name == "Form", "expected a managed form layout");
+        layout.attr("version").map(str::to_owned)
+    } else {
+        let xml = held.source_bytes(owner)?;
+        crate::mssql::source_xml_version_from_bytes(&xml)?
+    };
+    version.with_context(|| format!("{owner}: missing XML dialect"))
+}
+
+pub(super) fn retained_descriptor(
+    owner: &StoredObject,
+    stored: &mut StoredConfiguration,
+) -> Result<Vec<u8>> {
+    let (export, path) = stored.read_file(&owner.path)?;
+    export
+        .files
+        .get(&path)
+        .cloned()
+        .with_context(|| format!("cannot verify retained descriptor {path}"))
+}
+
 pub(super) struct Assets<'a> {
     pub source: &'a SelectedSource,
     pub context: &'a MetadataSourceContext,
@@ -82,7 +114,7 @@ impl Assets<'_> {
         );
         let xml = self
             .input(&layout)
-            .with_context(|| format!("rebuilding a form requires {layout}"))?;
+            .with_context(|| format!("rebuilding a form requires {layout} to preserve layout defaults during a module edit"))?;
         let document = crate::metadata_model::xml::parse_element_tree(&xml)?;
         let version = self.source.version.as_str();
         ensure!(
@@ -134,19 +166,6 @@ impl Assets<'_> {
         )?
         .context("missing selected help index")?;
         self.stage(row.body_id, row.blob)
-    }
-
-    fn retained_descriptor(
-        &self,
-        owner: &StoredObject,
-        stored: &mut StoredConfiguration,
-    ) -> Result<Vec<u8>> {
-        let (export, path) = stored.read_file(&owner.path)?;
-        export
-            .files
-            .get(&path)
-            .cloned()
-            .with_context(|| format!("cannot verify retained descriptor {path}"))
     }
 
     fn include_folder(&mut self, folder: &str) -> Result<()> {
@@ -222,7 +241,7 @@ impl Assets<'_> {
         };
         let kind = declared(xml)?;
         ensure!(
-            kind == declared(&self.retained_descriptor(owner, stored)?)?,
+            kind == declared(&retained_descriptor(owner, stored)?)?,
             "selected template type differs from the retained descriptor"
         );
         let path = format!("{}/Ext/{}", owner.folder, kind.source_file());
@@ -289,7 +308,7 @@ impl Assets<'_> {
         if self.selected.contains(&owner.path) {
             self.model_body(owner, xml, &path)
         } else {
-            let retained = self.retained_descriptor(owner, stored)?;
+            let retained = retained_descriptor(owner, stored)?;
             self.model_body(owner, &retained, &path)
         }
     }
@@ -346,7 +365,7 @@ impl Assets<'_> {
         };
         let id = group(xml)?;
         ensure!(
-            id == group(&self.retained_descriptor(owner, stored)?)?,
+            id == group(&retained_descriptor(owner, stored)?)?,
             "configuration module group changed"
         );
         for route in SourceAssetRegistry.module_routes(&owner.kind) {
@@ -381,7 +400,7 @@ impl Assets<'_> {
                 continue;
             }
             if retained.is_none() {
-                retained = Some(self.retained_descriptor(owner, stored)?);
+                retained = Some(retained_descriptor(owner, stored)?);
             }
             let id = command_id(xml, name)?;
             ensure!(
