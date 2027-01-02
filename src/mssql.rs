@@ -7427,7 +7427,28 @@ fn prepare_form_body_row(
     } else {
         None
     };
-    let base = if form_xml.is_empty() || base_free(sql) {
+    let stage = |path, blob: Vec<u8>| {
+        Ok(vec![PreparedMetadataBodyStage {
+            body_id: body_id.clone(),
+            path,
+            blob_sha256: hex_sha256(&blob),
+            blob,
+        }])
+    };
+    if form_xml.is_empty() {
+        let module = module_text.as_deref().context("empty Form.xml")?;
+        if base_free(sql) {
+            bail!(
+                "{BASE_FREE_MISSING_ROW} {body_id}: the native form writer refuses it: the form has a module but no Form.xml"
+            );
+        }
+        let reason = form_body_base_free_blocker_reason(&form_path, &module_path, descriptor)?;
+        let required = classify_required_base(axes, &body_id, &module_path, &reason, "Form body")?;
+        let stored = fetch_config_blob(sql, database, required.as_str())?;
+        let packed = ibcmd_form_writer::replace_form_module(&stored, module)?;
+        return stage(module_path, packed.blob);
+    }
+    let base = if base_free(sql) {
         None
     } else {
         read_config_blob(sql, database, &body_id)
@@ -7438,7 +7459,6 @@ fn prepare_form_body_row(
     // that case the native writer compiles the supplied layout and BaseForm.
     if offline_compile::active()
         && !base_free(sql)
-        && !form_xml.is_empty()
         && offline_compile::requires_adoption_adapter(&form_xml, descriptor)?
     {
         if let Some(base_body) = base.as_deref() {
@@ -7453,12 +7473,7 @@ fn prepare_form_body_row(
             .with_context(|| {
                 format!("failed to compile the adopted form {}", form_path.display())
             })?;
-            return Ok(vec![PreparedMetadataBodyStage {
-                body_id,
-                path: form_path,
-                blob_sha256: hex_sha256(&blob),
-                blob,
-            }]);
+            return stage(form_path, blob);
         }
         anyhow::ensure!(
             crate::extension::inherited_form_body::adopted_form_base_uuid(descriptor)?.is_some(),
@@ -7467,22 +7482,20 @@ fn prepare_form_body_row(
     }
     let native_items_root = form_path.with_file_name("Form").join("Items");
     let edt_stage = source.is_some_and(MetadataSourceContext::uses_edt_form_projection);
-    let (inherited_form, adopted_extended) = if let Some(source) =
-        source.filter(|source| source.has_external_form_sources())
-        && !form_xml.is_empty()
-    {
-        let xml = read_stage_source(Some(source), xml_path)?;
-        let inherited = crate::extension::inherited_form_body::adopted_form_base_uuid(&xml)?
-            .map(|uuid| source.external_form_source(&uuid))
-            .transpose()?
-            .flatten();
-        let adopted_extended = edt_stage
-            && inherited.is_some()
-            && crate::extension::inherited_form_body::is_adopted_extended_managed_form(&xml)?;
-        (inherited, adopted_extended)
-    } else {
-        (None, false)
-    };
+    let (inherited_form, adopted_extended) =
+        if let Some(source) = source.filter(|source| source.has_external_form_sources()) {
+            let xml = read_stage_source(Some(source), xml_path)?;
+            let inherited = crate::extension::inherited_form_body::adopted_form_base_uuid(&xml)?
+                .map(|uuid| source.external_form_source(&uuid))
+                .transpose()?
+                .flatten();
+            let adopted_extended = edt_stage
+                && inherited.is_some()
+                && crate::extension::inherited_form_body::is_adopted_extended_managed_form(&xml)?;
+            (inherited, adopted_extended)
+        } else {
+            (None, false)
+        };
     let descriptor_adopted = crate::extension::build::form_descriptor_adopted(descriptor)?;
     let mut form_xml = form_xml;
     let imports = match warnings {
@@ -7570,80 +7583,58 @@ fn prepare_form_body_row(
             )?,
             _ => packed?.blob,
         };
-        return Ok(vec![PreparedMetadataBodyStage {
-            body_id,
-            path: form_path,
-            blob_sha256: hex_sha256(&blob),
-            blob,
-        }]);
+        return stage(form_path, blob);
     }
-    let mut admission_refusal = None;
-    let mut native = || -> Result<Option<_>> {
-        if form_xml.is_empty() || admission_refusal.is_some() {
-            return Ok(None);
+    let has_items = source_listing::exists(&form_item_assets_root);
+    // A complete context-free match needs neither a writer nor a second
+    // database read. Items and inherited bindings require their own proof.
+    if let Some(stored) = &base
+        && !has_items
+        && !preloaded(&form_path)
+        && inherited_form.is_none()
+        && !descriptor_adopted
+        && crate::mssql_dump::extract_form_body_xml_strict(stored, &BTreeMap::new())
+            .is_some_and(|xml| ibcmd_form_writer::overlay_form_xml_equal(xml.as_bytes(), &form_xml))
+    {
+        if let Some(module) = module_text.as_deref() {
+            return stage(
+                form_path,
+                ibcmd_form_writer::replace_form_module(stored, module)?.blob,
+            );
         }
-        match pack_from_source() {
-            Ok(packed) => Ok(Some(packed)),
-            Err(error) => {
-                if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
-                    eprintln!(
-                        "native form writer refused {}: {error:#}",
-                        form_path.display()
-                    );
-                }
-                if base.is_none()
-                    && ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml)
-                {
-                    let fallback = if descriptor_adopted || inherited_form.is_some() {
-                        Err(error)
-                    } else {
-                        ibcmd_form_writer::check_compact_form_fallback(&form_xml, error)
-                    };
-                    fallback.with_context(|| {
-                        format!("failed to compile 2.21 form {}", form_path.display())
-                    })?;
-                    return Ok(None);
-                }
-                if error
-                    .downcast_ref::<ibcmd_form_writer::StoredFormRootAdmissionError>()
-                    .is_some()
-                {
-                    // A known stored root cannot be rewritten by another
-                    // writer. The exact unchanged-row proof below may still
-                    // retain its original bytes.
-                    admission_refusal = Some(error);
-                }
-                Ok(None)
-            }
-        }
+        return stage(form_path, stored.clone());
+    }
+
+    let refusal = match pack_from_source() {
+        Ok(packed) => return stage(form_path, packed.blob),
+        Err(error) => error,
     };
-    let force_native =
-        std::env::var("IBCMD_RS_NATIVE_FORM_WRITER").map_or(true, |value| value != "never");
-    if force_native && let Some(packed) = native()? {
-        return Ok(vec![PreparedMetadataBodyStage {
-            body_id,
-            path: form_path,
-            blob: packed.blob,
-            blob_sha256: packed.output_sha256,
-        }]);
+    if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
+        eprintln!(
+            "native form writer refused {}: {refusal:#}",
+            form_path.display()
+        );
     }
-    if !form_xml.is_empty() && !source_listing::exists(&form_item_assets_root) {
-        if let Some(packed) = native()? {
-            return Ok(vec![PreparedMetadataBodyStage {
-                body_id,
-                path: form_path,
-                blob: packed.blob,
-                blob_sha256: packed.output_sha256,
-            }]);
+    let Some(stored) = base else {
+        let reason = format!("{refusal:#}");
+        if ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml) {
+            let fallback = if descriptor_adopted || inherited_form.is_some() {
+                Err(refusal)
+            } else {
+                ibcmd_form_writer::check_compact_form_fallback(&form_xml, refusal)
+            };
+            fallback
+                .with_context(|| format!("failed to compile 2.21 form {}", form_path.display()))?;
         }
-        let blockers = form_body_base_free_compilation_blockers(
-            &form_xml,
-            module_text.is_some(),
-            0,
-            source.is_some(),
-        )?;
-        // A stored body may have settings the source cannot express.
-        if blockers.is_empty() && base.is_none() {
+        if !has_items
+            && form_body_base_free_compilation_blockers(
+                &form_xml,
+                module_text.is_some(),
+                0,
+                source.is_some(),
+            )?
+            .is_empty()
+        {
             let packed = pack_form_body_blob_from_form_xml_base_free(
                 &form_xml,
                 module_text.as_deref(),
@@ -7651,122 +7642,66 @@ fn prepare_form_body_row(
             )
             .with_context(|| {
                 format!(
-                    "failed to compile base-free Form body {}",
+                    "failed to compile base-free Form body {}: {reason}",
                     form_path.display()
                 )
             })?;
-            return Ok(vec![PreparedMetadataBodyStage {
-                body_id,
-                path: form_path,
-                blob: packed.blob,
-                blob_sha256: packed.output_sha256,
-            }]);
+            return stage(form_path, packed.blob);
         }
+        if base_free(sql) {
+            bail!("{BASE_FREE_MISSING_ROW} {body_id}: the native form writer refuses it: {reason}");
+        }
+        bail!(
+            "Config row not found: {body_id}: the native form writer refuses {}: {reason}",
+            form_path.display()
+        );
+    };
+    let failure = || {
+        format!(
+            "cannot compile Form body {} ({body_id})",
+            form_path.display()
+        )
+    };
+    if refusal.is::<ibcmd_form_writer::StoredFormRootAdmissionError>() {
+        return Err(refusal).with_context(failure);
     }
 
-    // An empty infobase has no row to patch: the native writer is the only
-    // way left (a form with item assets reaches here without having tried
-    // it), and its refusal is the reason the row fails.
-    if base_free(sql) {
-        if let Some(packed) = native()? {
-            return Ok(vec![PreparedMetadataBodyStage {
-                body_id,
-                path: form_path,
-                blob: packed.blob,
-                blob_sha256: packed.output_sha256,
-            }]);
+    // A single-object import can lack a source tree even for an already
+    // resolved storage UUID. An empty, memory-only resolver supplies no
+    // invented names and cannot read unrelated files from disk.
+    let refusal = if source.is_none() && !has_items && !descriptor_adopted {
+        let empty = MetadataSourceContext::from_container(PathBuf::new(), Default::default());
+        let previous = crate::mssql_dump::unpack_form_body_module_text(&stored);
+        match ibcmd_form_writer::pack_native_form_body_blob_options(
+            &form_xml,
+            module_text.as_deref().or(previous.as_deref()),
+            Some(&empty),
+            Some(&native_items_root),
+            Some(&stored),
+            false,
+        ) {
+            Ok(packed) => return stage(form_path, packed.blob),
+            Err(error) => error,
         }
-        let refusal = if form_xml.is_empty() {
-            "the form has a module but no Form.xml".to_string()
-        } else {
-            match pack_from_source() {
-                Ok(_) => "the native writer accepted it on a second run".to_string(),
-                Err(error) => format!("{error:#}"),
-            }
-        };
-        bail!("{BASE_FREE_MISSING_ROW} {body_id}: the native form writer refuses it: {refusal}");
-    }
-    let reason = form_body_base_free_blocker_reason(&form_path, &module_path, descriptor)?;
-    let provenance = if source_listing::exists(&form_path) {
-        &form_path
     } else {
-        &module_path
+        refusal
     };
-    let required = classify_required_base(axes, &body_id, provenance, &reason, "Form body")?;
-    let base_body = fetch_config_blob(sql, database, required.as_str())?;
-    if !source_listing::exists(&form_item_assets_root) {
-        let native_form_matches = if form_xml.is_empty() {
-            true
-        } else {
-            crate::mssql_dump::extract_form_body_xml_strict(&base_body, &BTreeMap::new())
-                .is_some_and(|native_xml| native_xml == String::from_utf8_lossy(&form_xml))
-        };
-        let native_module_matches = match module_text.as_deref() {
-            Some(source_module) => {
-                crate::mssql_dump::unpack_form_body_module_text(&base_body).as_deref()
-                    == Some(source_module)
-            }
-            None => true,
-        };
-        if native_form_matches && native_module_matches {
-            return Ok(vec![PreparedMetadataBodyStage {
-                body_id,
-                path: if source_listing::exists(&form_path) {
-                    form_path
-                } else {
-                    module_path
-                },
-                blob: base_body.clone(),
-                blob_sha256: hex_sha256(&base_body),
-            }]);
-        }
-    }
-    if let Some(packed) = native()? {
-        return Ok(vec![PreparedMetadataBodyStage {
-            body_id,
-            path: form_path,
-            blob: packed.blob,
-            blob_sha256: packed.output_sha256,
-        }]);
-    }
-    if let Some(error) = admission_refusal {
-        return Err(error).with_context(|| {
-            format!(
-                "cannot safely patch stored Form body {}",
-                form_path.display()
-            )
-        });
+    if !ibcmd_form_writer::permits_stored_form_import_patch(&refusal) {
+        return Err(refusal).with_context(failure);
     }
     let packed = pack_form_body_blob_from_form_xml_with_source_and_assets(
-        &base_body,
+        &stored,
         &form_xml,
         module_text.as_deref(),
         source,
         Some(&form_item_assets_root),
     )
-    .with_context(|| {
-        // The patch of the target's layout is the last resort after the native
-        // writer; its own refusal (a binding to a removed attribute, ...) is
-        // the reason worth naming.
-        let refusal = match pack_from_source() {
-            Err(error) => format!("{error:#}"),
-            Ok(_) => "it accepts the form on a second run".to_string(),
-        };
-        format!(
-            "failed to pack Form body {}: the native form writer refuses the form ({refusal}) and the target's layout cannot be patched",
-            form_path.display()
-        )
-    })?;
-    Ok(vec![PreparedMetadataBodyStage {
-        body_id,
-        path: if source_listing::exists(&form_path) {
-            form_path
-        } else {
-            module_path
-        },
-        blob: packed.blob,
-        blob_sha256: packed.output_sha256,
-    }])
+    .with_context(|| format!("{}: {refusal:#}", failure()))?;
+    eprintln!(
+        "warning: {}: retained stored layout: {refusal:#}",
+        form_path.display()
+    );
+    stage(form_path, packed.blob)
 }
 
 fn prepare_role_rights_body_row(

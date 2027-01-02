@@ -191,51 +191,48 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
             id + 2
         ));
     }
-    let form = |name: &str, services: bool| {
-        let bar = if services {
-            r#"<AutoCommandBar name="Bar" id="-1"/>"#
-        } else {
-            ""
-        };
-        let children = if services {
-            format!(
-                r#"<ContextMenu name="Menu" id="2"/><AutoCommandBar name="Actions" id="3"/>
-            <ExtendedTooltip name="Tip" id="4"/>{additions}"#
-            )
-        } else {
-            String::new()
-        };
+    let role_form = |name: &str| {
         format!(
             r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
-            {bar}<ChildItems><Table name="Grid" id="1">
+            <AutoCommandBar name="Bar" id="-1"/><ChildItems><Table name="Grid" id="1">
             <UserVisible><xr:Common>true</xr:Common><xr:Value name="{name}">false</xr:Value></UserVisible>
-            {children}</Table></ChildItems></Form>"#
+            <ContextMenu name="Menu" id="2"/><AutoCommandBar name="Actions" id="3"/>
+            <ExtendedTooltip name="Tip" id="4"/>{additions}</Table></ChildItems></Form>"#
         )
     };
-    let xml = form(role, true);
-    let named = form("Role.Missing", true);
+    let xml = role_form(role);
+    let named = role_form("Role.Missing");
     fixture.write("CommonForms/Item/Ext/Form.xml", named.as_bytes());
+    let descriptor = br#"<MetaDataObject version="2.20"><CommonForm uuid="bbbbbbbb-0000-4000-8000-000000000001"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
+    let metadata = fixture.write("CommonForms/Item.xml", descriptor);
     let mut source = fixture.source();
     let pack = |xml: &str, context: Option<&dyn MetadataSource>| {
         ibcmd_form_writer::pack_native_form_body_blob_through(xml.as_bytes(), None, context, None)
     };
     let original = pack(&xml, None)?;
-    let patch = |xml: &str| {
-        pack_form_body_blob_from_form_xml_with_source_and_assets(
-            &original.blob,
-            xml.as_bytes(),
-            None,
-            Some(&source),
-            None,
-        )
+    let stage = |source: &MetadataSourceContext| -> Result<Vec<u8>> {
+        let properties = parse_simple_metadata_xml_properties(descriptor)?;
+        let key = format!("{}.0", properties.uuid);
+        offline_compile::with_test_rows(&fixture.0, [(key, original.blob.clone())].into(), |sql| {
+            let mut rows = prepare_form_body_row(
+                sql,
+                "offline",
+                &metadata,
+                descriptor,
+                &properties,
+                Some(source),
+                &mssql_compile_axes_from_metadata_xml(descriptor)?,
+                None,
+            )?;
+            Ok(rows.remove(0).blob)
+        })
     };
     assert!(pack(&named, Some(&source)).is_err());
-    let partial = form("Role.Missing", false);
-    assert_eq!(patch(&partial)?.blob, original.blob);
+    assert_eq!(stage(&source)?, original.blob);
     let changed = named.replace(">false<", ">true<");
-    let error = patch(&partial.replace(">false<", ">true<"))
-        .err()
-        .context("changed an unresolved role")?;
+    fixture.write("CommonForms/Item/Ext/Form.xml", changed.as_bytes());
+    source = fixture.source();
+    let error = stage(&source).unwrap_err();
     assert!(format!("{error:#}").contains("Role.Missing"));
     source.set_external_references(
         Default::default(),
@@ -250,6 +247,35 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
         role
     );
     assert_eq!(pack(&named, Some(&source))?.blob, original.blob);
-    assert_ne!(pack(&changed, Some(&source))?.blob, original.blob);
+    let resolved = stage(&source)?;
+    assert_ne!(resolved, original.blob);
+    assert_eq!(resolved, pack(&changed, Some(&source))?.blob);
     Ok(())
+}
+
+#[test]
+fn module_only_import_splices_the_active_row_without_repacking() -> Result<()> {
+    let fixture = Fixture::new();
+    let descriptor = br#"<MetaDataObject version="2.20"><CommonForm uuid="bbbbbbbb-0000-4000-8000-000000000001"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
+    let metadata = fixture.write("CommonForms/Item.xml", descriptor);
+    let module = b"// quotes: \"x\"\n";
+    fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
+    let original = crate::module_blob::deflate_raw(br#"{4, {50,0}, "old",0}"#)?;
+    let expected = ibcmd_form_writer::replace_form_module(&original, module)?;
+    let properties = parse_simple_metadata_xml_properties(descriptor)?;
+    let key = format!("{}.0", properties.uuid);
+    offline_compile::with_test_rows(&fixture.0, [(key, original)].into(), |sql| {
+        let rows = prepare_form_body_row(
+            sql,
+            "offline",
+            &metadata,
+            descriptor,
+            &properties,
+            None,
+            &mssql_compile_axes_from_metadata_xml(descriptor)?,
+            None,
+        )?;
+        assert_eq!(rows[0].blob, expected.blob);
+        Ok(())
+    })
 }

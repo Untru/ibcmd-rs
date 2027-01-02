@@ -4538,7 +4538,7 @@ impl RootPatchDefaults {
                 "cannot read stored Form root defaults"
             ));
         }
-        anyhow::bail!("cannot read stored Form root defaults")
+        anyhow::bail!(MissingStoredDefaults)
     }
 
     fn read_known_layout(layout: &str) -> Result<Option<Self>> {
@@ -10240,6 +10240,28 @@ impl std::fmt::Display for MissingFormService {
 
 fn missing_service(reason: &str) -> anyhow::Error {
     anyhow::Error::msg(MissingFormService(format!("{reason} is not measured")))
+}
+
+#[derive(Debug)]
+struct MissingStoredDefaults;
+
+impl std::fmt::Display for MissingStoredDefaults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot read stored Form root defaults")
+    }
+}
+
+/// Compatibility for incomplete import inputs only. The caller has already
+/// checked the envelope and handler slots. Never use this for CF/row edits
+/// or to override a destination admission error.
+pub fn permits_stored_form_import_patch(error: &anyhow::Error) -> bool {
+    !error.is::<StoredFormRootAdmissionError>()
+        && (error.is::<MissingFormService>()
+            || error.is::<MissingStoredDefaults>()
+            || error.is::<LegacyFormRoot>()
+            || error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound))
 }
 
 /// Only missing services on the original compact source permit a fallback attempt.

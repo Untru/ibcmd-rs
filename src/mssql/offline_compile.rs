@@ -858,7 +858,7 @@ use ibcmd_form_writer::adopted_form;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn form_patch_checks_stored_roots_and_reuses_unresolved_storage() -> anyhow::Result<()> {
+    fn stored_import_checks_roots_and_rebuilds_uuid_storage_without_a_tree() -> anyhow::Result<()> {
         let root = crate::test_scratch::TestScratch::new("form-root-patch");
         let metadata = root.join("CommonForms/Item.xml");
         let form = root.join("CommonForms/Item/Ext/Form.xml");
@@ -948,8 +948,8 @@ mod tests {
             );
         }
 
-        // The native writer needs a resolver even for a bare storage UUID.
-        // A range patch can retain that binding and change only ReadOnly.
+        // A bare storage UUID is a complete binding. Changing the UUID
+        // must change the stored reference even without a descriptor tree.
         let context = super::MetadataSourceContext::new(root.to_path_buf());
         let pack = |xml: &str| {
             crate::module_blob::pack_native_form_body_blob(
@@ -962,12 +962,47 @@ mod tests {
         let original = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21">
             <SettingsStorage>bbbbbbbb-0000-4000-8000-000000000002</SettingsStorage>
             <ReadOnly>false</ReadOnly><AutoCommandBar name="Bar" id="-1"/></Form>"#;
-        let edited = original.replace("false", "true");
+        let edited = original
+            .replace("false", "true")
+            .replace("bbbbbbbb-", "cccccccc-");
         let base = pack(original)?;
         let expected = pack(&edited)?;
         assert_ne!(base.blob, expected.blob);
         let updated = stage("2.21", base.blob, &edited)?;
         assert_eq!(updated, crate::module_blob::inflate_raw(&expected.blob)?);
+        let plain = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+            <AutoCommandBar name="Bar" id="-1"/></Form>"#;
+        let base = pack(plain)?;
+        let export =
+            crate::mssql_dump::extract_form_body_xml_strict(&base.blob, &Default::default())
+                .unwrap();
+        let before = crate::module_blob::inflate_raw(&base.blob)?;
+        assert_eq!(stage("2.20", base.blob.clone(), &export)?, before);
+        let unbound = plain.replace(
+            "</Form>",
+            r#"<ChildItems><Button name="Run" id="1">
+            <CommandName>Form.Command.Gone</CommandName><ExtendedTooltip name="Tip" id="2"/>
+            </Button></ChildItems></Form>"#,
+        );
+        let error = stage("2.20", base.blob.clone(), &unbound).unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("Form.Command.Gone"), "{reason}");
+        assert!(!reason.contains("cannot be patched"), "{reason}");
+
+        // A partial edit without services has no measured full writer.
+        let sparse = stage("2.20", base.blob, source)?;
+        let parsed = ibcmd_form_body::parse_form_body_plain(std::str::from_utf8(&sparse)?)?;
+        assert_eq!(parsed.module_text, "stored");
+        let sparse = crate::module_blob::deflate_raw(&sparse)?;
+        let exported =
+            crate::mssql_dump::extract_form_body_xml_strict(&sparse, &Default::default()).unwrap();
+        assert!(exported.contains("<ReadOnly>true</ReadOnly>"), "{exported}");
+        let module = form.with_extension("").join("Module.bsl");
+        std::fs::create_dir_all(module.parent().unwrap())?;
+        std::fs::write(&module, b"// new")?;
+        let modified = stage("2.20", sparse.clone(), &exported)?;
+        let expected = ibcmd_form_writer::replace_form_module(&sparse, b"// new")?;
+        assert_eq!(modified, crate::module_blob::inflate_raw(&expected.blob)?);
         Ok(())
     }
 
