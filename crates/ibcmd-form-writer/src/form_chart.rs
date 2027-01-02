@@ -98,7 +98,7 @@ pub(crate) fn encode_form_chart(
     settings_xml: &str,
     gantt: bool,
     xml_2_22: bool,
-    resolve: impl Fn(&str) -> Option<String>,
+    resolve: impl Fn(&str) -> Result<Option<String>>,
 ) -> Result<String> {
     use ibcmd_form_body::form_body::{
         render_form_chart_settings_value_with_refs, render_form_gantt_chart_settings_with_refs,
@@ -108,7 +108,7 @@ pub(crate) fn encode_form_chart(
     let mut encode = |node: &XmlNode| {
         if let Some(name) = leaf(node)?.trim().strip_prefix("style:") {
             let reference = format!("StyleItem.{name}");
-            if let Some(uuid) = resolve(&reference) {
+            if let Some(uuid) = resolve(&reference)? {
                 ensure!(
                     is_uuid(&uuid) && uuid != NIL_UUID,
                     "invalid UUID for {reference}"
@@ -2165,7 +2165,7 @@ mod tests {
     use super::platform_double;
 
     fn format_form_embedded_chart(xml: &str) -> anyhow::Result<String> {
-        super::encode_form_chart(xml, false, false, |_| None)
+        super::encode_form_chart(xml, false, false, |_| Ok(None))
     }
 
     fn format_form_embedded_gantt_chart(xml: &str) -> anyhow::Result<String> {
@@ -2173,7 +2173,7 @@ mod tests {
     }
 
     fn gantt_for_layout(xml: &str, xml_2_22: bool) -> anyhow::Result<String> {
-        super::encode_form_chart(xml, true, xml_2_22, |_| None)
+        super::encode_form_chart(xml, true, xml_2_22, |_| Ok(None))
     }
 
     // Model the separately stored 8.5 layout for the reader only.
@@ -2212,7 +2212,7 @@ mod tests {
                 xml
             };
             let value = super::encode_form_chart(&xml, gantt, xml_2_22, |name| {
-                (name == "StyleItem.Accent").then(|| uuid.to_owned())
+                Ok((name == "StyleItem.Accent").then(|| uuid.to_owned()))
             })
             .unwrap();
             assert!(value.contains("style:Accent"));

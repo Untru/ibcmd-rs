@@ -6027,8 +6027,8 @@ pub struct ConfigurationObject {
 pub trait ConfigurationObjects {
     fn object(&self, key: &str) -> Option<Arc<ConfigurationObject>>;
 
-    /// A declared owner is required for the walk. Probes for a common
-    /// attribute or an alternative register family are optional.
+    /// A required owner, with alternatives in lookup order. Probes for a
+    /// common attribute remain optional.
     fn owner(&self, keys: &[String]) -> Option<Arc<ConfigurationObject>> {
         keys.iter().find_map(|key| self.object(key))
     }
@@ -6668,16 +6668,15 @@ fn resolve_data_path_tokens<'a>(
                         context = DataPathContext::Dcs(data_path_dcs_members(name));
                     }
                     DataPathContext::Constants => {
-                        let object = configuration?.object(&format!("Constant.{name}"))?;
+                        let object = configuration?.owner(&[format!("Constant.{name}")])?;
                         emitted.push(format!("{{0,{}}}", object.uuid));
                         context = DataPathContext::Stop;
                     }
                     DataPathContext::Registers => {
-                        let source = configuration?;
-                        let (key, object) = DATA_PATH_REGISTER_FAMILIES
-                            .iter()
-                            .map(|family| format!("{family}.{name}"))
-                            .find_map(|key| source.object(&key).map(|object| (key, object)))?;
+                        let keys =
+                            DATA_PATH_REGISTER_FAMILIES.map(|family| format!("{family}.{name}"));
+                        let object = configuration?.owner(&keys)?;
+                        let key = format!("{}.{name}", object.class);
                         emitted.push(format!("{{0,{}}}", object.uuid));
                         context = DataPathContext::Meta {
                             keys: vec![key],

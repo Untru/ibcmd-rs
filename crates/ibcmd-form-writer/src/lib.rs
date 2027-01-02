@@ -2456,7 +2456,7 @@ impl NativeDataPaths<'_> {
 }
 
 // The native walk returns Option and also makes speculative lookups. Only
-// failure to read a required, unambiguous owner explains a missing binding.
+// failure of every alternative for a required owner explains a missing file.
 struct PathObjects<'a> {
     source: &'a dyn MetadataSource,
     error: std::cell::Cell<Option<anyhow::Error>>,
@@ -2468,16 +2468,20 @@ impl ConfigurationObjects for PathObjects<'_> {
     }
 
     fn owner(&self, keys: &[String]) -> Option<Arc<ConfigurationObject>> {
-        let [key] = keys else {
-            return keys.iter().find_map(|key| self.object(key));
-        };
-        match self.source.configuration_owner(key) {
-            Ok(object) => object,
-            Err(error) => {
-                self.error.set(Some(error));
-                None
+        let mut missing = None;
+        let mut invalid = None;
+        for key in keys {
+            match self.source.configuration_owner(key) {
+                Ok(Some(object)) => return Some(object),
+                Ok(None) => invalid = Some(anyhow!("unknown configuration owner {key}")),
+                Err(error) if input_not_found(&error) => {
+                    missing.get_or_insert(error);
+                }
+                Err(error) => invalid = Some(error),
             }
         }
+        self.error.set(invalid.or(missing));
+        None
     }
 }
 
@@ -8180,7 +8184,9 @@ fn native_embedded_chart(
         && (projected_from_xml_2_22
             || crate::form::load_8_5_1::is_xml_2_22_form(form_text.as_bytes()));
     crate::form_chart::encode_form_chart(&block[open..close], gantt, xml_2_22, |name| {
-        source?.resolve_style_item_uuid(name).ok()
+        source
+            .map(|source| source.resolve_style_item_uuid(name))
+            .transpose()
     })
 }
 
@@ -10310,12 +10316,14 @@ impl std::fmt::Display for MissingFormInput {
     }
 }
 
+fn input_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn classify_form_input(error: anyhow::Error) -> anyhow::Error {
-    if !error.is::<MissingFormInput>()
-        && error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-    {
+    if !error.is::<MissingFormInput>() && input_not_found(&error) {
         error.context(MissingFormInput)
     } else {
         error
@@ -17689,17 +17697,17 @@ fn native_command_interface_item(
     let group = match item.command_group.as_deref().map(str::trim) {
         None => "{0}".to_string(),
         Some(name) => {
-            let uuid = common_command_group_uuid(name)
-                .or_else(|| is_uuid_like_ascii(name.as_bytes()).then(|| name.to_string()))
-                .or_else(|| {
-                    let name = name.strip_prefix("CommandGroup.")?;
-                    source?
-                        .resolve_metadata_reference_uuid(&format!("CommandGroup.{name}"))
-                        .ok()
-                })
-                .ok_or_else(|| {
-                    anyhow!("a command interface item names the command group {name}, which the writer cannot place")
-                })?;
+            let uuid = if let Some(uuid) = common_command_group_uuid(name) {
+                uuid
+            } else if is_uuid_like_ascii(name.as_bytes()) {
+                name.to_string()
+            } else if let Some(source) = source.filter(|_| name.starts_with("CommandGroup.")) {
+                source.resolve_metadata_reference_uuid(name)?
+            } else {
+                return Err(anyhow!(
+                    "a command interface item names the command group {name}, which the writer cannot place"
+                ));
+            };
             format!("{{0,{uuid}}}")
         }
     };

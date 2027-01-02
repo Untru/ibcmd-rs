@@ -347,7 +347,7 @@ fn stage_field_with_warnings(
     })
 }
 
-const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 4] = [
+const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 9] = [
     (
         "2.20",
         "Object",
@@ -376,11 +376,75 @@ const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 4] = [
         "<Picture><xr:Ref>CommonPicture.Icon</xr:Ref><xr:LoadTransparent>true</xr:LoadTransparent></Picture>",
         "CommonPictures/Icon.xml",
     ),
+    (
+        "2.20",
+        "Object.Enabled",
+        "cfg:ConstantsSet",
+        "",
+        "Constants/Enabled.xml",
+    ),
+    (
+        "2.20",
+        "Object.RegisterRecords.Totals",
+        "cfg:DocumentObject.Entry",
+        "",
+        "AccountingRegisters/Totals.xml",
+    ),
+    (
+        "2.20",
+        "Object.Code",
+        "cfg:CatalogRef.Entry</v8:Type><v8:Type>cfg:CatalogRef.Other",
+        "",
+        "Catalogs/Entry.xml",
+    ),
+    (
+        "2.20",
+        "Object",
+        "d5p1:Chart",
+        "",
+        "StyleItems/ChartInk.xml",
+    ),
+    (
+        "2.20",
+        "Object",
+        "xs:string",
+        "",
+        "CommandGroups/Actions.xml",
+    ),
 ];
+
+fn field_request(
+    fixture: &Fixture,
+    version: &str,
+    path: &str,
+    ty: &str,
+    property: &str,
+    file: &str,
+) -> String {
+    let xml = field_form(version, path, ty, property);
+    match file {
+        "AccountingRegisters/Totals.xml" => {
+            fixture.write("Documents/Entry.xml", br#"<MetaDataObject><Document uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Entry</Name></Properties></Document></MetaDataObject>"#);
+            xml
+        }
+        "StyleItems/ChartInk.xml" => {
+            let settings = include_str!("../../tests/fixtures/native-evidence/8.3.27.2214/form-chart-series-count/native/zero-series-settings.xml")
+                .replace("<d4p1:ttlColor>#FFFFFF", "<d4p1:ttlColor>style:ChartInk");
+            xml.replace("<Form ", r#"<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:d5p1="http://v8.1c.ru/8.2/data/chart" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" "#)
+                .replace("</Attribute>", &format!("{settings}</Attribute>"))
+        }
+        "CommandGroups/Actions.xml" => {
+            fixture.write("CommonCommands/Run.xml", br#"<MetaDataObject><CommonCommand uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Run</Name></Properties></CommonCommand></MetaDataObject>"#);
+            xml.replace("</Form>", r#"<CommandInterface><NavigationPanel><Item><Command>CommonCommand.Run</Command>
+                <Type>Added</Type><CommandGroup>CommandGroup.Actions</CommandGroup></Item></NavigationPanel></CommandInterface></Form>"#)
+        }
+        _ => xml,
+    }
+}
 
 #[test]
 fn missing_field_inputs_still_allow_a_stored_form_edit() -> Result<()> {
-    for (version, path, ty, property, _) in FIELD_INPUTS {
+    for (version, path, ty, property, file) in FIELD_INPUTS {
         let fixture = Fixture::new();
         let descriptor = std::str::from_utf8(FIELD_DESCRIPTOR)?.replace("2.20", version);
         fixture.write("CommonForms/Item.xml", descriptor.as_bytes());
@@ -391,13 +455,29 @@ fn missing_field_inputs_still_allow_a_stored_form_edit() -> Result<()> {
             None,
             None,
         )?;
-        let request = field_form(version, path, ty, property);
+        let request = field_request(&fixture, version, path, ty, property, file);
         fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
         let module = b"\xef\xbb\xbf// edited";
         fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
         let held = fixture.source();
         for source in [Some(&held), None] {
+            // The previous readiness check propagated parse errors, then
+            // used the range edit despite any base-free blockers.
+            let _ = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+                request.as_bytes(),
+                true,
+                0,
+                source.is_some(),
+            )?;
+            let previous = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+                &stored.blob,
+                request.as_bytes(),
+                Some(module),
+                source.map(|source| source as &dyn MetadataSource),
+                None,
+            )?;
             let row = stage_field(&fixture, &stored.blob, source)?;
+            assert_eq!(row, previous.blob, "{file}");
             assert_eq!(
                 crate::mssql_dump::unpack_form_body_module_text(&row).as_deref(),
                 Some(module.as_slice())
@@ -411,7 +491,7 @@ fn missing_field_inputs_still_allow_a_stored_form_edit() -> Result<()> {
 fn missing_input_survives_the_writer_but_damage_and_unknown_members_do_not() -> Result<()> {
     for (version, path, ty, property, file) in FIELD_INPUTS {
         let fixture = Fixture::new();
-        let request = field_form(version, path, ty, property);
+        let request = field_request(&fixture, version, path, ty, property, file);
         let items = fixture.0.join("CommonForms/Item/Ext/Form/Items");
         let refusal = |request: &str| -> Result<anyhow::Error> {
             let source = fixture.source();
@@ -446,15 +526,21 @@ fn missing_input_survives_the_writer_but_damage_and_unknown_members_do_not() -> 
             !ibcmd_form_writer::permits_stored_form_import_patch(&damaged),
             "{damaged:#}"
         );
-        if ty.starts_with("cfg:") {
+        if path == "Object.Code" {
             fixture.write(file, br#"<MetaDataObject><Catalog uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Entry</Name></Properties></Catalog></MetaDataObject>"#);
             let request = request.replace("Object.Code", "Object.BadMember");
-            let unknown = refusal(&request)?;
-            assert!(format!("{unknown:#}").contains("Object.BadMember"));
-            assert!(
-                !ibcmd_form_writer::permits_stored_form_import_patch(&unknown),
-                "{unknown:#}"
+            let reversed = request.replace(
+                "cfg:CatalogRef.Entry</v8:Type><v8:Type>cfg:CatalogRef.Other",
+                "cfg:CatalogRef.Other</v8:Type><v8:Type>cfg:CatalogRef.Entry",
             );
+            for xml in [&request, &reversed] {
+                let unknown = refusal(xml)?;
+                assert!(format!("{unknown:#}").contains("Object.BadMember"));
+                assert!(
+                    !ibcmd_form_writer::permits_stored_form_import_patch(&unknown),
+                    "{unknown:#}"
+                );
+            }
         }
     }
     Ok(())
@@ -513,6 +599,12 @@ fn stored_list_without_style_names_warns_but_a_broken_reference_refuses() -> Res
             .is_some_and(|xml| xml.contains("style:Face"))
     );
     // The former import ended at this range edit.
+    let _ = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+        request.as_bytes(),
+        true,
+        0,
+        true,
+    )?;
     let previous = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
         &stored,
         request.as_bytes(),
