@@ -21,8 +21,8 @@
 //!   (and from its right port, 3, unless that is the false port), the case
 //!   row from a switch (`(port - 6) / 2`), 0 otherwise;
 //! - the addressing attributes of an activity are ordered by uuid;
-//! - an activity's record ends `{3,2,0}` in a business process and
-//!   `{3,16,1}` in a template (every activity of the corpora);
+//! - activities can end in `{3,2,0}` or `{3,16,1}`. A partial template
+//!   import must retain the spelling proved by the active row.
 //! - an inline picture (`<Abs>`) is the file beside the scheme, stored as
 //!   base64 in lines of 64 separated by CR CR LF.
 //!
@@ -108,6 +108,64 @@ pub fn graphical_schema_row(
         SchemeOwner::Template,
         context,
     )
+}
+
+/// Some native templates store the business-process activity suffix. XML
+/// omits it, so try both typed encoders against the entire previous record.
+/// Refuse a new activity without a witness or a mixed, unrepresented layout.
+pub fn partial_graphical_schema_row(
+    path: &Path,
+    context: &DescriptorContext,
+    stored: &[u8],
+    previous_xml: &[u8],
+    requested: &[u8],
+) -> Result<Brace> {
+    let old = parse_element_tree_raw_line_breaks(previous_xml)?;
+    let new = parse_element_tree_raw_line_breaks(requested)?;
+    let pictures = path.with_extension("").join("Items");
+    let render = |schema: &Element, owner| -> Result<Brace> {
+        let mut row = Flowchart::new(schema, context, owner, pictures.clone())?.to_brace()?;
+        flowchart_strings(&mut row);
+        Ok(row)
+    };
+    let activities = |schema: &Element| {
+        schema
+            .child("Items")
+            .into_iter()
+            .flat_map(|items| items.children_named("Activity"))
+            .map(|item| item.attr("uuid").map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let ids = activities(&old);
+    anyhow::ensure!(
+        ids == activities(&new) && ids.iter().all(Option::is_some),
+        "partial GraphicalSchema needs the stored activity identities"
+    );
+    let modern = stores_layout_8_5_1(context);
+    let owner = if ids.is_empty() {
+        SchemeOwner::Template
+    } else {
+        let active = super::brace::parse_row_strict(stored)?;
+        let mut matched = None;
+        for owner in [SchemeOwner::BusinessProcess, SchemeOwner::Template] {
+            let mut previous = render(&old, owner)?;
+            super::common::crlf_strings(&mut previous);
+            if modern && previous != active {
+                up_convert_primitives_8_5_1(&mut previous);
+            }
+            if previous == active {
+                matched = Some(owner);
+                break;
+            }
+        }
+        matched.context("cannot prove the stored GraphicalSchema activity layout")?
+    };
+    let mut row = render(&new, owner)?;
+    if modern {
+        up_convert_primitives_8_5_1(&mut row);
+    }
+    super::common::crlf_strings(&mut row);
+    Ok(row)
 }
 
 /// Who owns a scheme: the one thing that changes its records.
@@ -1044,6 +1102,35 @@ mod tests {
         assert!(ids.accepts(9));
         assert!(!ids.accepts(10));
         assert!(!ids.register(4));
+    }
+
+    #[test]
+    fn partial_template_preserves_the_retained_activity_suffix() -> Result<()> {
+        let context = DescriptorContext::with_files(Path::new("."), "2.20", &[])?;
+        let xml = DECORATION
+            .replace(
+                "<Decoration id=",
+                r#"<Activity uuid="2de9933e-0a07-4fa0-81f5-bb9224a80300" id="#,
+            )
+            .replace("</Decoration>", "</Activity>");
+        let prior = parse_element_tree_raw_line_breaks(xml.as_bytes())?;
+        let edit = xml.replace("<GridEnabled>true", "<GridEnabled>false");
+        let changed = parse_element_tree_raw_line_breaks(edit.as_bytes())?;
+        for owner in [SchemeOwner::BusinessProcess, SchemeOwner::Template] {
+            let old = Flowchart::new(&prior, &context, owner, PathBuf::new())?.to_brace()?;
+            let expected = Flowchart::new(&changed, &context, owner, PathBuf::new())?.to_brace()?;
+            assert_ne!(old, expected);
+            let stored = super::super::brace::serialize_row(&old);
+            let rebuilt = partial_graphical_schema_row(
+                Path::new("Template.xml"),
+                &context,
+                &stored,
+                xml.as_bytes(),
+                edit.as_bytes(),
+            )?;
+            assert_eq!(rebuilt, expected);
+        }
+        Ok(())
     }
 
     #[test]

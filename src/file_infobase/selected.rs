@@ -480,7 +480,13 @@ fn plan_members(
             if matches!(kind.as_str(), "Form" | "CommonForm") {
                 assets.form(&owner, &xml)?;
             } else if kind == "Template" {
-                assets.template(&owner, &xml, retained, platform, shape)?;
+                assets.template(
+                    &owner,
+                    &xml,
+                    before.as_ref().context("missing published export")?,
+                    platform,
+                    shape,
+                )?;
             }
             if kind == "Configuration" {
                 assets.configuration_modules(&owner, &xml, retained)?;

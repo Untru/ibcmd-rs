@@ -331,13 +331,16 @@ impl Assets<'_> {
         &mut self,
         owner: &StoredObject,
         xml: &[u8],
-        retained: &[u8],
+        files: &Files,
         platform: crate::platform::PlatformSpec,
         shape: StoredShape,
     ) -> Result<()> {
         use crate::compiler::bodies::template::{
             TemplateSource, compile_evidenced_template, compile_scalar_source_template,
         };
+        let retained = files
+            .get(&owner.path)
+            .context("missing retained template")?;
         let kind = template_kind(xml)?;
         let layout = template_layout(kind, platform, shape, self.source.version)?;
         let modern = layout >= crate::platform::FormLayout::V8_5_1;
@@ -417,7 +420,22 @@ impl Assets<'_> {
             }
             TemplateKind::GraphicalSchema => {
                 self.include_folder(&format!("{}/Ext/Template/Items/", owner.folder))?;
-                return self.model_body(owner, xml, &path);
+                let previous = files
+                    .get(&path)
+                    .with_context(|| format!("missing retained {path}"))?;
+                let stored = self
+                    .published
+                    .get(&key)
+                    .context("missing retained GraphicalSchema")?;
+                let context = self.descriptors()?;
+                let row = crate::metadata_model::bodies_flowchart::partial_graphical_schema_row(
+                    &self.source.held.canonical_root().join(&path),
+                    &context,
+                    &crate::module_blob::inflate_raw(stored)?,
+                    previous,
+                    &bytes,
+                )?;
+                crate::module_blob::deflate_raw(&crate::metadata_model::brace::serialize_row(&row))?
             }
             TemplateKind::AddIn => {
                 return Err(refuse(format!(
