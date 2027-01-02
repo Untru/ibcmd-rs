@@ -1340,6 +1340,20 @@ pub(crate) mod automatic {
                 &["Date", DELETION_MARK, "Number", "Posted", "Ref", "Type"]
             }
             "Enum" if plain_settings => &["Order", "Ref"],
+            "AccumulationRegister" if plain_settings => {
+                match scalar(&props, "RegisterType")?.as_str() {
+                    "Balance" => &[
+                        "Active",
+                        "LineNumber",
+                        "Period",
+                        "PointInTime",
+                        "Recorder",
+                        "RecordType",
+                    ],
+                    "Turnovers" => &["Active", "LineNumber", "Period", "PointInTime", "Recorder"],
+                    _ => return None,
+                }
+            }
             "BusinessProcess" if plain_settings => {
                 if scalar(&props, "NumberLength")?.parse::<u32>().ok()? == 0 {
                     return None;
@@ -1966,10 +1980,13 @@ pub(crate) mod available {
         } else {
             let (kind, name) = table.split_once('.')?;
             let supported = match kind {
-                CATALOG | DOCUMENT | schema::REGISTER | "DocumentJournal" | "BusinessProcess" => {
-                    true
-                }
-                "Task" | "AccumulationRegister" => manual,
+                CATALOG
+                | DOCUMENT
+                | schema::REGISTER
+                | "DocumentJournal"
+                | "BusinessProcess"
+                | "AccumulationRegister" => true,
+                "Task" => manual,
                 "ChartOfCharacteristicTypes" | "Enum" => !manual,
                 _ => false,
             };
@@ -1989,6 +2006,16 @@ pub(crate) mod available {
             return manual_map(&query, &table, xml, &decl, parameter, references);
         }
         let (kind, name) = table.split_once('.')?;
+        // PointInTime consumes a rank. The movement reader does not
+        // expose the corresponding secondary spelling for direct paths.
+        if kind == "AccumulationRegister"
+            && references.iter().any(|(_, path)| {
+                path.rest.eq_ignore_ascii_case("PointInTime")
+                    || path.rest.to_lowercase() == "моментвремени"
+            })
+        {
+            return None;
+        }
         let mut fields = table_fields_for_search(xml, kind, name, decl.calculated.is_empty())?;
         extend_common_fields(source, &table, &mut fields)?;
         let pairs = form_dynamic_list_std_attribute_pairs(kind)?;

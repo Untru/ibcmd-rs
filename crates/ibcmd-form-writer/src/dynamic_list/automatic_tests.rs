@@ -665,6 +665,43 @@ fn automatic_list_standards_depend_on_the_declared_table_kind() {
 }
 
 #[test]
+fn automatic_movement_search_counts_point_in_time_and_the_applicable_record_type() {
+    use super::automatic::table_fields_for_search;
+
+    let fields = |kind: &str, plain| {
+        let xml = format!(
+            "<MetaDataObject><AccumulationRegister><Properties><Name>Totals</Name>\
+             <RegisterType>{kind}</RegisterType></Properties><ChildObjects><Resource>\
+             <Properties><Name>Amount</Name></Properties></Resource></ChildObjects>\
+             </AccumulationRegister></MetaDataObject>"
+        );
+        table_fields_for_search(&xml, "AccumulationRegister", "Totals", plain)
+    };
+    let mut balance = fields("Balance", true).unwrap();
+    assert!(balance.contains("PointInTime"));
+    let paths = [
+        "Rows.Period",
+        "Rows.Active",
+        "Rows.Recorder",
+        "Rows.LineNumber",
+        "Rows.RecordType",
+        "Rows.Amount",
+    ]
+    .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+    let map = FieldMap::from_query_fields(balance.clone(), &paths).unwrap();
+    assert_eq!(
+        paths
+            .each_ref()
+            .map(|(_, path)| map.required_id(path).unwrap()),
+        ["4", "5", "9", "11", "14", "15"]
+    );
+    assert!(balance.remove("RecordType"));
+    assert_eq!(fields("Turnovers", true).unwrap(), balance);
+    assert!(fields("Balance", false).is_none());
+    assert!(fields("Unknown", true).is_none());
+}
+
+#[test]
 fn automatic_search_accounts_for_number_length_and_recorder_fields() {
     use super::automatic::table_fields_for_search;
 
