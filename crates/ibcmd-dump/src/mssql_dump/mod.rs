@@ -323,7 +323,7 @@ pub use moxel_entry::{
     try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy,
 };
 #[doc(hidden)]
-pub use source_assets::write_source_xml_file;
+pub use source_assets::{source_xml_file_bytes, write_source_xml_file};
 
 use timing::MssqlDumpTimingReportExt;
 pub use timing::{
