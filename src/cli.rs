@@ -660,7 +660,10 @@ pub struct CfOverlayArgs {
     pub command_interfaces: Vec<String>,
     /// Replace a complete managed Form.xml (UUID.0=FILE). Repeat for more forms.
     /// Omitted properties revert to import defaults. Omitted controls are removed.
-    /// The stored module is kept. Unchanged XML keeps the original row.
+    /// Unchanged XML keeps the original row. Change its module in a separate call.
+    /// Items come from the container. Files beside Form.xml are ignored.
+    /// An edit in an 8.5 container writes root 59 even for XML 2.20.
+    /// Check warnings for reset properties and handlers.
     #[arg(long = "form-xml", value_name = "KEY=FILE")]
     pub form_xml: Vec<String>,
 }

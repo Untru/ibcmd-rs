@@ -49,3 +49,18 @@ stored export diagnostics and embedded files before publication.
 - **GIVEN** stored hidden call types or duplicate bindings
 - **WHEN** a rebuild resets them
 - **THEN** the report identifies the affected event and owner
+
+#### Scenario: Literal line breaks
+- **GIVEN** a multiline text in a replacement
+- **WHEN** storage changes the text's line breaks
+- **THEN** read-back detects the difference and refuses publication
+
+#### Scenario: Independent adoption error
+- **GIVEN** an adopted form with an incompatible BaseForm dialect
+- **WHEN** the writer rejects it
+- **THEN** the report names the dialect error without claiming that main configuration declarations are missing
+
+#### Scenario: Unchanged report
+- **GIVEN** only unchanged Form.xml requests
+- **WHEN** overlay writes the output
+- **THEN** the report counts the requests and reports no changed rows or updated service entries
