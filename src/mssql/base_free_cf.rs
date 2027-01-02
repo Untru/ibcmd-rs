@@ -33,7 +33,12 @@ pub(crate) fn file_import_entries(
     stored: &BTreeMap<String, Vec<u8>>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
-    let stage = super::empty_stage::prepare_empty_stage(root, Some(version.as_str()))?;
+    let stage = if stored.is_empty() {
+        super::empty_stage::prepare_fresh_import(root, version.as_str())?
+    } else {
+        super::empty_stage::prepare_empty_stage(root, Some(version.as_str()))?
+    };
+    warnings.extend(stage.warnings().map(|issue| issue.message.clone()));
     for row in stage
         .rows()
         .filter(|row| row.source.ends_with("/Ext/Form.xml"))

@@ -101,6 +101,7 @@ pub(crate) struct EmptyStageObject {
 pub(crate) struct EmptyStageContext {
     pub extension: bool,
     patch: bool,
+    fresh_import: bool,
     /// Existing descriptors the override may compile separately or as
     /// part of a whole object. Incremental additions also use patch mode.
     pub(super) existing_descriptors: HashSet<PathBuf>,
@@ -197,6 +198,7 @@ impl EmptyStageContext {
         Ok(Self {
             extension: false,
             patch: true,
+            fresh_import: false,
             existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
@@ -267,6 +269,7 @@ impl EmptyStageContext {
         Ok(Self {
             extension,
             patch: !initial,
+            fresh_import: false,
             existing_descriptors: HashSet::new(),
             root: root.to_path_buf(),
             version,
@@ -559,10 +562,28 @@ fn multiple_form_handlers(xml: &[u8]) -> bool {
 /// writer input, including the dialect inherited from the descriptor.
 pub(super) struct BootstrapWarnings<'a> {
     pub root: &'a Path,
+    pub fresh_import: bool,
     pub issues: &'a mut Vec<crate::extension::build::BuildIssue>,
 }
 
 impl BootstrapWarnings<'_> {
+    pub(super) fn localized(&mut self, path: &Path, xml: &[u8]) -> Option<Vec<u8>> {
+        if !self.fresh_import {
+            return None;
+        }
+        let (normalized, count) = ibcmd_xml::import_synonyms::fresh::normalize(xml)?;
+        if count == 0 {
+            return Some(normalized);
+        }
+        let element = relative_of(self.root, path);
+        self.issues.push(crate::extension::build::BuildIssue {
+            code: "empty_localized_content",
+            message: format!("{element}: omitted {count} localized entries with empty content"),
+            element,
+        });
+        Some(normalized)
+    }
+
     pub(super) fn form(self, path: &Path, xml: &[u8], adopted: bool) {
         if !multiple_form_handlers(xml) {
             return;
@@ -621,6 +642,15 @@ pub(super) fn prepare_object(
             return object;
         }
     };
+    let mut losses = BootstrapWarnings {
+        root: &context.root,
+        fresh_import: context.fresh_import,
+        issues: &mut object.warnings,
+    };
+    let xml = losses
+        .localized(path, &xml)
+        .map(crate::module_blob::SourceBytes::Owned)
+        .unwrap_or(xml);
     let properties = match parse_simple_metadata_xml_properties(&xml) {
         Ok(properties) => properties,
         Err(error) => {
@@ -747,10 +777,13 @@ pub(super) fn prepare_object(
                     &properties,
                     source,
                     &axes,
-                    collect_warnings.then_some(super::FormWarnings::Bootstrap(BootstrapWarnings {
-                        root: &context.root,
-                        issues: &mut object.warnings,
-                    })),
+                    (collect_warnings || context.fresh_import).then_some(
+                        super::FormWarnings::Bootstrap(BootstrapWarnings {
+                            root: &context.root,
+                            fresh_import: context.fresh_import && properties.kind == "CommonForm",
+                            issues: &mut object.warnings,
+                        }),
+                    ),
                 )
             });
             stage_timing::record(started, family.label(), &kind, &relative);
@@ -947,7 +980,25 @@ pub(crate) fn prepare_empty_stage_with_source_origin(
         base,
         overrides,
         reference_cfe,
-        edt_stage,
+        if edt_stage { Origin::Edt } else { Origin::Xml },
+        None,
+    )
+}
+
+enum Origin {
+    Xml,
+    Edt,
+    FreshImport,
+}
+
+pub(super) fn prepare_fresh_import(root: &Path, version: &str) -> Result<EmptyStage> {
+    prepare_stage(
+        root,
+        Some(version),
+        None,
+        None,
+        None,
+        Origin::FreshImport,
         None,
     )
 }
@@ -963,9 +1014,52 @@ pub(super) fn prepare_cf_bootstrap(
         None,
         None,
         None,
-        false,
+        Origin::FreshImport,
         Some(templates),
     )
+}
+
+// Native 8.3.27.2214 can copy one chart's section synonym to every chart.
+// Identical inputs gave different results (docs/evidence/empty-lang.md).
+// Report one conflicting pair in descriptor order. Never pick a winner.
+fn warn_chart_synonyms(context: &EmptyStageContext, objects: &mut [EmptyStageObject]) {
+    use crate::metadata_model::xml::MetadataXml;
+
+    if !context.fresh_import || context.version != "2.20" {
+        return;
+    }
+    let mut charts = objects
+        .iter_mut()
+        .filter(|object| object.kind == ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_KIND)
+        .filter_map(|object| {
+            let source = context.descriptors.source.read_source(&object.xml).ok()?;
+            let normalized = ibcmd_xml::import_synonyms::fresh::normalize(&source);
+            let xml = normalized
+                .as_ref()
+                .map_or(&*source, |(bytes, _)| bytes.as_slice());
+            let document = MetadataXml::parse(xml).ok()?;
+            let section = document
+                .object()
+                .ok()?
+                .path(&["Properties", "StandardTabularSections"])?
+                .children_named("StandardTabularSection")
+                .find(|s| s.attr("name") == Some("ExtDimensionTypes"))?;
+            Some((object, section.child("Synonym")?.localized()))
+        });
+    let Some((first, synonym)) = charts.next() else {
+        return;
+    };
+    if let Some((other, _)) = charts.find(|(_, value)| *value != synonym) {
+        other.warnings.push(crate::extension::build::BuildIssue {
+            code: "chart_section_synonym_conflict",
+            element: other.relative.clone(),
+            message: format!(
+                "{} and {} have different ExtDimensionTypes synonyms. Native 8.3.27.2214 \
+                 can copy one synonym to all charts. Each chart kept its own value.",
+                first.relative, other.relative
+            ),
+        });
+    }
 }
 
 fn prepare_stage(
@@ -974,7 +1068,7 @@ fn prepare_stage(
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
     reference_cfe: Option<std::sync::Arc<crate::extension::reference_cfe::ReferenceCfe>>,
-    edt_stage: bool,
+    origin: Origin,
     bootstrap_templates: Option<&BTreeMap<PathBuf, ibcmd_xml::source_tree::BootstrapTemplate>>,
 ) -> Result<EmptyStage> {
     stage_timing::reset_from_env();
@@ -1000,7 +1094,8 @@ fn prepare_stage(
     let setup = stage_timing::start();
     let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
     context.reference_cfe = reference_cfe;
-    if edt_stage {
+    context.fresh_import = matches!(origin, Origin::FreshImport) && !context.extension;
+    if matches!(origin, Origin::Edt) {
         context.descriptors.source.enable_edt_form_projection();
     }
     let mut projected_forms = crate::extension::inherited_form_body::ProjectedForms::new();
@@ -1032,7 +1127,7 @@ fn prepare_stage(
     let started = std::time::Instant::now();
     // One task per source XML, each mostly waiting for its files: the
     // file-bound pool, heaviest first.
-    let objects = map_heaviest_first(root, &paths, |path| {
+    let mut objects = map_heaviest_first(root, &paths, |path| {
         prepare_object(
             &context,
             path,
@@ -1041,6 +1136,7 @@ fn prepare_stage(
             bootstrap_templates.is_some() || context.extension,
         )
     })?;
+    warn_chart_synonyms(&context, &mut objects);
     if stage_timing::enabled() {
         eprintln!(
             "{}",

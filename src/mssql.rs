@@ -7477,8 +7477,12 @@ fn prepare_form_body_row(
         (None, false)
     };
     let descriptor_adopted = crate::extension::build::form_descriptor_adopted(descriptor)?;
+    let mut form_xml = form_xml;
     let imports = match warnings {
-        Some(FormWarnings::Bootstrap(warnings)) => {
+        Some(FormWarnings::Bootstrap(mut warnings)) => {
+            if let Some(xml) = warnings.localized(&form_path, &form_xml) {
+                form_xml = std::borrow::Cow::Owned(xml);
+            }
             warnings.form(&form_path, &form_xml, descriptor_adopted);
             None
         }
@@ -12749,6 +12753,7 @@ mod tests {
                 Some(super::FormWarnings::Bootstrap(
                     super::empty_stage::BootstrapWarnings {
                         root: &root,
+                        fresh_import: false,
                         issues: &mut issues,
                     },
                 )),

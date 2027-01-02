@@ -635,6 +635,7 @@ fn plan_target(
         None
     };
     let mut warnings = Vec::new();
+    let fresh_import = base_free && published.is_empty();
     let mut entries = if base_free {
         crate::mssql::base_free_cf::file_import_entries(
             source_root,
@@ -686,7 +687,9 @@ fn plan_target(
                 .collect::<Vec<_>>();
             let mut verified = crate::mssql::verify_staged_state(
                 &crate::mssql::GuardRequest {
-                    kind: if base_free {
+                    kind: if fresh_import {
+                        crate::mssql::StageKind::FreshImport
+                    } else if base_free {
                         crate::mssql::StageKind::BaseFree
                     } else {
                         crate::mssql::StageKind::Patch
