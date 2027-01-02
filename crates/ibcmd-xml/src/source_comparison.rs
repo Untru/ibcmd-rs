@@ -123,12 +123,23 @@ enum Order {
 
 impl Order {
     fn by_name(self, parent: &XmlElement, structural: bool) -> bool {
-        matches!(self, Self::StoredForm)
-            && !ibcmd_form_schema::is_form_collection(parent.name().local())
-            && parent.children().iter().all(|node| {
-                matches!(node, XmlNode::Element(_))
-                    || (structural && matches!(node, XmlNode::Text(_)))
-            })
+        let tag = parent.name().local();
+        if !matches!(self, Self::StoredForm)
+            || !structural
+            || ibcmd_form_schema::is_form_collection(tag)
+        {
+            return false;
+        }
+        // Repeated properties on a form or control are ambiguous. Sorting
+        // would hide a duplicate moving across a different property. Keep
+        // stable per-name indices for unclassified XML as before.
+        let properties = tag == "Form" || ibcmd_form_schema::is_property_container(tag);
+        let mut seen = BTreeSet::new();
+        parent.children().iter().all(|node| match node {
+            XmlNode::Element(child) => !properties || seen.insert(child.name().local()),
+            XmlNode::Text(_) => true,
+            _ => false,
+        })
     }
 }
 

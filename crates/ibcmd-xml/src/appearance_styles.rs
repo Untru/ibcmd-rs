@@ -1,5 +1,6 @@
 //! Resolve conditional appearance QNames before detaching either settings
 //! subtree. Only the typed value spans may change in the native transcription.
+use std::fmt::Write;
 use std::ops::Range;
 
 use crate::edits::{XmlEditError, borrowed_span};
@@ -106,9 +107,6 @@ fn read(form: &str, mut comparison: Option<&mut Comparison>) -> ReadResult<Vec<R
             Event::Eof => break,
             _ => continue,
         };
-        if let Some(compare) = &mut comparison {
-            compare.element += 1;
-        }
         let (ResolveResult::Bound(uri), local) = reader.resolve_element(node.name()) else {
             continue;
         };
@@ -167,9 +165,9 @@ fn read(form: &str, mut comparison: Option<&mut Comparison>) -> ReadResult<Vec<R
         };
         let namespace = std::str::from_utf8(uri.as_ref())?;
         if let Some(compare) = &mut comparison
-            && canonical_color_prefix(namespace).is_some()
+            && let Some(kind) = canonical_color_prefix(namespace)
         {
-            compare.record(form, raw, namespace, name)?;
+            compare.record(form, raw, kind, name)?;
         }
         if namespace != STYLE_COLOR_NAMESPACE && prefix != "style" {
             continue;
@@ -200,15 +198,10 @@ fn read(form: &str, mut comparison: Option<&mut Comparison>) -> ReadResult<Vec<R
     Ok(references)
 }
 
-/// Compare typed values separately from their XML positions. A string like
-/// "style:Caption" must not keep an otherwise unused namespace declaration
-/// alive in the structural comparison, but its exact text still matters.
+/// Keep typed values on their elements when properties move. A string
+/// like "style:Caption" must not keep an unused namespace binding alive.
 #[derive(Default)]
 struct Comparison {
-    // Bind each value to its element even if unrelated input contains
-    // the exact placeholder text. Empty and paired tags count equally.
-    element: usize,
-    values: Vec<(usize, String, String)>,
     xml: String,
     cursor: usize,
 }
@@ -217,18 +210,22 @@ impl Comparison {
     fn record(&mut self, form: &str, raw: &str, kind: &str, value: &str) -> ReadResult<()> {
         let span = borrowed_span(form.as_bytes(), raw.as_bytes())?;
         self.xml.push_str(&form[self.cursor..span.start]);
-        self.xml.push_str("{value}");
-        self.values
-            .push((self.element, kind.to_owned(), value.to_owned()));
+        // Braces cannot be a QName prefix. Hex keeps decoded text exact
+        // through XML parsing, including quotes, colons and explicit CR.
+        write!(self.xml, "{{{kind}}}:")?;
+        for byte in value.bytes() {
+            write!(self.xml, "{byte:02x}")?;
+        }
         self.cursor = span.end;
         Ok(())
     }
 
     fn parse(bytes: &[u8]) -> Option<Self> {
-        let form = std::str::from_utf8(bytes).ok()?;
+        let bytes = crate::form_comparison_xml(bytes);
+        let form = std::str::from_utf8(&bytes).ok()?;
         let mut comparison = Self::default();
         read(form, Some(&mut comparison)).ok()?;
-        if comparison.values.is_empty() {
+        if comparison.cursor == 0 {
             return None;
         }
         comparison.xml.push_str(&form[comparison.cursor..]);
@@ -240,12 +237,7 @@ pub fn equivalent(left: &[u8], right: &[u8]) -> bool {
     let (Some(left), Some(right)) = (Comparison::parse(left), Comparison::parse(right)) else {
         return false;
     };
-    left.values == right.values
-        && (crate::equal_ignoring_source_formatting(left.xml.as_bytes(), right.xml.as_bytes())
-            || crate::source_defaults::partial_form_title_order_equal(
-                left.xml.as_bytes(),
-                right.xml.as_bytes(),
-            ))
+    crate::stored_form_equal(left.xml.as_bytes(), right.xml.as_bytes())
 }
 
 /// The raw section can carry a namespace declaration on its opening tag.
@@ -326,6 +318,33 @@ mod tests {
             "{value}</c:value><c:value t:type=\"ui:Color\">p:Accent",
         );
         assert!(!equivalent(two.as_bytes(), moved.as_bytes()));
+    }
+
+    #[test]
+    fn reordered_form_properties_keep_typed_values_on_their_own_elements() {
+        let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"
+            xmlns:c="http://v8.1c.ru/8.1/data-composition-system/core"
+            xmlns:s="http://v8.1c.ru/8.1/data-composition-system/settings"
+            xmlns:t="http://www.w3.org/2001/XMLSchema-instance"
+            xmlns:ui="http://v8.1c.ru/8.1/data/ui"
+            xmlns:xs="http://www.w3.org/2001/XMLSchema"
+            xmlns:p="http://v8.1c.ru/8.1/data/ui/style">
+            <AutoTitle>false</AutoTitle><Attributes><ConditionalAppearance>
+            <s:filter><s:left t:type="xs:string">A</s:left><s:right t:type="xs:string">B</s:right></s:filter>
+            <c:value t:type="ui:Color">p:Accent</c:value>
+            </ConditionalAppearance></Attributes></Form>"#;
+        let native = form
+            .replace("xmlns:p=", "xmlns:style=")
+            .replace("p:Accent", "style:Accent");
+        let moved = native
+            .replace("<AutoTitle>false</AutoTitle>", "")
+            .replace("</Form>", "<AutoTitle>false</AutoTitle></Form>");
+        assert!(equivalent(form.as_bytes(), moved.as_bytes()));
+        let swapped = native
+            .replace("s:left", "s:temp")
+            .replace("s:right", "s:left")
+            .replace("s:temp", "s:right");
+        assert!(!equivalent(form.as_bytes(), swapped.as_bytes()));
     }
 
     #[test]

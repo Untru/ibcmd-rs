@@ -947,22 +947,26 @@ impl FileSink for TreeComparer {
             // The indexed comparison below is for diagnostics. It can erase
             // scalar whitespace or collapse elements in different namespaces.
             if self.partial_inputs.is_some() {
-                let matches = strict_import_content_equal(&relative, bytes, source, &mut warning);
-                // General import can project duplicate handlers with a warning.
-                // A partial edit must carry every requested handler.
+                let form = relative.ends_with("/Ext/Form.xml");
+                let matches = if form {
+                    stored_form_import_equal(&relative, bytes, source, &mut warning)
+                } else {
+                    strict_import_content_equal(&relative, bytes, source, &mut warning)
+                };
+                // Partial edits must carry every requested handler.
                 if let Some(loss) = warning.take() {
                     return Some(Difference::Changed { leaves: vec![loss] });
                 }
                 if matches
+                    || (form && ibcmd_xml::appearance_styles::equivalent(source, bytes))
                     || partial_help_doctype_matches(&relative, bytes, source)
-                    || (relative.ends_with("/Ext/Form.xml")
-                        && (ibcmd_xml::source_defaults::partial_form_title_order_equal(
-                            source, bytes,
-                        ) || ibcmd_xml::appearance_styles::equivalent(source, bytes)))
                     || (relative.ends_with("/Ext/Template.xml")
                         && ibcmd_xml::dcs_template_source_equivalent(source, bytes))
                 {
                     return None;
+                }
+                if form {
+                    return Some(stored_form_difference(&relative, bytes, source));
                 }
                 return Some(Difference::Changed {
                     leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
@@ -1033,27 +1037,8 @@ impl FileSink for TreeComparer {
             if let Comparison::Patch { stored, .. } = &self.comparison
                 && stored.contains_key(&relative)
             {
-                // Use the same list and property rules before and after native rewrites.
-                if ibcmd_xml::stored_form_equal(bytes, source)
-                    || import_xml_matches(
-                        &relative,
-                        bytes,
-                        source,
-                        &mut warning,
-                        ibcmd_xml::stored_form_equal,
-                    )
-                {
-                    return None;
-                }
-                return Some(Difference::Changed {
-                    leaves: stored_form_details(
-                        &relative,
-                        bytes,
-                        source,
-                        None,
-                        ibcmd_xml::stored_form_differences,
-                    ),
-                });
+                return (!stored_form_import_equal(&relative, bytes, source, &mut warning))
+                    .then(|| stored_form_difference(&relative, bytes, source));
             }
             // The patch comparison may omit an empty-language section synonym.
             // A fresh chart must retain it when the translation has content.
@@ -1288,6 +1273,36 @@ fn projected_form_matches_with(
     }
     *warning = handler_warning(relative, &projection.dropped);
     true
+}
+
+// Stored SQL edits and partial file rebuilds use the same property and
+// collection order before and after projecting native handler slots.
+fn stored_form_import_equal(
+    relative: &str,
+    state: &[u8],
+    source: &[u8],
+    warning: &mut Option<String>,
+) -> bool {
+    ibcmd_xml::stored_form_equal(state, source)
+        || import_xml_matches(
+            relative,
+            state,
+            source,
+            warning,
+            ibcmd_xml::stored_form_equal,
+        )
+}
+
+fn stored_form_difference(relative: &str, state: &[u8], source: &[u8]) -> Difference {
+    Difference::Changed {
+        leaves: stored_form_details(
+            relative,
+            state,
+            source,
+            None,
+            ibcmd_xml::stored_form_differences,
+        ),
+    }
 }
 
 pub(crate) fn stored_form_details(
@@ -2271,6 +2286,56 @@ mod tests {
         };
         produce(&target, path, back.as_bytes());
         target.finish()
+    }
+
+    #[test]
+    fn partial_and_stored_forms_share_property_order_before_and_after_rewrites() -> Result<()> {
+        const PATH: &str = "CommonForms/Item/Ext/Form.xml";
+        fn partial(source: &str, back: &str) -> Result<Compared> {
+            let (_root, mut target) = comparer(&[(PATH, source.as_bytes())], &[]);
+            target.partial_inputs = Some(HashSet::from([PATH.to_owned()]));
+            produce(&target, PATH, back.as_bytes());
+            target.finish()
+        }
+        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><ChildItems><Button name="Run" id="1"><Title> Run </Title><Enabled>true</Enabled></Button><InputField name="Cell" id="2"/></ChildItems></Form>"#;
+        let back = source.replace(
+            "<Title> Run </Title><Enabled>true</Enabled>",
+            "<Enabled>true</Enabled><Title> Run </Title>",
+        );
+        let automatic = source.replace("<Title>", "<BackColor>auto</BackColor><Title>");
+        let duplicate = |xml: &str| xml.replace("</Title>", "</Title><Title> Run </Title>");
+        let field = r#"<InputField name="Cell" id="2"/>"#;
+        let moved = back
+            .replace(field, "")
+            .replace("<ChildItems>", &format!("<ChildItems>{field}"));
+        for compare in [compare_stored_form, partial] {
+            assert!(compare(source, &back)?.differences.is_empty());
+            assert!(compare(&automatic, &back)?.differences.is_empty());
+            for changed in [
+                moved.clone(),
+                duplicate(&back),
+                back.replace(" Run ", "Run"),
+                back.replace("<Enabled>true</Enabled>", ""),
+            ] {
+                assert_eq!(compare(source, &changed)?.differences.len(), 1);
+            }
+            let refused = compare(&duplicate(source), &duplicate(&back))?;
+            assert_eq!(refused.differences.len(), 1);
+        }
+        let events =
+            "<Events><Event name='OnOpen'>Old</Event><Event name='OnOpen'>Open</Event></Events>";
+        let input = source.replace("</Form>", &format!("{events}</Form>"));
+        let output = back.replace(
+            "</Form>",
+            "<Events><Event name='OnOpen'>Open</Event></Events></Form>",
+        );
+        let stored = compare_stored_form(&input, &output)?;
+        assert!(stored.differences.is_empty());
+        assert!(stored.warnings.join("\n").contains("Old"));
+        let refused = partial(&input, &output)?;
+        assert!(matches!(&refused.differences[0].difference,
+            Difference::Changed { leaves } if leaves.iter().any(|leaf| leaf.contains("Old"))));
+        Ok(())
     }
 
     #[test]

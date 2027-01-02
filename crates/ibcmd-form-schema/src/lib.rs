@@ -158,7 +158,9 @@ pub use ibcmd_format_schema::form::{
     FormRootV85TrailerSchema, FormTableHierarchyPanelLocationSchema,
     FormTableMarkRequiredCompleteSchema, is_form_child_item_xml_tag,
 };
-pub use ibcmd_format_schema::form_v85_rules::{TableCommandBar, is_form_collection};
+pub use ibcmd_format_schema::form_v85_rules::{
+    TableCommandBar, is_form_collection, is_property_container,
+};
 pub use ibcmd_format_schema::form_xml_order::child_order_2_21;
 
 /// Fresh attribute titles with measured UTF-16 escapes.
