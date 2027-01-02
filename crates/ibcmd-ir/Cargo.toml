@@ -9,6 +9,7 @@ description = "Canonical semantic IR and schema-driven single-pass codecs (CF br
 [dependencies]
 anyhow = "1.0"
 ibcmd-1c-vocab = { path = "../ibcmd-1c-vocab" }
+ibcmd-form-schema = { path = "../ibcmd-form-schema" }
 ibcmd-format-schema = { path = "../ibcmd-format-schema" }
 ibcmd-restructure = { path = "../ibcmd-restructure" }
 ibcmd-schema = { path = "../ibcmd-schema" }

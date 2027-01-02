@@ -989,6 +989,7 @@ dependencies = [
  "flate2",
  "ibcmd-1c-vocab",
  "ibcmd-core",
+ "ibcmd-form-schema",
  "ibcmd-format-schema",
  "ibcmd-restructure",
  "ibcmd-schema",

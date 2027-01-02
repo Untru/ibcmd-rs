@@ -12,6 +12,7 @@ pub mod brace_codec;
 pub mod command_storage;
 pub mod db_object_codec;
 pub mod edt_codec;
+pub mod form_ir_codec;
 pub mod form_xml_codec;
 pub mod ir;
 pub mod list_storage;
