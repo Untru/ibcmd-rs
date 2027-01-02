@@ -170,3 +170,46 @@ fn fresh_color_survives_while_a_patch_keeps_the_older_layout() -> anyhow::Result
     );
     Ok(())
 }
+
+#[test]
+fn fresh_root_keeps_the_declared_extension_mode_separate() -> anyhow::Result<()> {
+    use ibcmd_format_schema::configuration as cfg;
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, compile_fresh_descriptor, compile_patch_descriptor,
+        root::ConfigurationShape,
+    };
+    use ibcmd_restructure::brace::{Brace, parse_row_strict};
+    use std::sync::Arc;
+
+    let root = Path::new("virtual-split-compatibility");
+    let path = root.join("Configuration.xml");
+    let main = cfg::property_slot(cfg::F_COMPATIBILITY_MODE).unwrap();
+    let extension = cfg::property_slot(cfg::F_CONFIG_EXT_COMPAT_MODE).unwrap();
+    for (version, mode, expected) in [
+        ("2.21", "Version8_5_1", "80501"),
+        ("2.22", "Version8_5_1", "80501"),
+        ("2.22", "Version8_5_4", "80504"),
+        ("2.22", "Version8_3_27", "80327"),
+    ] {
+        let xml = format!(
+            r#"<MetaDataObject version="{version}">
+            <Configuration uuid="10000000-0000-4000-8000-000000000099">
+            <Properties><Name>Test</Name>
+            <ConfigurationExtensionCompatibilityMode>{mode}</ConfigurationExtensionCompatibilityMode>
+            <CompatibilityMode>Version8_3_27</CompatibilityMode>
+            </Properties><ChildObjects/></Configuration></MetaDataObject>"#
+        );
+        let files = [(path.clone(), Arc::new(xml.as_bytes().to_vec()))];
+        let context =
+            DescriptorContext::with_closed_files(root, version, &files, ConfigurationShape::V76)?;
+        let fresh = compile_fresh_descriptor("Configuration", &path, xml.as_bytes(), &context)?;
+        let patch = compile_patch_descriptor("Configuration", &path, xml.as_bytes(), &context)?;
+        for (bytes, value) in [(fresh, expected), (patch, "80327")] {
+            let row = parse_row_strict(&bytes)?;
+            let field = |slot| row.at(&[3, 1, 1, slot]).and_then(Brace::as_atom);
+            assert_eq!(field(main), Some("80327"));
+            assert_eq!(field(extension), Some(value), "{version} {mode}");
+        }
+    }
+    Ok(())
+}
