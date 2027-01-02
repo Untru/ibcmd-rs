@@ -23,7 +23,7 @@
 //!   help and its four forms, an edit of the unlisted object module
 //!   included). Without `--partial` the bodies of such an object that the
 //!   directory lacks are removed (listed in `deleted`).
-//! - a listed file the directory lacks is skipped with `--partial` (nothing
+//! - a listed body the directory lacks is skipped with `--partial` (nothing
 //!   staged for it); without, its row is removed.
 //! - a listed body file stages its row and re-saves the owner's descriptor,
 //!   whether `--partial` is given or not, in a sparse directory too.
@@ -553,7 +553,7 @@ fn select_with(
     root: &Path,
     files: &[String],
     native: Option<bool>,
-    file_eds: bool,
+    file_database: bool,
 ) -> Result<FilesSelection, FilesRefused> {
     if files.is_empty() {
         return Err(failed(
@@ -583,9 +583,16 @@ fn select_with(
         };
         let path = root.join(&relative);
         if !path.exists() {
-            // The platform skips it under `--partial` and removes its row
-            // without (8.5.1.1529).
+            // File bases skip missing body files, but explicitly naming an
+            // absent descriptor fails even if the containing folder exists.
             if native == Some(true) {
+                if file_database
+                    && (is_owner_xml(&relative) || file_eds_table_root(&relative).is_some())
+                {
+                    return Err(failed(format!(
+                        "selected metadata file {relative} was not found"
+                    )));
+                }
                 skipped.push(relative);
                 continue;
             }
@@ -629,9 +636,11 @@ fn select_with(
         {
             continue;
         }
-        let selected_eds = file_eds && file_eds_table_root(&relative).is_some();
+        let selected_eds = file_database && file_eds_table_root(&relative).is_some();
         owners.push(if selected_eds {
             relative.clone()
+        } else if file_database && native == Some(true) && !relative.contains('/') {
+            return Err(failed(format!("file {relative} has no metadata owner")));
         } else {
             owner_of(root, &relative)?
         });
@@ -1017,6 +1026,19 @@ mod tests {
             select_native(&tree.0, &list(&["Catalogs/X/Ext/ObjectModule.bsl"]), false).unwrap();
         assert_eq!(body.files(), ["Catalogs/X/Ext/ObjectModule.bsl"]);
         assert!(body.loaded.is_empty());
+    }
+
+    #[test]
+    fn partial_file_import_skips_missing_bodies_but_requires_listed_descriptors() {
+        let tree = Scratch::new("missing-descriptor", &["Catalogs/X.xml", "unknown.txt"]);
+        let missing = "Catalogs/X/Ext/ManagerModule.bsl";
+        let selection = select_native_file(&tree.0, &list(&[missing]), true).unwrap();
+        assert_eq!(selection.skipped(), [missing]);
+        for path in ["Catalogs/Y.xml", "unknown.txt"] {
+            let error = select_native_file(&tree.0, &list(&[missing, path]), true).unwrap_err();
+            assert!(!error.unsupported);
+            assert!(error.message.contains(path));
+        }
     }
 
     #[test]
