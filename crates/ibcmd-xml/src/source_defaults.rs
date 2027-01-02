@@ -365,7 +365,14 @@ fn namespace(e: &XmlElement) -> Option<&str> {
         _ => None,
     })
 }
-fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
+enum Comparison {
+    Metadata,
+    FormEdit,
+    FormReadback,
+}
+
+fn compare(expected: &[u8], actual: &[u8], mode: Comparison) -> bool {
+    let body = !matches!(mode, Comparison::Metadata);
     let (Ok(expected), Ok(actual)) = (
         XmlReader::from_slice(expected),
         XmlReader::from_slice(actual),
@@ -388,7 +395,10 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
         && elements(root)
             .next()
             .is_some_and(|e| e.name().raw() == "Form");
-    let projected = project_table_bars(root);
+    let projected = match mode {
+        Comparison::FormReadback => project_table_bars(root),
+        _ => None,
+    };
     let root = projected.as_ref().unwrap_or(root);
     let completed = normalized(
         root,
@@ -408,7 +418,13 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
 /// Full form-body input equivalence after completing only measured omitted
 /// Designer values. Explicit non-defaults and every unknown property remain.
 pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
-    compare(expected, actual, true)
+    compare(expected, actual, Comparison::FormReadback)
+}
+
+/// Compare a stored export to an edit before import. A newly explicit table
+/// property must trigger a rebuild even when import would supply that value.
+pub fn form_edit_equal(stored: &[u8], edited: &[u8]) -> bool {
+    compare(stored, edited, Comparison::FormEdit)
 }
 
 #[cfg(test)]
@@ -559,7 +575,7 @@ fn adopted_form_with_snapshot_admits_only_default_before_call_types() {
 /// Metadata descriptor equivalence; the 2.21 Form compatibility mode is the
 /// only completed property. Opaque XML resources never use this comparison.
 pub fn metadata_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
-    compare(expected, actual, false)
+    compare(expected, actual, Comparison::Metadata)
 }
 
 /// Compare a form after completing the measured anonymous table and label

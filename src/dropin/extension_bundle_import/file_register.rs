@@ -75,7 +75,7 @@ pub(super) fn compile(
 
 impl Update {
     pub(super) fn verify_export(&self, expected: &Path, actual: &Path) -> Result<()> {
-        let diff = crate::mssql_extension_tree_load::diff_trees_normalized(expected, actual)?;
+        let diff = crate::mssql_extension_tree_load::diff_exported_tree(expected, actual)?;
         ensure!(
             diff.added.is_empty()
                 && diff.removed.is_empty()
