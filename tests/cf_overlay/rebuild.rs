@@ -286,6 +286,64 @@ fn rewrite_rows(input: &Path, output: &Path, rewrite: impl Fn(&str, &[u8]) -> Op
 }
 
 #[test]
+fn edited_form_reports_opaque_available_types_reset() {
+    let dir = common::Scratch::new("overlay-opaque");
+    let src = dir.join("src");
+    let fresh = dir.join("fresh.cf");
+    let base = dir.join("stored.cf");
+    let platform = "8.3.27";
+    tree(&src, "2.20", "Version8_3_27");
+    bootstrap(&src, &fresh, platform);
+    rewrite_form(&fresh, &base, |bytes| {
+        let text = std::str::from_utf8(bytes).unwrap();
+        let slot = ibcmd_form_schema::FormInputFieldExtendedOptionSlot::AvailableTypes.index();
+        let offsets = text
+            .match_indices("{36,")
+            .filter_map(|(start, _)| {
+                let fields = ibcmd_1c_text::split_1c_braced_fields(text, start)?;
+                let value = fields.get(slot)?.trim();
+                (value == r#"{"Pattern"}"#)
+                    .then(|| value.as_ptr() as usize - text.as_ptr() as usize)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(offsets.len(), 1);
+        let (prefix, tail) = text.split_at(offsets[0]);
+        format!(
+            "{prefix}{}",
+            tail.replacen(r#"{"Pattern"}"#, r#"{"Pattern",{"?"}}"#, 1)
+        )
+        .into_bytes()
+    });
+    let tree_out = dir.join("export");
+    export(&base, &tree_out, platform);
+    let xml = fs::read_to_string(tree_out.join(FORM)).unwrap();
+    assert!(!xml.contains("AvailableTypes"));
+    fs::write(src.join(FORM), xml.replace("BeforeTitle", "AfterTitle")).unwrap();
+    let output = overlay(
+        &base,
+        &dir.join("edited.cf"),
+        &src.join(FORM),
+        KEY,
+        platform,
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    success(output);
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| {
+                let text = warning.as_str().unwrap();
+                [KEY, "reset", "InputField", "id=1 ", "AvailableTypes"]
+                    .iter()
+                    .all(|token| text.contains(*token))
+            }),
+        "{report}"
+    );
+}
+
+#[test]
 fn complete_edits_match_bootstrap_and_export() {
     let dir = common::Scratch::new("overlay-rebuild");
     let src = dir.join("src");

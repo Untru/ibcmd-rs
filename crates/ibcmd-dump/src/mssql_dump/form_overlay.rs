@@ -160,34 +160,60 @@ impl Evidence {
         Ok(())
     }
 
-    fn check_diagnostics(&self, stored: &Self, xml: &[u8]) -> Result<()> {
-        if self.diagnostics.is_empty() && self.base_diagnostics.is_empty() {
-            return Ok(());
+    fn check_diagnostics(&self, stored: &Self, xml: &[u8]) -> Result<Vec<String>> {
+        let mut warnings = Vec::new();
+        if self.diagnostics.is_empty()
+            && self.base_diagnostics.is_empty()
+            && stored.diagnostics.is_empty()
+            && stored.base_diagnostics.is_empty()
+        {
+            return Ok(warnings);
         }
         let document = XmlReader::from_slice(xml)?;
-        let mut tags = BTreeSet::new();
-        let mut pending = vec![document.root()];
-        while let Some(element) = pending.pop() {
-            tags.insert(element.name().local());
-            pending.extend(children(element));
+        let mut pending = vec![(document.root(), false)];
+        let mut properties = BTreeSet::new();
+        while let Some((element, base)) = pending.pop() {
+            let tag = element.name().local();
+            let base = base || tag == ibcmd_form_schema::FORM_BASE_ELEMENT;
+            // Chart attribute diagnostics identify the attribute by name.
+            let key = if tag == "Attribute" { "name" } else { "id" };
+            for child in children(element) {
+                if let Some(id) = attribute(element, key) {
+                    properties.insert((base, tag, id, child.name().local()));
+                }
+                pending.push((child, base));
+            }
         }
-        for (owner, current, previous) in [
-            ("Form", &self.diagnostics, &stored.diagnostics),
-            ("BaseForm", &self.base_diagnostics, &stored.base_diagnostics),
+        for (base, current, previous) in [
+            (false, &self.diagnostics, &stored.diagnostics),
+            (true, &self.base_diagnostics, &stored.base_diagnostics),
         ] {
+            let owner = if base { "BaseForm" } else { "Form" };
             let mut remaining = previous.iter().collect::<Vec<_>>();
-            for diagnostic in current {
-                let found = remaining.iter().position(|&old| old == diagnostic);
-                if tags.contains(diagnostic.property) || found.is_none() {
+            for diagnostic in previous {
+                if properties.contains(&(
+                    base,
+                    diagnostic.form_item_tag,
+                    diagnostic.form_item_id.as_str(),
+                    diagnostic.property,
+                )) {
                     let reason = diagnostic_names(std::slice::from_ref(diagnostic));
                     bail!("{owner}: {reason}");
                 }
-                if let Some(index) = found {
-                    remaining.swap_remove(index);
-                }
+            }
+            for diagnostic in current {
+                let Some(index) = remaining.iter().position(|&old| old == diagnostic) else {
+                    let reason = diagnostic_names(std::slice::from_ref(diagnostic));
+                    bail!("{owner}: {reason}");
+                };
+                remaining.swap_remove(index);
+            }
+            for diagnostic in remaining {
+                let reason = diagnostic_names(std::slice::from_ref(diagnostic));
+                warnings.push(format!("{owner}: reset {reason}"));
             }
         }
-        Ok(())
+        Ok(warnings)
     }
 }
 
@@ -573,7 +599,13 @@ impl Batch<'_> {
                         return Ok(original.as_ref().clone());
                     }
                     let (path, rebuilt) = render(context, name, blob, &self.files, false)?;
-                    rebuilt.check_diagnostics(&stored, xml)?;
+                    let reset = |reason: String| format!("{name}: {reason}");
+                    warnings.extend(
+                        rebuilt
+                            .check_diagnostics(&stored, xml)?
+                            .into_iter()
+                            .map(reset),
+                    );
                     rebuilt.check_items(&requested, &stored)?;
                     self.files.check_files(&path, &requested, &rebuilt)?;
                     let actual = self.files.xml(&path)?;
@@ -597,8 +629,12 @@ impl Batch<'_> {
                         };
                         let (old, baseline) = modern(self.entry(name)?.packed_payload())?;
                         let (new, after) = modern(blob)?;
-                        baseline.check_diagnostics(&baseline, xml)?;
-                        after.check_diagnostics(&baseline, xml)?;
+                        warnings.extend(
+                            after
+                                .check_diagnostics(&baseline, xml)?
+                                .into_iter()
+                                .map(reset),
+                        );
                         warnings.extend(reset_warnings(name, &old, &original, &new)?);
                     }
                     Ok(actual)
@@ -1003,15 +1039,33 @@ mod tests {
         let mut stored = Evidence::default();
         stored.base_diagnostics.push(omitted.clone());
         let plain = b"<Form><BaseForm/></Form>";
-        stored.check_diagnostics(&stored, plain)?;
+        assert!(stored.check_diagnostics(&stored, plain)?.is_empty());
+        let other = br#"<Form><InputField id="17"><AvailableTypes/></InputField>
+            <BaseForm><InputField id="17"/><InputField id="18"><AvailableTypes/></InputField>
+            <Button id="17"><AvailableTypes/></Button></BaseForm></Form>"#;
+        assert!(stored.check_diagnostics(&stored, other)?.is_empty());
+        let clean = Evidence::default();
+        let warnings = clean.check_diagnostics(&stored, other)?;
+        assert_eq!(warnings.len(), 1);
+        for token in [
+            "BaseForm",
+            "reset",
+            omitted.code,
+            "InputField",
+            "17",
+            "AvailableTypes",
+        ] {
+            assert!(warnings[0].contains(token), "{warnings:?}");
+        }
         let requested = br#"<Form><BaseForm><InputField id="17"><AvailableTypes/></InputField></BaseForm></Form>"#;
-        let error = stored.check_diagnostics(&stored, requested).unwrap_err();
+        let error = clean.check_diagnostics(&stored, requested).unwrap_err();
         assert!(error.to_string().contains("BaseForm"));
         assert!(error.to_string().contains("AvailableTypes"));
         assert!(error.to_string().contains("17"));
 
         let mut rebuilt = Evidence::default();
         rebuilt.diagnostics.push(omitted);
+        assert!(clean.check_diagnostics(&rebuilt, plain)?[0].starts_with("Form: reset"));
         let error = rebuilt.check_diagnostics(&stored, plain).unwrap_err();
         assert!(error.to_string().contains("available_types.opaque_omitted"));
         Ok(())
