@@ -461,6 +461,81 @@ fn missing_input_survives_the_writer_but_damage_and_unknown_members_do_not() -> 
 }
 
 #[test]
+fn stored_list_without_style_names_warns_but_a_broken_reference_refuses() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let original = field_form("2.20", "Object", "xs:string", "")
+        .replace(
+            "</Attributes>",
+            r#"<Attribute name="Rows" id="2"><Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+        <Settings xsi:type="DynamicList">
+        <ManualQuery>false</ManualQuery><DynamicDataRead>true</DynamicDataRead>
+        </Settings></Attribute></Attributes>"#,
+        )
+        .replace(
+            "<Form ",
+            r#"<Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#,
+        );
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        None,
+        None,
+        None,
+    )?;
+    let plain = String::from_utf8(crate::module_blob::inflate_raw(&stored.blob)?)?;
+    let appearance = plain.find("\"Appearance\"").context("list appearance")?;
+    let start = appearance + plain[appearance..].find("{#base64:").context("token")?;
+    let end = start + plain[start..].find('}').context("token end")? + 1;
+    let row = |id: &str| {
+        let document = format!(
+            r#"<ConditionalAppearance xmlns="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><item><appearance><item xmlns="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xsi:type="dcsset:SettingsParameterValue"><parameter>Шрифт</parameter><value xmlns:u="http://v8.1c.ru/8.1/data/ui" xsi:type="u:Font" ref="0:{id}" kind="StyleItem"/></item></appearance></item></ConditionalAppearance>"#
+        );
+        let mut text = plain.clone();
+        text.replace_range(
+            start..end,
+            &ibcmd_1c_text::asset_base64_token(document.as_bytes()),
+        );
+        crate::module_blob::deflate_raw(text.as_bytes())
+    };
+    let request = original.replace(
+        "<ContextMenu",
+        r#"<UserVisible><xr:Common>true</xr:Common><xr:Value name="Role.Missing">false</xr:Value></UserVisible><ContextMenu"#,
+    );
+    fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+    let module = b"// edited";
+    fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
+    let source = fixture.source();
+    let id = "aaaaaaaa-0000-4000-8000-000000000001";
+    let stored = row(id)?;
+    let names = [(id.to_owned(), "StyleItem.Face".to_owned())].into();
+    assert!(
+        crate::mssql_dump::extract_form_body_xml_strict(&stored, &names)
+            .is_some_and(|xml| xml.contains("style:Face"))
+    );
+    // The former import ended at this range edit.
+    let previous = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+        &stored,
+        request.as_bytes(),
+        Some(module),
+        Some(&source),
+        None,
+    )?;
+    let forms = FormImports::new(&fixture.0);
+    let staged = stage_field_with_warnings(&fixture, &stored, Some(&source), Some(&forms))?;
+    assert_eq!(staged, previous.blob);
+    assert_eq!(
+        crate::module_blob::parse_form_body_blob(&staged)?.module_text,
+        "// edited"
+    );
+    let warning = forms.warnings_for(|_| true).join("\n");
+    for expected in ["Missing.xml", "could not compare", id] {
+        assert!(warning.contains(expected), "{warning}");
+    }
+    assert!(stage_field(&fixture, &row("broken")?, Some(&source)).is_err());
+    Ok(())
+}
+
+#[test]
 fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Result<()> {
     let fixture = Fixture::new();
     fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);

@@ -1123,6 +1123,18 @@ pub fn transliterate_form_list_settings_child_document(
     object_refs: &BTreeMap<String, String>,
     indent: &str,
 ) -> Option<FormListSettingsChildTransliteration> {
+    render_list_child(bytes, kind, object_refs, indent, None)
+}
+
+/// Only the diagnostic pass can keep a well-formed unresolved reference
+/// in place so the rest of the document can still fail validation.
+pub(super) fn render_list_child(
+    bytes: &[u8],
+    kind: FormListSettingsChildKind,
+    object_refs: &BTreeMap<String, String>,
+    indent: &str,
+    missing: Option<&mut Option<String>>,
+) -> Option<FormListSettingsChildTransliteration> {
     if bytes.len() > MAX_FORM_LIST_SETTINGS_CHILD_STORAGE_BYTES {
         return None;
     }
@@ -1132,6 +1144,7 @@ pub fn transliterate_form_list_settings_child_document(
         object_refs,
         DataCompositionDocumentMode::FormListSettingsChild,
     );
+    writer.missing = missing;
     writer.write_document(document, DataCompositionDocumentMode::FormListSettingsChild)?;
     let fragment = writer.output.trim_start_matches(['\r', '\n', '\t', ' ']);
     // The writer renames the root from the mode alone; this pins that the
@@ -1786,6 +1799,7 @@ struct DcsWrittenStart {
 }
 
 struct DataCompositionXmlWriter<'a> {
+    missing: Option<&'a mut Option<String>>,
     output: String,
     skip_depth: usize,
     element_stack: Vec<DcsElementFrame>,
@@ -1823,7 +1837,18 @@ impl<'a> DataCompositionXmlWriter<'a> {
             object_refs,
             mode,
             declaring_depth: 0,
+            missing: None,
         }
+    }
+
+    fn unnamed_reference(&mut self, value: &str, kind: &str) -> Option<String> {
+        let missing = self.missing.as_deref_mut()?;
+        let uuid = serialized_data_composition_color_ref_uuid(value)?;
+        if self.object_refs.contains_key(&uuid) {
+            return None;
+        }
+        missing.get_or_insert_with(|| format!("{kind} {uuid}"));
+        Some(value.to_owned())
     }
 
     fn write_document(&mut self, document: &str, mode: DataCompositionDocumentMode) -> Option<()> {
@@ -2253,7 +2278,8 @@ impl<'a> DataCompositionXmlWriter<'a> {
                         let uuid = value.trim().strip_prefix("0:")?;
                         let name = standard_picture_name(uuid)?.strip_prefix("StdPicture.")?;
                         Some(format!("v8ui:{name}"))
-                    })?
+                    })
+                    .or_else(|| self.unnamed_reference(&value, "CommonPicture"))?
             } else if attr_name == "ref"
                 && matches!(
                     *mode,
@@ -2276,10 +2302,16 @@ impl<'a> DataCompositionXmlWriter<'a> {
                 // resolves to no style item is refused rather than passed
                 // through, since the raw form is not a spelling the platform
                 // ever writes.
-                format!(
-                    "style:{}",
-                    data_composition_style_item_name(&value, self.object_refs)?
-                )
+                if let Some(name) = data_composition_style_item_name(&value, self.object_refs) {
+                    format!("style:{name}")
+                } else if namespace == Some(DCS_CORE_NS)
+                    && local == b"value"
+                    && data_composition_xsi_type_is(reader, event, DATA_UI_NS, b"Font")?
+                {
+                    self.unnamed_reference(&value, "StyleItem")?
+                } else {
+                    return None;
+                }
             } else {
                 value
             };

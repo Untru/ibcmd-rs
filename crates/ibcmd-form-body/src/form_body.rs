@@ -671,6 +671,7 @@ pub struct FormExtensionExport {
 /// Immutable dependencies supplied by the source-asset caller for one form.
 /// Form-local indexes deliberately remain inside the parser.
 pub struct FormParseContext<'a> {
+    diagnose_missing_names: bool,
     stored_header_revision: Option<MdHeaderRevision>,
     inherited_bindings: Option<&'a InheritedFormBindingRecords>,
     inherited_binding_types: Option<&'a BTreeMap<String, String>>,
@@ -809,6 +810,7 @@ impl<'a> FormParseContext<'a> {
         extension_export: Option<FormExtensionExport>,
     ) -> Self {
         Self {
+            diagnose_missing_names: false,
             stored_header_revision: None,
             inherited_bindings: None,
             inherited_binding_types: None,
@@ -834,6 +836,13 @@ impl<'a> FormParseContext<'a> {
             trace_sink: None,
             extension_export,
         }
+    }
+
+    /// A diagnostic readback still rejects unnamed references, after
+    /// checking that they are the only reason the form cannot be emitted.
+    pub fn diagnose_missing_names(mut self) -> Self {
+        self.diagnose_missing_names = true;
+        self
     }
 
     pub fn with_stored_header_revision(mut self, revision: Option<MdHeaderRevision>) -> Self {
@@ -1074,20 +1083,26 @@ pub fn extract_form_body_xml_for_dialect<E>(
     finish: impl FnOnce(String) -> Result<String, E>,
 ) -> Result<Option<DetailedFormBodyExtraction>, E> {
     let mut checks = measurement_checks::Checks::default();
+    let mut missing = None;
     let extraction = extract_form_body_xml_from_body_detailed_single(
         body,
         context,
         adoption,
         timings,
         &mut checks,
+        &mut missing,
     );
     let Some(DetailedFormBodyExtraction::Emitted { xml, diagnostics }) = extraction else {
         return Ok(extraction);
     };
     let xml = finish(xml)?;
-    Ok(Some(match checks.verify(&xml) {
-        Ok(()) => DetailedFormBodyExtraction::Emitted { xml, diagnostics },
-        Err(error) => DetailedFormBodyExtraction::Rejected { diagnostics, error },
+    Ok(Some(match (checks.verify(&xml), missing) {
+        (Err(error), _) => DetailedFormBodyExtraction::Rejected { diagnostics, error },
+        (Ok(()), Some(reference)) => DetailedFormBodyExtraction::Rejected {
+            diagnostics,
+            error: FormSchemaWriteError::MissingListReference { reference },
+        },
+        (Ok(()), None) => DetailedFormBodyExtraction::Emitted { xml, diagnostics },
     }))
 }
 
@@ -1097,6 +1112,7 @@ fn extract_form_body_xml_from_body_detailed_single(
     adoption: Option<&super::form_extension::FormAdoption>,
     mut timings: Option<&mut MssqlDumpTimingReport>,
     checks: &mut measurement_checks::Checks,
+    missing: &mut Option<String>,
 ) -> Option<DetailedFormBodyExtraction> {
     // Every reader below splits the values it meets, each once per value that
     // encloses them; the body's nesting is read once for all of them instead.
@@ -1131,6 +1147,27 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.extension_export.is_some(),
         xml_2_22,
     );
+    if context.diagnose_missing_names {
+        for attribute in &mut attributes {
+            let Some(settings) = &mut attribute.settings else {
+                continue;
+            };
+            let appearance = &mut settings.list_settings.conditional_appearance;
+            if let Some(FormListSettingsConditionalAppearance::OpaqueStorage { bytes, .. }) =
+                appearance
+                && let Some(FormListSettingsChildTransliteration::Fragment(xml)) =
+                    crate::dcs::render_list_child(
+                        bytes,
+                        FormListSettingsChildKind::ConditionalAppearance,
+                        context.object_refs,
+                        FORM_LIST_SETTINGS_CHILD_INDENT,
+                        Some(missing),
+                    )
+            {
+                *appearance = Some(FormListSettingsConditionalAppearance::Transliterated(xml));
+            }
+        }
+    }
     let own_attribute_count = attributes.len();
     let mut has_inherited_main_attribute = false;
     if let Some(inherited) = context.inherited_bindings {
@@ -3194,6 +3231,9 @@ pub enum FormSchemaWriteError {
     },
     OpaqueDcsFilter {
         reason: &'static str,
+    },
+    MissingListReference {
+        reference: String,
     },
     OpaqueDcsConditionalAppearance {
         reason: &'static str,

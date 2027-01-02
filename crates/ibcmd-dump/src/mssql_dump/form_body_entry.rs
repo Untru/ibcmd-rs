@@ -38,57 +38,72 @@ pub fn extract_form_body_xml_strict(
     extract_form_body_xml_with_profile(bytes, object_refs, true)
 }
 
+#[doc(hidden)]
+pub enum ImportFormReadback {
+    Xml(Vec<u8>),
+    MissingName(String),
+}
+
 /// Read a stored compatibility edit without a configuration export. A
 /// modern request needs the appended 8.5 properties as well as the layout.
 #[doc(hidden)]
-pub fn extract_import_form_xml(bytes: &[u8], xml_2_21: bool) -> Result<Vec<u8>> {
+pub fn extract_import_form_xml(bytes: &[u8], xml_2_21: bool) -> Result<ImportFormReadback> {
     use ibcmd_form_body::form_body::{
-        DetailedFormBodyExtraction, extract_form_body_xml_for_dialect,
+        DetailedFormBodyExtraction, FormSchemaWriteError, extract_form_body_xml_for_dialect,
     };
     use ibcmd_form_body::layout_8_5_1::{down_convert_form_body_8_5_1, is_form_body_8_5_1};
 
     let refs = BTreeMap::new();
-    if !xml_2_21 {
-        return extract_form_body_xml_strict(bytes, &refs)
-            .map(String::into_bytes)
-            .context("cannot export stored Form.xml");
-    }
     let version = InfobaseConfigSourceVersion::V2_21;
     let body = ibcmd_compiler::compiler::bodies::form::decode_compatible_managed_form(bytes)?;
-    let xml = if is_form_body_8_5_1(body.parsed()) {
-        let (layout, facts) = down_convert_form_body_8_5_1(body.parsed())?;
-        let result = extract_form_body_xml_for_dialect(
-            &layout,
-            &FormParseContext::new(
-                &refs,
-                &BTreeSet::new(),
-                &DcsTypeIndex::new(),
-                &refs,
-                &Arc::new(BTreeMap::new()),
-                &BTreeMap::new(),
-                &Arc::new(InformationRegisterMasterDimensionIndex::new()),
-                None,
-                active_form_extension_export(),
-            ),
+    let converted = is_form_body_8_5_1(body.parsed())
+        .then(|| down_convert_form_body_8_5_1(body.parsed()))
+        .transpose()?;
+    let layout = converted
+        .as_ref()
+        .map_or(body.parsed(), |(layout, _)| layout);
+    let result = extract_form_body_xml_for_dialect(
+        layout,
+        &FormParseContext::new(
+            &refs,
+            &BTreeSet::new(),
+            &DcsTypeIndex::new(),
+            &refs,
+            &Arc::new(BTreeMap::new()),
+            &BTreeMap::new(),
+            &Arc::new(InformationRegisterMasterDimensionIndex::new()),
             None,
-            None,
-            |xml| {
-                super::form::apply_form_facts_8_5_1_for_export(
-                    xml, &facts, &refs, None, version, None,
-                )
-                .map(|(xml, _)| xml)
-            },
-        )?;
-        let Some(DetailedFormBodyExtraction::Emitted { xml, .. }) = result else {
-            anyhow::bail!("cannot export stored 8.5 Form.xml");
-        };
-        xml
-    } else {
-        let xml = extract_form_body_xml_from_body(body.parsed(), &refs, &refs)
-            .context("cannot export stored Form.xml")?;
-        super::form::upgrade_legacy_form(&xml, version)?
-    };
-    Ok(super::source_assets::source_xml_file_bytes(xml, version))
+            active_form_extension_export(),
+        )
+        .diagnose_missing_names(),
+        None,
+        None,
+        |xml| match &converted {
+            _ if !xml_2_21 => Ok(xml),
+            Some((_, facts)) => super::form::apply_form_facts_8_5_1_for_export(
+                xml, facts, &refs, None, version, None,
+            )
+            .map(|(xml, _)| xml),
+            None => super::form::upgrade_legacy_form(&xml, version),
+        },
+    )?;
+    match result {
+        Some(DetailedFormBodyExtraction::Emitted { xml, .. }) => {
+            Ok(ImportFormReadback::Xml(if xml_2_21 {
+                super::source_assets::source_xml_file_bytes(xml, version)
+            } else {
+                xml.into_bytes()
+            }))
+        }
+        Some(DetailedFormBodyExtraction::Rejected {
+            error: FormSchemaWriteError::MissingListReference { reference },
+            ..
+        }) => Ok(ImportFormReadback::MissingName(reference)),
+        Some(DetailedFormBodyExtraction::Rejected { error, .. }) => {
+            anyhow::bail!("cannot export stored Form.xml: {error:?}")
+        }
+        _ => anyhow::bail!("cannot export stored Form.xml"),
+    }
 }
 
 fn extract_form_body_xml_with_profile(
