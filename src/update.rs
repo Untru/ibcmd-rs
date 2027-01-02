@@ -201,15 +201,14 @@ fn inventory_covers_outputs(tree: &Path, index: &index::TreeIndex, identical: bo
         }
         listed.insert(entry.id);
     }
-    let keys = index.keys();
-    let root = keys.get("Configuration.xml").map(String::as_str);
     // Fileless parts such as emptied help have only a version record.
-    // Supplier archives are intentionally absent from the inventory.
+    // Only the inventory writer knows which rows it deliberately skipped.
+    let keys = index.keys();
     keys.values().chain(index.versions.keys()).all(|id| {
-        let (owner, suffix) = id.split_once('.').unwrap_or((id.as_str(), ""));
+        let owner = id.split_once('.').map_or(id.as_str(), |(owner, _)| owner);
         !ibcmd_1c_text::is_uuid_like_ascii(owner.as_bytes())
             || listed.contains(id)
-            || (Some(owner) == root && uuid::Uuid::parse_str(suffix).is_ok())
+            || index.inventory_omissions.contains(id)
     })
 }
 
@@ -303,6 +302,9 @@ pub fn plan(
         .collect::<BTreeSet<_>>();
     if let Some(metadata) = changed.iter().find(|id| !id.contains('.')) {
         return Err(format!("metadata row {metadata} changed"));
+    }
+    if !changed.is_disjoint(&index.inventory_omissions) {
+        return Err("a row omitted from ConfigDumpInfo.xml changed".to_owned());
     }
     Ok(changed)
 }

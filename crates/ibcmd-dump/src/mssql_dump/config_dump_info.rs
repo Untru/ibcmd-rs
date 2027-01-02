@@ -194,8 +194,12 @@ pub(super) enum ConfigDumpInfoPartialInventoryPolicy {
     Skip,
 }
 
-/// Returns warnings about emitted rows outside a database's counted prefix,
-/// or None for a skipped partial inventory.
+pub(super) struct WrittenInventory {
+    pub(super) warnings: Vec<String>,
+    pub(super) omitted: BTreeSet<String>,
+}
+
+/// Returns None for a skipped partial inventory.
 pub(super) fn write_config_dump_info(
     output: &OutputWriter,
     output_dir: &Path,
@@ -204,7 +208,7 @@ pub(super) fn write_config_dump_info(
     versions_blob_origin: VersionsBlobOrigin,
     partial_inventory_policy: ConfigDumpInfoPartialInventoryPolicy,
     inventory: ConfigDumpInfoInventory<'_>,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<WrittenInventory>> {
     let versions = without_unstored_nil_versions(
         export_versions(versions_blob, versions_blob_origin)?,
         inventory.file_names,
@@ -377,7 +381,7 @@ fn write_config_dump_info_entries(
     origin: VersionsBlobOrigin,
     partial_inventory_policy: ConfigDumpInfoPartialInventoryPolicy,
     inventory: ConfigDumpInfoInventory<'_>,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<WrittenInventory>> {
     let canonical_refs = canonical_reference_names(&inventory)?;
 
     let version_ids = versions
@@ -400,6 +404,7 @@ fn write_config_dump_info_entries(
     let mut metadata = Vec::with_capacity(versions.len());
     let mut names = BTreeMap::<String, String>::new();
     let mut unresolved_top_routes = Vec::<String>::new();
+    let mut omitted = BTreeSet::new();
     let mut uncounted = BTreeSet::new();
     let unknown_rows = inventory
         .emitted_rows
@@ -424,6 +429,7 @@ fn write_config_dump_info_entries(
         // claim the canonical name of a live replacement in the checkpoint.
         if vendor || inventory.orphans.contains_row(&entry.id) {
             children_by_owner.remove(&entry.id);
+            omitted.insert(entry.id);
             continue;
         }
         let name = match config_dump_top_name(
@@ -436,7 +442,10 @@ fn write_config_dump_info_entries(
             Ok(name) => name,
             // An unknown uncounted storage row already has a row diagnostic.
             // The completeness check below still requires every emitted row.
-            Err(_) if !entry.counted && unknown_rows.contains(entry.id.as_str()) => continue,
+            Err(_) if !entry.counted && unknown_rows.contains(entry.id.as_str()) => {
+                omitted.insert(entry.id);
+                continue;
+            }
             Err(error) => {
                 unresolved_top_routes.push(format!("{}: {error}", entry.id));
                 continue;
@@ -526,7 +535,7 @@ fn write_config_dump_info_entries(
     output
         .write(&path, xml)
         .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(Some(warnings))
+    Ok(Some(WrittenInventory { warnings, omitted }))
 }
 
 pub(super) fn uncounted_warning(id: &str) -> String {

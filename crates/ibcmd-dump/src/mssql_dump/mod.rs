@@ -973,6 +973,9 @@ pub struct StorageImageSourceExportReport {
     /// path ledger and typed conversion audit for a held extension tree.
     #[serde(skip)]
     pub source_receipt: Option<StorageImageSourceReceipt>,
+    /// Versioned rows deliberately excluded by the ConfigDumpInfo writer.
+    #[serde(skip)]
+    pub inventory_omissions: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -4077,6 +4080,7 @@ fn export_direct_storage_rows_to_source(
         files_written,
         configuration_id: dumped.configuration_id,
         source_receipt,
+        inventory_omissions: dumped.inventory_omissions,
         storage: StorageExportReport::from_parts(
             source_profile,
             physical_entries,
@@ -4191,6 +4195,7 @@ struct DumpedTable {
     metadata_root_inventory: RootMetadataInventoryReport,
     /// Actual successful writes from the held extension Source renderer.
     written_source_paths: Option<Vec<PathBuf>>,
+    inventory_omissions: BTreeSet<String>,
     timings: MssqlDumpTimingReport,
     /// What `--base`/`--sync` did, when the export was given them.
     incremental: Option<incremental::IncrementalExportSummary>,
@@ -5360,6 +5365,7 @@ fn dump_table_rows_with_options_mode(
         source_assets.len() + source_asset_discovery_misses.len() + metadata_audit.misses.len(),
     );
 
+    let mut inventory_omissions = BTreeSet::new();
     // Incremental renders omit retained bodies. Their caller updates the
     // destination inventory instead of constructing one from the subset.
     if generate_config_dump_info && !matches!(source, SourceOrigin::CfUpdate(_)) {
@@ -5439,10 +5445,11 @@ fn dump_table_rows_with_options_mode(
             // A full snapshot must get a positive writer result. Keep the
             // diagnostic on the service entry alongside all other row errors.
             let result = written.and_then(|emitted| {
-                anyhow::ensure!(
-                    emitted.is_some() || !snapshot,
-                    "incomplete snapshot inventory"
-                );
+                if let Some(inventory) = emitted {
+                    inventory_omissions = inventory.omitted;
+                } else {
+                    anyhow::ensure!(!snapshot, "incomplete snapshot inventory");
+                }
                 Ok(())
             });
             if let Err(error) = result {
@@ -5532,6 +5539,7 @@ fn dump_table_rows_with_options_mode(
         source_asset_rows,
         source_assets: source_asset_completeness,
         metadata_root_inventory,
+        inventory_omissions,
         written_source_paths: capture_source_receipt.then_some(written_paths),
         timings: MssqlDumpTimingReport::default(),
         incremental: None,
@@ -5620,6 +5628,7 @@ fn native_inventory_table_report(timings: MssqlDumpTimingReport) -> DumpedTable 
         source_asset_rows: 0,
         source_assets: SourceAssetCompletenessReport::default(),
         metadata_root_inventory: RootMetadataInventoryReport::default(),
+        inventory_omissions: BTreeSet::new(),
         written_source_paths: None,
         timings,
         incremental: None,
@@ -5778,6 +5787,7 @@ fn dump_table_rows_streamed(
             source_asset_rows: 0,
             source_assets,
             metadata_root_inventory,
+            inventory_omissions: BTreeSet::new(),
             written_source_paths: None,
             timings,
             incremental,
@@ -7185,6 +7195,7 @@ fn dump_table_rows_streamed(
             source_asset_rows: 0,
             source_assets: SourceAssetCompletenessReport::default(),
             metadata_root_inventory: RootMetadataInventoryReport::default(),
+            inventory_omissions: BTreeSet::new(),
             written_source_paths: None,
             timings,
             incremental: None,
@@ -7896,7 +7907,7 @@ fn dump_table_rows_streamed(
                     .or_insert_with(|| PathBuf::from(format!("{role}.xml")));
             }
         }
-        let warnings = write_config_dump_info(
+        let written = write_config_dump_info(
             &output,
             output_dir,
             source_version,
@@ -7922,7 +7933,7 @@ fn dump_table_rows_streamed(
                 configuration_module_groups: &configuration_module_groups,
             },
         )?;
-        skipped_warnings.extend(warnings.context("incomplete database inventory")?);
+        skipped_warnings.extend(written.context("incomplete database inventory")?.warnings);
         timings.source_asset_config_dump_info_cpu_ms += elapsed_ms(started);
     }
 
@@ -7948,6 +7959,7 @@ fn dump_table_rows_streamed(
         source_asset_rows,
         source_assets: source_asset_completeness,
         metadata_root_inventory,
+        inventory_omissions: BTreeSet::new(),
         written_source_paths: None,
         timings,
         incremental,
