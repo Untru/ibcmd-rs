@@ -4498,6 +4498,7 @@ fn opaque_configuration_keeps_the_inventory_reason_of_its_own_row() {
         files_written: 0,
         configuration_id: Some("descriptor".to_owned()),
         storage: StorageExportReport::from_parts(None, 2, 2, entries),
+        inventory_omissions: Default::default(),
         source_receipt: None,
     };
     assert_eq!(report.missing_configuration_reason(), Some(reason));
@@ -4533,6 +4534,7 @@ fn protected_source_receipt_uses_typed_completeness_not_informational_messages()
         files_written: 1,
         configuration_id: None,
         storage: StorageExportReport::from_parts(None, 2, 2, vec![root, omitted]),
+        inventory_omissions: Default::default(),
         source_receipt: Some(StorageImageSourceReceipt {
             paths: BTreeSet::from([PathBuf::from("Configuration.xml")]),
             metadata: RootMetadataInventoryReport {

@@ -396,6 +396,7 @@ mod tests {
             source_version: "2.20".into(),
             files_written: 1,
             configuration_id: None,
+            inventory_omissions: Default::default(),
             source_receipt: None,
             storage: ibcmd_cf::export::StorageExportReport::from_parts(
                 None,

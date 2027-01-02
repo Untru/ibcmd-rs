@@ -536,6 +536,7 @@ mod tests {
             source_version: "2.20".into(),
             files_written: 0,
             configuration_id: None,
+            inventory_omissions: Default::default(),
             source_receipt: None,
             storage: StorageExportReport::from_parts(None, 1, 1, vec![opaque.clone()]),
         };
