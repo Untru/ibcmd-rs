@@ -22,6 +22,17 @@ fn success(output: Output) {
     );
 }
 
+fn unchanged(output: Output) {
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    success(output);
+    let overlay = &report["overlay"];
+    assert!(overlay["changes"].as_array().unwrap().is_empty());
+    assert_eq!(overlay["preserved_entries"], overlay["base_entries"]);
+    assert_eq!(overlay["requested_entries"], 1);
+    assert_eq!(overlay["versions_updated"], false);
+    assert_eq!(overlay["configinfo_updated"], false);
+}
+
 fn bootstrap(tree: &Path, out: &Path, platform: &str) {
     success(
         Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
@@ -196,7 +207,7 @@ fn complete_edits_match_bootstrap_and_export() {
     export(&base, &tree_out, platform);
     let xml = fs::read_to_string(tree_out.join(FORM)).unwrap();
     let noop = dir.join("noop.cf");
-    success(overlay(&base, &noop, &tree_out.join(FORM), KEY, platform));
+    unchanged(overlay(&base, &noop, &tree_out.join(FORM), KEY, platform));
     let before = decode(&fs::read(&base).unwrap(), "before");
     let after = decode(&fs::read(noop).unwrap(), "after");
     for entry in before.image().entries() {
@@ -335,7 +346,7 @@ fn legacy_request_keeps_or_rebuilds_modern_storage_and_reports_resets() {
     let file = back.join(FORM);
     let xml = fs::read_to_string(&file).unwrap();
     assert!(xml.contains("version=\"2.20\"") && !xml.contains("Supplementary"));
-    success(overlay(&base, &noop, &file, KEY, "8.3.27"));
+    unchanged(overlay(&base, &noop, &file, KEY, "8.3.27"));
     assert_eq!(body(&noop, KEY), body(&base, KEY));
     assert!(xml.contains("BeforeTitle"));
     fs::write(&file, xml.replace("BeforeTitle", "ModernTitle")).unwrap();
@@ -374,7 +385,7 @@ fn adopted_snapshot_comes_from_the_replacement_xml() {
     let path = form.join("Ext/Form.xml");
     let xml = fs::read_to_string(src.join(&path)).unwrap();
     let noop = dir.join("noop.cfe");
-    success(overlay(&base, &noop, &src.join(&path), &key, "8.3.27"));
+    unchanged(overlay(&base, &noop, &src.join(&path), &key, "8.3.27"));
     let original = decode(&fs::read(&base).unwrap(), "stored extension");
     let retained = decode(&fs::read(noop).unwrap(), "retained extension");
     for name in [key.as_str(), "configinfo"] {

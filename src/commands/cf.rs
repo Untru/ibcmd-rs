@@ -2319,6 +2319,26 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
     let published = publish_overlay_new(&archive, &patch, &mut codec, &args.output, limits)
         .map_err(|source| overlay_publish_failure(&args, profile.clone(), &source))?;
 
+    let mut report = published.overlay;
+    if !codec.unchanged_forms.is_empty() {
+        use ibcmd_cf::overlay::OverlayChangeSource;
+
+        // The plan includes requested entries and service refreshes even
+        // when the codec returned the original packed bytes.
+        let planned = report.changes.len();
+        report.changes.retain(|change| {
+            if change.before_sha256 != change.after_sha256 {
+                return true;
+            }
+            match change.source {
+                OverlayChangeSource::Versions => report.versions_updated = false,
+                OverlayChangeSource::ConfigInfo => report.configinfo_updated = false,
+                _ => return !codec.unchanged_forms.contains(&change.logical_key),
+            }
+            false
+        });
+        report.preserved_entries += planned - report.changes.len();
+    }
     let publication = CfOverlayPublicationReport {
         revision: match published.publication.write.revision {
             Revision::Format15 => "format15",
@@ -2336,7 +2356,7 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
         output: display_path(&args.output),
         source_version: args.source_version.as_str(),
         profile,
-        overlay: Some(published.overlay),
+        overlay: Some(report),
         publication: Some(publication),
         warnings: codec.warnings,
         errors: Vec::new(),
