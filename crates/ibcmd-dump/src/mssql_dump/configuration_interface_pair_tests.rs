@@ -482,6 +482,7 @@ fn v76_projection_preserves_only_measured_8327_defaults() {
     for (position, value) in [
         (26, Brace::num(80501)),
         (43, Brace::num(80502)),
+        (43, Brace::num(80504)),
         (62, Brace::num(6)),
         (
             64,

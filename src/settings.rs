@@ -178,6 +178,19 @@ impl<T> Sourced<T> {
     }
 }
 
+impl Sourced<PlatformSpec> {
+    /// Only a declared platform identifies a physical writer. The tree,
+    /// executable directory and fallback can still select an XML dialect.
+    pub(crate) fn configured_platform(&self) -> Option<PlatformSpec> {
+        match self.source {
+            SettingSource::Database { .. }
+            | SettingSource::Environment { .. }
+            | SettingSource::File { .. } => Some(self.value),
+            _ => None,
+        }
+    }
+}
+
 /// The database a command works with, for the `[[database]]` entries.
 ///
 /// `server` is compared with an entry's `server` case-insensitively and as

@@ -3,6 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_format_schema::{
+    ObjectKind, ProfileId, ResolvedSchema,
+    md_object::{ActionOnConfigurationObjectMissing, MdHeaderRevision},
+};
 use uuid::Uuid;
 
 use super::{AttributeWrapper, Coll, Layout};
@@ -34,6 +38,7 @@ pub struct InitialEnumValues<'a> {
     pub class: &'static str,
     pub values: Vec<EnumValueIdentity<'a>>,
     records: &'a [Brace],
+    profile: Option<ProfileId>,
 }
 
 pub struct EnumValueIdentity<'a> {
@@ -208,26 +213,43 @@ impl Layout {
         Ok(())
     }
 
+    /// The collection can be older than its host. An empty collection
+    /// supplies no evidence for the revision of a newly added value.
+    pub fn enumeration_value_profile(&self, row: &Brace) -> Result<Option<ProfileId>> {
+        for (_, content, items) in self.initial_collections(row)? {
+            if matches!(content, Coll::EnumValues) {
+                return value_profile(items);
+            }
+        }
+        bail!("enumeration schema has no values collection")
+    }
+
     /// The shared EnumValues declaration owns the exact envelope emitted by
     /// the reference writer. The semantic decoder separately checks palette
     /// membership; no owned form, template or command is admitted here.
     pub fn initial_enumeration_values<'a>(
         &self,
         row: &'a Brace,
-        with_color: bool,
+        profile: ProfileId,
     ) -> Result<InitialEnumValues<'a>> {
         let mut result = None;
         for (class, content, items) in self.initial_collections(row)? {
             if matches!(content, Coll::EnumValues) {
+                let stored = value_profile(items)?;
+                ensure!(
+                    stored.is_none_or(|stored| stored <= profile),
+                    "enumeration value revision is newer than the target platform"
+                );
                 let values = items
                     .iter()
-                    .map(|item| enum_value(item, with_color))
+                    .map(|item| enum_value(item, profile))
                     .collect::<Result<Vec<_>>>()?;
                 ensure!(result.is_none(), "multiple enumeration value collections");
                 result = Some(InitialEnumValues {
                     class,
                     values,
                     records: items,
+                    profile: stored,
                 });
             } else {
                 ensure!(
@@ -246,9 +268,7 @@ impl Layout {
         row: &mut Brace,
         wanted: &[Uuid],
     ) -> Result<()> {
-        let declared = self
-            .initial_enumeration_values(row, false)
-            .or_else(|_| self.initial_enumeration_values(row, true))?;
+        let declared = self.initial_enumeration_values(row, ProfileId::V8_5_4)?;
         let class = declared.class;
         let identities = declared
             .values
@@ -291,9 +311,9 @@ impl Layout {
         &self,
         row: &mut Brace,
         wanted: &[Uuid],
-        with_color: bool,
+        profile: ProfileId,
     ) -> Result<Uuid> {
-        let active = self.initial_enumeration_values(row, with_color)?;
+        let active = self.initial_enumeration_values(row, profile)?;
         let class = active.class;
         let identities = active
             .values
@@ -340,10 +360,14 @@ impl Layout {
         &self,
         row: &mut Brace,
         staged: &Brace,
-        with_color: bool,
+        profile: ProfileId,
     ) -> Result<Uuid> {
-        let active = self.initial_enumeration_values(row, with_color)?;
-        let desired = self.initial_enumeration_values(staged, with_color)?;
+        let active = self.initial_enumeration_values(row, profile)?;
+        let desired = self.initial_enumeration_values(staged, profile)?;
+        ensure!(
+            active.profile.is_none() || active.profile == desired.profile,
+            "Enum addition changes the retained value revision"
+        );
         let class = active.class;
         let retained = active
             .values
@@ -390,44 +414,78 @@ impl Layout {
     }
 }
 
-fn enum_value(item: &Brace, with_color: bool) -> Result<EnumValueIdentity<'_>> {
-    let Some([record, adoption]) = item.as_list() else {
+fn value_profile(items: &[Brace]) -> Result<Option<ProfileId>> {
+    let mut stored = None;
+    for item in items {
+        let Some([record, adoption]) = item.as_list() else {
+            bail!("invalid enumeration value envelope");
+        };
+        ensure!(
+            adoption.as_atom() == Some("0"),
+            "unadmitted enumeration value adoption state"
+        );
+        let fields = record
+            .as_list()
+            .context("invalid enumeration value record")?;
+        let tag = fields.first().and_then(Brace::as_atom);
+        let profile = ProfileId::ALL
+            .iter()
+            .copied()
+            .find(|&profile| {
+                let revision =
+                    &ResolvedSchema::resolve_cached(ObjectKind::EnumValue, profile).revision;
+                tag == Some(revision.revision_tag) && fields.len() == revision.arity
+            })
+            .context("unknown enumeration value revision or width")?;
+        ensure!(
+            stored.is_none_or(|previous| previous == profile),
+            "mixed enumeration value revisions"
+        );
+        stored = Some(profile);
+    }
+    Ok(stored)
+}
+
+fn enum_value(item: &Brace, profile: ProfileId) -> Result<EnumValueIdentity<'_>> {
+    let Some([record, _]) = item.as_list() else {
         bail!("invalid enumeration value envelope");
     };
-    ensure!(
-        adoption.as_atom() == Some("0"),
-        "unadmitted enumeration value adoption state"
-    );
     let header = match record.as_list() {
-        Some([revision, header]) if !with_color && revision.as_atom() == Some("0") => header,
-        Some([revision, header, color]) if with_color && revision.as_atom() == Some("1") => {
+        Some([_, header]) => header,
+        Some([_, header, color]) => {
             let Some([version, format, index, kind]) = color.as_list() else {
                 bail!("invalid enumeration color envelope");
             };
             let Some([index]) = index.as_list() else {
                 bail!("invalid enumeration color index");
             };
+            let index = index.as_atom().and_then(|n| n.parse::<u32>().ok());
+            // The semantic color codec also resolves web and palette codes.
+            let valid = match (format.as_atom(), kind.as_atom(), index) {
+                (Some("0"), Some("0"), Some(rgb)) => rgb <= 0xff_ffff,
+                (Some("2"), Some("2"), Some(code)) => i32::try_from(code).is_ok(),
+                (Some("4"), Some("4"), Some(0)) => true,
+                (Some("4"), Some("5"), Some(code)) => u8::try_from(code).is_ok(),
+                _ => false,
+            };
             ensure!(
-                version.as_atom() == Some("4")
-                    && format.as_atom() == Some("4")
-                    && index.as_atom().and_then(|n| n.parse::<u8>().ok()).is_some()
-                    && (kind.as_atom() == Some("4") || kind.as_atom() == Some("5")),
+                version.as_atom() == Some("4") && valid,
                 "invalid enumeration color framing"
             );
             header
         }
-        _ => bail!("enumeration value revision differs from configuration compatibility"),
+        _ => bail!("invalid enumeration value record"),
     };
-    enum_header(header)
+    enum_header(header, profile)
 }
 
 /// The measured enumeration owner and values share the same metadata header
 /// framing. Require the complete payload, including the reserved fields.
-pub fn validate_initial_enumeration_header(header: &Brace) -> Result<()> {
-    enum_header(header).map(|_| ())
+pub fn validate_initial_enumeration_header(header: &Brace, profile: ProfileId) -> Result<()> {
+    enum_header(header, profile).map(|_| ())
 }
 
-fn enum_header(header: &Brace) -> Result<EnumValueIdentity<'_>> {
+fn enum_header(header: &Brace, profile: ProfileId) -> Result<EnumValueIdentity<'_>> {
     let Some(
         [
             version,
@@ -439,6 +497,7 @@ fn enum_header(header: &Brace) -> Result<EnumValueIdentity<'_>> {
             reserved,
             nil,
             tail,
+            extra @ ..,
         ],
     ) = header.as_list()
     else {
@@ -447,8 +506,18 @@ fn enum_header(header: &Brace) -> Result<EnumValueIdentity<'_>> {
     let Some([identity_version, identity_kind, uuid]) = identity.as_list() else {
         bail!("invalid enumeration metadata identity envelope");
     };
+    let valid_revision = match extra {
+        [] => version.as_atom() == Some(MdHeaderRevision::V3.tag()),
+        [manual, action] => {
+            profile == ProfileId::V8_5_4
+                && version.as_atom() == Some(MdHeaderRevision::V4.tag())
+                && manual.as_atom() == Some("0")
+                && action.as_atom() == Some(ActionOnConfigurationObjectMissing::Auto.brace_code())
+        }
+        _ => false,
+    };
     ensure!(
-        version.as_atom() == Some("3")
+        valid_revision
             && identity_version.as_atom() == Some("1")
             && identity_kind.as_atom() == Some("0")
             && zero.as_atom() == Some("0")

@@ -104,6 +104,8 @@ use crate::sql::{
 pub mod base_free_cf;
 pub mod cf_load_stage;
 mod delta_stage;
+#[cfg(test)]
+mod descriptor_tests;
 pub(crate) use delta_stage::{
     FormImports, default_handler_slots, handler_slot_defaults, same_body,
 };
@@ -4121,11 +4123,10 @@ fn stage_source_objects_prepared(
     exact_stage_guard: Option<&str>,
 ) -> Result<StageSourceObjectsReport> {
     if !args.script_only
-        && args
-            .platform
-            .map(|p| p.xml_version())
-            .or(args.source_version)
-            == Some(InfobaseConfigSourceVersion::V2_22)
+        && (args.source_version == Some(InfobaseConfigSourceVersion::V2_22)
+            || args
+                .platform
+                .is_some_and(|p| p.xml_version() == InfobaseConfigSourceVersion::V2_22))
     {
         bail!("8.5.4 publication requires a file database (--db-path)");
     }
@@ -4522,6 +4523,7 @@ fn stage_source_objects_patch(
                 override_stage::build(
                     &override_stage::Tree {
                         root: &args.source_root,
+                        platform: args.platform,
                         version: args.source_version.map(|version| version.as_str()),
                         database: &args.database,
                     },

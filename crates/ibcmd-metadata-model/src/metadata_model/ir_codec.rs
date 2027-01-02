@@ -199,17 +199,14 @@ fn db_write_compat(kind: &str, context: &DescriptorContext, writer_layout: bool)
 fn descriptor_profiles(
     codec: IrCodec,
     context: &DescriptorContext,
-    writer_layout: bool,
 ) -> Result<(ProfileId, ProfileId)> {
     let profile = profile_for_codec(codec, context)?;
     let kind = codec.object_kind();
-    // Report and Enum use the configuration compatibility mode for their
-    // writer, even when the XML dialect exposes a newer optional field.
+    // Unbound conversions, extensions and patches without a stored record
+    // keep their original compatibility-based selection.
     Ok(if matches!(kind, ObjectKind::Enum | ObjectKind::Report) {
         let compat = compatibility(context);
-        let write_profile = if writer_layout && kind == ObjectKind::Report {
-            profile
-        } else if kind == ObjectKind::Report && compat.since_8_5_4() {
+        let write_profile = if kind == ObjectKind::Report && compat.since_8_5_4() {
             profile.max(ProfileId::V8_5_4)
         } else if compat.since_8_5_1() {
             if kind == ObjectKind::Report {
@@ -226,6 +223,47 @@ fn descriptor_profiles(
     })
 }
 
+/// Older records omit these fields. Refuse a lossy edit even when the
+/// caller does not run an XML export comparison.
+fn record_profile(
+    object: &IrObject,
+    mut profile: ProfileId,
+    limit: ProfileId,
+) -> Result<ProfileId> {
+    use ibcmd_format_schema::{
+        enum_object::ENUM_VALUE_COLOR_FIELD,
+        report::{AUXILIARY_VARIANT_FORM_FIELD, MAIN_ANALYTICS_SYSTEM_SCHEMA_FIELD},
+    };
+    let mut check = |item: &IrObject, field: &ibcmd_format_schema::FieldSpec| -> Result<()> {
+        if profile < field.min_profile
+            && let Some(value) = item.get(field.id)
+            && !value.matches_default(field.xml.default_xml)
+        {
+            if limit < field.min_profile {
+                bail!(super::RecordFieldError {
+                    target: limit,
+                    field: field.id,
+                });
+            }
+            profile = field.min_profile;
+        }
+        Ok(())
+    };
+    match object.kind {
+        ObjectKind::Enum => {
+            for value in &object.children {
+                check(value, &ENUM_VALUE_COLOR_FIELD)?;
+            }
+        }
+        ObjectKind::Report => {
+            check(object, &AUXILIARY_VARIANT_FORM_FIELD)?;
+            check(object, &MAIN_ANALYTICS_SYSTEM_SCHEMA_FIELD)?;
+        }
+        _ => unreachable!("only Enum and Report have a bound record layout"),
+    }
+    Ok(profile)
+}
+
 pub(super) fn compile_row_from_xml(
     codec: IrCodec,
     xml: &[u8],
@@ -236,7 +274,7 @@ pub(super) fn compile_row_from_xml(
     use ibcmd_format_schema::basic_db_object::F_STANDARD_TABULAR_SECTIONS;
     use ibcmd_ir::ir::IrValue;
 
-    let writer_layout = matches!(layout, Layout::Writer);
+    let writer_layout = matches!(layout, Layout::Writer | Layout::Fresh(_));
     if codec == IrCodec::WebSocketClient {
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;
         ibcmd_xml::metadata::validate_websocket_client_headers_namespaces(&document)?;
@@ -244,7 +282,15 @@ pub(super) fn compile_row_from_xml(
     if codec == IrCodec::Interface {
         super::interface::validate_source(xml, &context.version)?;
     }
-    let (read_profile, profile) = descriptor_profiles(codec, context, writer_layout)?;
+    let (read_profile, profile) = match layout {
+        Layout::Fresh(record) | Layout::Record(record, _) => (
+            profile_for_codec(codec, context)?
+                .max(record.profile)
+                .max(ProfileId::V8_5_1),
+            record.profile,
+        ),
+        _ => descriptor_profiles(codec, context)?,
+    };
     let kind = codec.object_kind();
     let resolver = ContextResolver(context);
     let mut object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
@@ -254,6 +300,11 @@ pub(super) fn compile_row_from_xml(
         true,
         &resolver,
     )?;
+    let profile = match layout {
+        Layout::Fresh(_) => record_profile(&object, profile, profile)?,
+        Layout::Record(_, limit) => record_profile(&object, profile, *limit)?,
+        _ => profile,
+    };
     // Ordinary conversion preserves these entries (v010_std_ts_synonym).
     // On import the typed values must agree with the complete XML items.
     if matches!(layout, Layout::ImportChart)
@@ -279,7 +330,18 @@ pub(super) fn compile_row_from_xml(
     let mut row = match codec {
         IrCodec::Db(_) => {
             let compat = db_write_compat(kind.xml_name(), context, writer_layout);
-            encode_db_row(codec, &object, profile, compat, &resolver)?
+            if kind == ObjectKind::Report && matches!(layout, Layout::Record(..)) {
+                // A retained Report can have a newer owner than its nested
+                // attributes. Bind only the owner to the selected schema.
+                let mut spec = *db_wire_spec(kind).expect("registered Report descriptor");
+                spec.legacy_owner_tag =
+                    ibcmd_format_schema::ResolvedSchema::resolve_cached(kind, profile)
+                        .revision
+                        .revision_tag;
+                db_object_codec::encode_db_object_row(&object, &spec, profile, compat, &resolver)?
+            } else {
+                encode_db_row(codec, &object, profile, compat, &resolver)?
+            }
         }
         _ => encode_row_ir(codec, &object, profile, &resolver)?,
     };
@@ -299,7 +361,7 @@ pub(crate) fn compile_row_from_object(
     if codec == IrCodec::Interface {
         super::interface::validate_object_xml(object)?;
     }
-    let (read_profile, profile) = descriptor_profiles(codec, context, false)?;
+    let (read_profile, profile) = descriptor_profiles(codec, context)?;
     let resolver = ContextResolver(context);
     let ir = decode_metadata_element_with_profile(
         object.element,

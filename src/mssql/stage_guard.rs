@@ -2571,6 +2571,7 @@ mod tests {
         let built = override_stage::build(
             &override_stage::Tree {
                 root: &root,
+                platform: None,
                 version: Some("2.20"),
                 database: "",
             },
@@ -3663,7 +3664,7 @@ mod tests {
         )
         .unwrap();
         let code = "chart_section_synonym_conflict";
-        let equal = prepare_fresh_import(&tree, "2.20").unwrap();
+        let equal = prepare_fresh_import(&tree, "2.20", None).unwrap();
         let failures = equal.failures().collect::<Vec<_>>();
         assert!(failures.is_empty(), "{failures:#?}");
         assert!(equal.warnings().all(|w| w.code != code));
@@ -3674,8 +3675,8 @@ mod tests {
         other.replace_range(start..end, "<xr:Synonym/>");
         fs::write(&second, &other).unwrap();
         for stage in [
-            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
-            prepare_fresh_import(&tree, "2.20").unwrap(),
+            prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20", None).unwrap(),
         ] {
             assert_eq!(stage.warnings().filter(|w| w.code == code).count(), 1);
             for (name, expected) in [("CorpusAccounts.xml", true), ("OtherAccounts.xml", false)] {
@@ -3717,8 +3718,8 @@ mod tests {
         assert_ne!(expected, input);
         fs::write(&path, &input).unwrap();
         for stage in [
-            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
-            prepare_fresh_import(&tree, "2.20").unwrap(),
+            prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20", None).unwrap(),
         ] {
             let owner = stage.objects.iter().find(|o| o.xml == path).unwrap();
             assert!(owner.failures.is_empty(), "{:?}", owner.failures);
@@ -3757,8 +3758,8 @@ mod tests {
         );
         fs::write(path, xml).unwrap();
         for stage in [
-            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
-            prepare_fresh_import(&tree, "2.20").unwrap(),
+            prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20", None).unwrap(),
         ] {
             let failures = stage.failures().collect::<Vec<_>>();
             assert!(failures.is_empty(), "{failures:#?}");
@@ -4229,7 +4230,7 @@ mod tests {
                 crate::load::write_tree_index(&tree, &base, &export, version, &BTreeMap::new())?;
                 crate::load::load_onto_base(&tree, &base, &output, version)
             } else {
-                crate::load::load_file_edit(&tree, &base, &output, version, None)
+                crate::load::load_file_edit(&tree, &base, &output, version, None, None)
             }
             .map_err(|error| anyhow!("{error}"))?;
             assert_eq!(report.base_export, if indexed { "index" } else { "full" });

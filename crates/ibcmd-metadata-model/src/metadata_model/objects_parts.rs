@@ -68,7 +68,10 @@ pub fn compatibility(context: &DescriptorContext) -> Compat {
             });
     }
     type Key = (PathBuf, Option<std::time::SystemTime>, u64);
-    static CACHE: OnceLock<Mutex<HashMap<Key, Compat>>> = OnceLock::new();
+    // Cache only the declared mode. The same missing file (in particular
+    // for standalone contexts) can have a different fallback per dialect.
+    type Modes = HashMap<Key, Option<Compat>>;
+    static CACHE: OnceLock<Mutex<Modes>> = OnceLock::new();
     let path = context.root.join("Configuration.xml");
     let metadata = std::fs::metadata(&path).ok();
     let key: Key = (
@@ -82,11 +85,13 @@ pub fn compatibility(context: &DescriptorContext) -> Compat {
             .unwrap_or_default(),
     );
     let cache = CACHE.get_or_init(Default::default);
+    let default = || {
+        let [major, minor, patch] = context.platform().release();
+        Compat(major, minor, patch)
+    };
     if let Some(value) = cache.lock().ok().and_then(|map| map.get(&key).copied()) {
-        return value;
+        return value.unwrap_or_else(default);
     }
-    let [major, minor, patch] = context.platform().release();
-    let default = Compat(major, minor, patch);
     let value = std::fs::read(&path)
         .ok()
         .and_then(|bytes| MetadataXml::parse(&bytes).ok())
@@ -101,12 +106,11 @@ pub fn compatibility(context: &DescriptorContext) -> Compat {
                         })
                 })
                 .and_then(|mode| Compat::parse(&mode.text))
-        })
-        .unwrap_or(default);
+        });
     if let Ok(mut map) = cache.lock() {
         map.insert(key, value);
     }
-    value
+    value.unwrap_or_else(default)
 }
 
 /// An external data source child and its compilation context.

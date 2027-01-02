@@ -62,6 +62,10 @@ pub(crate) struct ExtensionCompileContext<'a> {
 }
 
 pub(crate) enum CompileContext<'a> {
+    Main {
+        changed: &'a [String],
+        platform: Option<crate::platform::PlatformSpec>,
+    },
     Extension(ExtensionCompileContext<'a>),
     External(&'a str),
 }
@@ -941,7 +945,7 @@ pub fn load_onto_base(
 /// Only File publication requires a retained text template owner's
 /// generation to advance together with the body in this overlay.
 pub(super) enum LoadTarget<T> {
-    File,
+    File(Option<crate::platform::PlatformSpec>),
     Archive(Option<T>),
 }
 
@@ -950,6 +954,7 @@ pub(crate) fn load_file_edit(
     base: &Path,
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
+    platform: Option<crate::platform::PlatformSpec>,
     selected_hidden: Option<BTreeSet<String>>,
 ) -> std::result::Result<LoadReport, LoadError> {
     load_onto_base_with_context(
@@ -957,7 +962,7 @@ pub(crate) fn load_file_edit(
         base,
         output,
         source_version,
-        LoadTarget::File,
+        LoadTarget::File(platform),
         ScratchScope::Default,
         selected_hidden,
     )
@@ -1134,7 +1139,7 @@ fn load_onto_base_with_context(
                 &mut report,
                 &forms,
                 match target {
-                    LoadTarget::File => LoadTarget::File,
+                    LoadTarget::File(platform) => LoadTarget::File(platform),
                     LoadTarget::Archive(_) => LoadTarget::Archive(compile_context),
                 },
             )?;
