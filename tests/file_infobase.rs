@@ -2912,6 +2912,126 @@ fn own_file_first_enum_seeds_exact_descriptor_order_on_both_profiles() {
 }
 
 #[test]
+fn existing_catalog_attribute_edits_stage_only_the_selected_type() {
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("catalog-attribute-type");
+        let source = ordinary_first_source(&dir, modern);
+        let path = "Catalogs/CovTemplate.xml";
+        let catalog = fs::read_to_string(source.join(path)).unwrap();
+        let attributes = ["Sibling", "DemoField"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                owner_members::attribute_xml(
+                    &uuid::Uuid::from_u128(5400 + i as u128).to_string(),
+                    name,
+                    true,
+                )
+                .replace(">12</v8:Length>", ">20</v8:Length>")
+            })
+            .collect::<String>();
+        fs::write(
+            source.join(path),
+            owner_members::append_children(&catalog, &attributes),
+        )
+        .unwrap();
+        let base = dir.join("base");
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        let command = |op: &str, db: &Path, tree: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                op.into(),
+                db_path(db),
+                platform_arg.clone(),
+            ];
+            if let Some(tree) = tree {
+                args.push(tree.as_os_str().to_owned());
+            }
+            run_without_platform(&args)
+        };
+        ok(&command("import", &base, Some(&source)));
+        ok(&command("apply", &base, None));
+        let active = |path: &Path| {
+            ibcmd_filedb::FileDb::open(path)
+                .unwrap()
+                .config_rows("CONFIG")
+                .unwrap()
+        };
+        let original = active(&base);
+        for edit in ["length", "boolean", "number", "unsupported"] {
+            let db = dir.join(edit);
+            fs::create_dir(&db).unwrap();
+            let database = db.join("1Cv8.1CD");
+            fs::copy(base.join("1Cv8.1CD"), &database).unwrap();
+            let input = db.join("edited");
+            ok(&command("export", &db, Some(&input)));
+            let xml = fs::read_to_string(input.join(path)).unwrap();
+            let (before, tail) = xml.split_once("<Name>DemoField</Name>").unwrap();
+            let mut changed = tail.replacen(">20</v8:Length>", ">50</v8:Length>", 1);
+            if matches!(edit, "boolean" | "number") {
+                let start = tail.find("<v8:Type>xs:string").unwrap();
+                let end =
+                    tail.find("</v8:StringQualifiers>").unwrap() + "</v8:StringQualifiers>".len();
+                let (ty, fill) = if edit == "boolean" {
+                    (
+                        "<v8:Type>xs:boolean</v8:Type>",
+                        r#"<FillValue xsi:type="xs:boolean">false</FillValue>"#,
+                    )
+                } else {
+                    (
+                        concat!(
+                            "<v8:Type>xs:decimal</v8:Type>\r\n",
+                            "\t\t\t\t\t\t<v8:NumberQualifiers>\r\n",
+                            "\t\t\t\t\t\t\t<v8:Digits>10</v8:Digits>\r\n",
+                            "\t\t\t\t\t\t\t<v8:FractionDigits>2</v8:FractionDigits>\r\n",
+                            "\t\t\t\t\t\t\t<v8:AllowedSign>Any</v8:AllowedSign>\r\n",
+                            "\t\t\t\t\t\t</v8:NumberQualifiers>"
+                        ),
+                        r#"<FillValue xsi:type="xs:decimal">0</FillValue>"#,
+                    )
+                };
+                changed = tail.replace(r#"<FillValue xsi:type="xs:string"/>"#, fill);
+                changed.replace_range(start..end, ty);
+            } else if edit == "unsupported" {
+                changed = changed.replacen("</Properties>", "<UnknownField/></Properties>", 1);
+            }
+            assert_ne!(changed, tail);
+            fs::write(
+                input.join(path),
+                format!("{before}<Name>DemoField</Name>{changed}"),
+            )
+            .unwrap();
+            let backup = ibcmd_filedb::backup_file(&db);
+            fs::write(&backup, b"earlier backup").unwrap();
+            let result = command("import", &db, Some(&input));
+            if edit == "unsupported" {
+                assert!(!result.status.success());
+                assert_eq!(
+                    fs::read(&database).unwrap(),
+                    fs::read(base.join("1Cv8.1CD")).unwrap()
+                );
+                assert_eq!(fs::read(&backup).unwrap(), b"earlier backup");
+                continue;
+            }
+            ok(&result);
+            assert_eq!(active(&db), original);
+            let output = db.join("output");
+            ok(&command("export", &db, Some(&output)));
+            assert_same_tree(&input, &output, &["ConfigDumpInfo.xml"]);
+        }
+    }
+}
+
+#[test]
 fn own_file_first_apply_declared_catalog_document_members_on_both_profiles() {
     use ibcmd_filedb::{
         Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,

@@ -24,6 +24,125 @@ pub(crate) const FILL_CHECKING: &[(&str, i64)] = &[("DontCheck", 0), ("ShowError
 pub(crate) const CREATE_ON_INPUT: &[(&str, i64)] = &[("Auto", 0), ("DontUse", 1), ("Use", 2)];
 pub(crate) const CHOICE_HISTORY_ON_INPUT: &[(&str, i64)] = &[("Auto", 0), ("DontUse", 1)];
 
+/// Overlay the type and its fill value on existing direct Catalog attributes.
+/// A retained item must round-trip exactly through the shared codec first.
+/// Other wire revisions and unresolved references stay untouched, so the
+/// caller's complete export check will refuse any unrepresented edit.
+pub fn patch_catalog_attribute_types(row: &mut Brace, xml: &super::xml::MetadataXml) -> Result<()> {
+    use ibcmd_format_schema::{
+        basic_feature::{F_FILL_VALUE, F_TYPE},
+        catalog::CATALOG_ATTRIBUTE_CLASS,
+    };
+    use ibcmd_ir::typed_value::OwnerContext;
+    use ibcmd_restructure::service_cache::CATALOG_KIND;
+    use std::collections::BTreeMap;
+
+    let catalog = xml.object()?;
+    let Some(children) = catalog.child("ChildObjects") else {
+        return Ok(());
+    };
+    let kind = ObjectKind::CatalogAttribute;
+    let mut by_id = BTreeMap::new();
+    for attr in children
+        .children
+        .iter()
+        .filter(|child| child.name == kind.xml_name())
+    {
+        let Some(id) = attr.attr("uuid") else {
+            continue;
+        };
+        if attr
+            .child("Properties")
+            .and_then(|props| props.child("Type"))
+            .is_none()
+        {
+            continue;
+        }
+        if by_id.insert(id.to_ascii_lowercase(), attr).is_some() {
+            anyhow::bail!("duplicate Catalog attribute UUID {id}");
+        }
+    }
+    if by_id.is_empty() {
+        return Ok(());
+    }
+    let Some(root) = row.as_list_mut() else {
+        return Ok(());
+    };
+    let collections = db_object_codec::read_collections(root, CATALOG_KIND)?;
+    if !collections.contains_key(CATALOG_ATTRIBUTE_CLASS) {
+        return Ok(());
+    }
+    let context = DescriptorContext::standalone(xml.version().unwrap_or("2.20"));
+    let profile = super::profile_for_version(&context.version)?;
+    let resolver = ContextResolver(&context);
+    let name = catalog
+        .child("Properties")
+        .and_then(|p| p.child("Name"))
+        .map(|n| n.text.as_str())
+        .unwrap_or_default();
+    let full_name = format!("{CATALOG_KIND}.{name}");
+    let owner = OwnerContext {
+        kind: CATALOG_KIND,
+        full_name: &full_name,
+    };
+    let encode = |ir: &ibcmd_ir::IrObject| -> Result<Brace> {
+        let mut item = db_object_codec::encode_attribute_item(
+            ir,
+            profile,
+            DbWriteCompat::Modern8_3_27,
+            &resolver,
+        )?;
+        super::objects::parts::restore_crlf(&mut item);
+        Ok(item)
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for collection in root {
+        let Some(parts) = collection.as_list_mut() else {
+            continue;
+        };
+        let [class, _, members @ ..] = parts.as_mut_slice() else {
+            continue;
+        };
+        if class.as_atom() != Some(CATALOG_ATTRIBUTE_CLASS) {
+            continue;
+        }
+        for item in members {
+            let Ok(mut old) =
+                db_object_codec::decode_attribute_item(item, kind, profile, owner, &resolver)
+            else {
+                continue;
+            };
+            let id = old.uuid.to_ascii_lowercase();
+            if !seen.insert(id.clone()) {
+                anyhow::bail!("duplicate stored Catalog attribute UUID {id}")
+            }
+            let Some(attr) = by_id.get(&id) else { continue };
+            let Ok(edited) =
+                super::decode_metadata_element_with_profile(attr, kind, profile, &context)
+            else {
+                continue;
+            };
+            let Some(ty) = edited.get(F_TYPE) else {
+                continue;
+            };
+            if old.get(F_TYPE) == Some(ty) || old.is_adopted() || edited.is_adopted() {
+                continue;
+            }
+            if encode(&old).as_ref().ok() != Some(item) {
+                continue;
+            }
+            old.set(F_TYPE, ty.clone());
+            if let Some(fill) = edited.get(F_FILL_VALUE) {
+                old.set(F_FILL_VALUE, fill.clone());
+            } else {
+                old.fields.remove(&F_FILL_VALUE);
+            }
+            *item = encode(&old)?;
+        }
+    }
+    Ok(())
+}
+
 /// `{2,<md_base>,<type pattern>}`.
 pub fn typed_header(
     uuid: &str,
