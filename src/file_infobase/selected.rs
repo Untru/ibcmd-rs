@@ -212,6 +212,7 @@ fn add_selected_service_rows(
     published: &BTreeMap<String, Arc<Vec<u8>>>,
     names: &BTreeSet<String>,
     active_generation: &str,
+    file_partial: bool,
 ) -> Result<()> {
     if delta.is_empty() {
         // Never rotate the generation on a no-op. The caller still verifies
@@ -222,9 +223,27 @@ fn add_selected_service_rows(
         );
         return Ok(());
     }
-    let changed = delta.keys().cloned().collect::<Vec<_>>();
-    let patched =
-        crate::module_blob::patch_versions_blob_bytes(&published["versions"], &changed, true)?;
+    let mut changed = delta.keys().cloned().collect::<Vec<_>>();
+    let patched = if file_partial {
+        // A native file import stamps all three services even if the applied
+        // generation omitted them. Never synthesize a missing object stamp.
+        let services = ["root", "version", "versions"];
+        changed.extend(services.map(str::to_owned));
+        let patched = crate::module_blob::patch_versions_blob_bytes_allowing_additions(
+            &published["versions"],
+            &changed,
+            false,
+        )?;
+        ensure!(
+            patched.replacements.iter().all(|replacement| {
+                !replacement.old_uuid.is_empty() || services.contains(&replacement.name.as_str())
+            }),
+            "selected import cannot add an unversioned metadata row"
+        );
+        patched
+    } else {
+        crate::module_blob::patch_versions_blob_bytes(&published["versions"], &changed, true)?
+    };
     let header = patched
         .replacements
         .first()
@@ -477,7 +496,13 @@ fn plan_stage(
             unplaced.join(", ")
         )));
     }
-    add_selected_service_rows(&mut delta, &published, &names, &active_versions.generation)?;
+    add_selected_service_rows(
+        &mut delta,
+        &published,
+        &names,
+        &active_versions.generation,
+        source.partial && config.file_infobase.is_some(),
+    )?;
     let rows = delta
         .iter()
         .map(|(name, bytes)| crate::mssql_dump::StagedRow {
@@ -844,6 +869,43 @@ mod tests {
     use super::mssql_scalar_body;
 
     #[test]
+    fn file_partial_adds_only_missing_service_stamps() -> anyhow::Result<()> {
+        use super::*;
+        use ibcmd_restructure::configuration_service::{
+            inflate_complete_row, parse_native_database_versions_plain,
+        };
+
+        let generation = uuid::Uuid::new_v4().to_string();
+        let owner = uuid::Uuid::new_v4().to_string();
+        let stamp = uuid::Uuid::new_v4();
+        let plain = format!("\u{feff}{{1,2,\"\",{generation},\"{owner}\",{stamp}}}");
+        let published = BTreeMap::from([
+            (
+                "versions".into(),
+                Arc::new(crate::module_blob::deflate_raw(plain.as_bytes())?),
+            ),
+            ("root".into(), Arc::new(vec![1])),
+            ("version".into(), Arc::new(vec![2])),
+            (owner.clone(), Arc::new(vec![3])),
+        ]);
+        let names = published.keys().cloned().collect();
+        let mut delta = BTreeMap::from([(owner.clone(), vec![4])]);
+        add_selected_service_rows(&mut delta, &published, &names, &generation, true)?;
+        let after =
+            parse_native_database_versions_plain(&inflate_complete_row(&delta["versions"])?)?;
+        assert_eq!(
+            after.entries.keys().cloned().collect::<BTreeSet<_>>(),
+            names
+        );
+        assert_ne!(after.entries[&owner], stamp.to_string());
+        let mut absent = BTreeMap::from([(format!("{owner}.0"), vec![5])]);
+        assert!(
+            add_selected_service_rows(&mut absent, &published, &names, &generation, true).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn selected_file_text_reimport_does_not_restage_the_owner_or_body() {
         use crate::compiler::bodies::template::{TemplateKind, compile_scalar_source_template};
         use std::collections::BTreeMap;
@@ -895,7 +957,7 @@ mod tests {
             ("version".into(), Arc::new(vec![2])),
         ]);
         let complete = |delta: &mut BTreeMap<String, Vec<u8>>| {
-            super::add_selected_service_rows(delta, &published, &names, &before.generation)
+            super::add_selected_service_rows(delta, &published, &names, &before.generation, true)
                 .unwrap();
         };
         complete(&mut unchanged);
