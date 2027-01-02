@@ -52,8 +52,7 @@ use crate::{
         compile_common_module_descriptor_blob, compile_or_patch_descriptor_blob,
     },
     module_blob::{
-        pack_command_interface_blob_from_xml, pack_form_body_blob_from_form_xml,
-        patch_versions_blob_bytes_allowing_additions,
+        pack_command_interface_blob_from_xml, patch_versions_blob_bytes_allowing_additions,
     },
     mssql_dump::StorageImageSourceExportReport,
     profile_registry::{BUNDLED_PROFILES, ProfileRegistryLimits, load_profile_registry},
@@ -2041,6 +2040,9 @@ struct OverlaySource {
 }
 
 struct CliOverlayCodec<'a> {
+    image: &'a ibcmd_core::storage::StorageImage,
+    forms: Option<BTreeMap<String, Vec<u8>>>,
+    unchanged_forms: BTreeSet<String>,
     sources: BTreeMap<&'a str, &'a OverlaySource>,
     is_extension: bool,
 }
@@ -2082,8 +2084,32 @@ impl OverlayCodec for CliOverlayCodec<'_> {
                     .map(|packed| packed.blob)
             }
             OverlaySourceFamily::FormXml => {
-                pack_form_body_blob_from_form_xml(base.packed_payload(), &source.bytes, None)
-                    .map(|packed| packed.blob)
+                // Resolve the whole batch once, after structural preflight.
+                if self.forms.is_none() {
+                    let requests = self
+                        .sources
+                        .iter()
+                        .filter(|(_, input)| input.family == OverlaySourceFamily::FormXml)
+                        .map(|(&name, input)| (name, input.bytes.as_slice()))
+                        .collect();
+                    self.forms = Some(
+                        crate::mssql_dump::rebuild_overlay_forms(
+                            self.image,
+                            requests,
+                            self.is_extension,
+                        )
+                        .map_err(|error| format!("{error:#}"))?,
+                    );
+                }
+                let blob = self
+                    .forms
+                    .as_mut()
+                    .and_then(|forms| forms.remove(key))
+                    .ok_or_else(|| format!("no rebuilt Form.xml for {key}"))?;
+                if blob == base.packed_payload() {
+                    self.unchanged_forms.insert(key.to_owned());
+                }
+                Ok(blob)
             }
         };
         packed.map_err(|error| format!("{error:#}"))
@@ -2094,7 +2120,15 @@ impl OverlayCodec for CliOverlayCodec<'_> {
         base: &StorageEntry,
         changed_keys: &[String],
     ) -> Result<Vec<u8>, String> {
-        patch_versions_blob_bytes_allowing_additions(base.packed_payload(), changed_keys, true)
+        let changed = changed_keys
+            .iter()
+            .filter(|key| !self.unchanged_forms.contains(*key))
+            .cloned()
+            .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return Ok(base.packed_payload().to_vec());
+        }
+        patch_versions_blob_bytes_allowing_additions(base.packed_payload(), &changed, true)
             .map(|patched| patched.blob)
             .map_err(|error| format!("{error:#}"))
     }
@@ -2112,6 +2146,12 @@ impl OverlayCodec for CliOverlayCodec<'_> {
         base: &StorageEntry,
         changed_entries: &[(String, Vec<u8>)],
     ) -> Result<Vec<u8>, String> {
+        if changed_entries
+            .iter()
+            .all(|(key, _)| self.unchanged_forms.contains(key))
+        {
+            return Ok(base.packed_payload().to_vec());
+        }
         crate::load::update_configinfo_entry(base, changed_entries)
             .map_err(|error| format!("{error:#}"))
     }
@@ -2256,6 +2296,9 @@ fn overlay(args: CfOverlayArgs) -> Result<CfCommandReport, CfCommandError> {
     };
     let is_extension = !has_entry("versions") && has_entry("configinfo") && !has_entry("root");
     let mut codec = CliOverlayCodec {
+        image: archive.image(),
+        forms: None,
+        unchanged_forms: BTreeSet::new(),
         sources: sources
             .iter()
             .map(|source| (source.key.as_str(), source))

@@ -839,15 +839,28 @@ impl MetadataSourceContext {
         refs: &mut BTreeMap<String, String>,
     ) -> Result<()> {
         let dir = self.source_root.join(folder);
-        if !dir.is_dir() {
-            return Ok(());
+        let mut paths = Vec::new();
+        if self.preloaded_only {
+            paths.extend(
+                self.preloaded
+                    .0
+                    .keys()
+                    .filter(|path| path.parent() == Some(dir.as_path()))
+                    .cloned(),
+            );
+            paths.sort();
+        } else if dir.is_dir() {
+            for entry in
+                fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))?
+            {
+                let path = entry?.path();
+                if path.is_file() {
+                    paths.push(path);
+                }
+            }
         }
-        for entry in
-            fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|value| value.to_str()) != Some("xml") {
+        for path in paths {
+            if path.extension().and_then(|value| value.to_str()) != Some("xml") {
                 continue;
             }
             let xml = self
@@ -7619,6 +7632,7 @@ mod tests {
         ]);
         let source = super::MetadataSourceContext::from_container(root.clone(), files);
         assert_eq!(source.dcs_style_items()[id], "Accent");
+        assert_eq!(source.moxel_object_refs()?[id], "StyleItem.Accent");
         assert_eq!(source.resolve_style_item_uuid("StyleItem.Accent")?, id);
         assert_eq!(source.read_source(&picture)?.into_vec(), [1, 2, 3]);
         assert!(source.read_source(&root.join("Cargo.toml")).is_err());

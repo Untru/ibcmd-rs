@@ -1,0 +1,432 @@
+//! The oracle for a changed form is the body of a fresh bootstrap.
+use super::{decode, deflate};
+use crate::common;
+use crate::v009_cfe_and_forms::{HEAD, minimal_config_xml, minimal_language_xml};
+use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+const KEY: &str = "c1000000-0000-4000-8000-000000000050.0";
+const OTHER: &str = "c1000000-0000-4000-8000-000000000051.0";
+const FORM: &str = "CommonForms/Probe/Ext/Form.xml";
+
+fn success(output: Output) {
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn bootstrap(tree: &Path, out: &Path, platform: &str) {
+    success(
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", platform])
+            .arg(tree)
+            .arg(out)
+            .output()
+            .unwrap(),
+    );
+}
+
+fn export(input: &Path, tree: &Path, platform: &str) {
+    success(
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export", "--platform", platform])
+            .arg(input)
+            .arg(tree)
+            .output()
+            .unwrap(),
+    );
+}
+
+fn overlay(input: &Path, out: &Path, xml: &Path, key: &str, platform: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .args(["cf", "overlay", "--platform", platform])
+        .arg(input)
+        .arg(out)
+        .arg("--form-xml")
+        .arg(format!("{key}={}", xml.display()))
+        .output()
+        .unwrap()
+}
+
+fn rejected(output: Output, out: &Path, reason: &str) {
+    let message = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success() && !out.exists(), "{message}");
+    assert!(message.contains(reason), "{message}");
+}
+
+fn tree(root: &Path, version: &str, mode: &str) {
+    for dir in ["Languages", "Roles", "CommonForms/Probe/Ext"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let write = |path: &str, xml: String| {
+        fs::write(
+            root.join(path),
+            xml.replace("2.20", version).replace("Version8_3_27", mode),
+        )
+        .unwrap()
+    };
+    write(
+        "Configuration.xml",
+        minimal_config_xml(
+            "c1000000-0000-4000-8000-000000000001",
+            "Overlay",
+            "<Role>Reader</Role><CommonForm>Probe</CommonForm>",
+        ),
+    );
+    write(
+        "Languages/Russian.xml",
+        minimal_language_xml("c1000000-0000-4000-8000-000000000010"),
+    );
+    write(
+        "Roles/Reader.xml",
+        format!(
+            r#"{HEAD}
+<Role uuid="c1000000-0000-4000-8000-000000000020"><Properties>
+<Name>Reader</Name><Synonym/><Comment/></Properties></Role></MetaDataObject>"#
+        ),
+    );
+    let id = KEY.strip_suffix(".0").unwrap();
+    write(
+        "CommonForms/Probe.xml",
+        format!(
+            r#"{HEAD}
+<CommonForm uuid="{id}"><Properties><Name>Probe</Name><Synonym/><Comment/>
+<FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#
+        ),
+    );
+    let attribute = |name: &str, id: usize| {
+        format!(
+            r#"<Attribute name="{name}" id="{id}"><Type>
+<v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>20</v8:Length>
+<v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Attribute>"#
+        )
+    };
+    write(
+        FORM,
+        format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.20">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>BeforeTitle</v8:content></v8:item></Title>
+<AutoTitle>false</AutoTitle>
+<AutoCommandBar name="FormCommandBar" id="-1"/>
+<Events><Event name="OnOpen">OpenProbe</Event></Events>
+<ChildItems>
+<InputField name="Field" id="1"><DataPath>First</DataPath>
+<ContextMenu name="FieldMenu" id="2"/><ExtendedTooltip name="FieldTip" id="3"/></InputField>
+<Button name="Press" id="4"><Type>UsualButton</Type>
+<UserVisible><xr:Common>true</xr:Common><xr:Value name="Role.Reader">false</xr:Value></UserVisible>
+<CommandName>Form.Command.Run</CommandName><ExtendedTooltip name="PressTip" id="5"/></Button>
+</ChildItems>
+<Attributes>{}{}</Attributes>
+<Commands><Command name="Run" id="1"><Action>RunProbe</Action></Command></Commands>
+</Form>"#,
+            attribute("First", 1),
+            attribute("Second", 2)
+        ),
+    );
+}
+
+fn layout(file: &Path, key: &str) -> String {
+    let archive = decode(&fs::read(file).unwrap(), "form layout");
+    ibcmd_form_writer::parse_form_body_blob(archive.entry(key).unwrap().packed_payload())
+        .unwrap()
+        .layout
+}
+
+fn body(file: &Path, key: &str) -> Vec<u8> {
+    decode(&fs::read(file).unwrap(), "overlay body")
+        .entry(key)
+        .unwrap()
+        .unpacked_payload()
+        .to_vec()
+}
+
+// Add insignificant spacing outside the module. Every real edit must discard
+// this marker, even when the old range writer could change the requested slot.
+fn mark(input: &Path, output: &Path) {
+    let archive = decode(&fs::read(input).unwrap(), "mark form");
+    let entries = archive
+        .image()
+        .entries()
+        .iter()
+        .map(|entry| {
+            let key = entry.logical_key().as_str();
+            let bytes = if key == KEY {
+                let mut plain = entry.unpacked_payload().to_vec();
+                let at = plain.iter().position(|b| *b == b',').unwrap();
+                plain.insert(at + 1, b' ');
+                deflate(&plain)
+            } else if key == OTHER {
+                deflate(b"unreadable unselected form")
+            } else {
+                entry.packed_payload().to_vec()
+            };
+            Format15Element::named(key, Some(bytes))
+        })
+        .collect();
+    fs::write(
+        output,
+        write_format15_to_vec(&Format15Document::new(7, entries)).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn complete_edits_match_bootstrap_and_export() {
+    let dir = common::Scratch::new("overlay-rebuild");
+    let src = dir.join("src");
+    let fresh = dir.join("fresh.cf");
+    let base = dir.join("stored.cf");
+    let tree_out = dir.join("original");
+    let platform = "8.3.27";
+    tree(&src, "2.20", "Version8_3_27");
+    bootstrap(&src, &fresh, platform);
+    mark(&fresh, &base);
+    export(&base, &tree_out, platform);
+    let xml = fs::read_to_string(tree_out.join(FORM)).unwrap();
+    let noop = dir.join("noop.cf");
+    success(overlay(&base, &noop, &tree_out.join(FORM), KEY, platform));
+    let before = decode(&fs::read(&base).unwrap(), "before");
+    let after = decode(&fs::read(noop).unwrap(), "after");
+    for entry in before.image().entries() {
+        let key = entry.logical_key().as_str();
+        assert_eq!(
+            entry.packed_payload(),
+            after.entry(key).unwrap().packed_payload(),
+            "{key}"
+        );
+    }
+    let start = xml.find("<InputField ").unwrap();
+    let button = xml.find("<Button ").unwrap();
+    let end = xml.find("</Button>").unwrap() + "</Button>".len();
+    let added = xml[button..end]
+        .replace("Press", "Extra")
+        .replace("id=\"4\"", "id=\"6\"")
+        .replace("id=\"5\"", "id=\"7\"");
+    let cases = [
+        ("title", xml.replace("BeforeTitle", "AfterTitle")),
+        ("event", xml.replace(">OpenProbe<", ">OpenAgain<")),
+        (
+            "path",
+            xml.replace(">First</DataPath>", ">Second</DataPath>"),
+        ),
+        ("command", xml.replace(">RunProbe<", ">RunAgain<")),
+        (
+            "role",
+            xml.replace("Role.Reader\">false", "Role.Reader\">true"),
+        ),
+        ("added", format!("{}{added}{}", &xml[..end], &xml[end..])),
+        ("removed", format!("{}{}", &xml[..button], &xml[end..])),
+        (
+            "reordered",
+            format!(
+                "{}{}{}{}",
+                &xml[..start],
+                &xml[button..end],
+                &xml[start..button],
+                &xml[end..]
+            ),
+        ),
+        ("omitted", xml.replace("<AutoTitle>false</AutoTitle>", "")),
+    ];
+    for (case, edit) in cases {
+        assert_ne!(xml, edit, "{case}");
+        let expected = dir.join(format!("{case}-bootstrap.cf"));
+        let candidate = dir.join(format!("{case}.cf"));
+        let back = dir.join(case);
+        fs::write(src.join(FORM), &edit).unwrap();
+        bootstrap(&src, &expected, platform);
+        success(overlay(&base, &candidate, &src.join(FORM), KEY, platform));
+        assert_eq!(body(&candidate, KEY), body(&expected, KEY), "{case}");
+        assert!(layout(&candidate, KEY).starts_with("{50,"));
+        export(&candidate, &back, platform);
+        let actual = fs::read(back.join(FORM)).unwrap();
+        assert!(
+            ibcmd_xml::equal_ignoring_source_formatting(edit.as_bytes(), &actual),
+            "{case}"
+        );
+    }
+    for (edit, reason) in [
+        (xml.replace("Role.Reader", "Role.Absent"), "Absent"),
+        (
+            xml.replace("version=\"2.20\"", "version=\"2.21\""),
+            "requires 8.5",
+        ),
+        (
+            xml.replace("version=\"2.20\"", "version=\"2.22\""),
+            "requires 8.5",
+        ),
+    ] {
+        fs::write(src.join(FORM), edit).unwrap();
+        let refused = dir.join("refused.cf");
+        rejected(
+            overlay(&base, &refused, &src.join(FORM), KEY, platform),
+            &refused,
+            reason,
+        );
+    }
+}
+
+#[test]
+fn modern_form_versions_build_root_59() {
+    for (platform, version, mode) in [
+        ("8.5.1", "2.21", "Version8_5_1"),
+        ("8.5.4", "2.22", "Version8_5_4"),
+    ] {
+        let dir = common::Scratch::new("overlay-dialect");
+        let src = dir.join("src");
+        let base = dir.join("base.cf");
+        let out = dir.join("out.cf");
+        let back = dir.join("back");
+        tree(&src, version, mode);
+        bootstrap(&src, &base, platform);
+        export(&base, &back, platform);
+        let file = back.join(FORM);
+        let xml = fs::read_to_string(&file).unwrap();
+        assert!(xml.contains("BeforeTitle"));
+        fs::write(&file, xml.replace("BeforeTitle", "AfterTitle")).unwrap();
+        success(overlay(&base, &out, &file, KEY, platform));
+        let body = layout(&out, KEY);
+        assert!(
+            body.contains("AfterTitle") && body.starts_with("{59,"),
+            "{version}"
+        );
+    }
+}
+
+#[test]
+fn adopted_snapshot_comes_from_the_replacement_xml() {
+    let dir = common::Scratch::new("overlay-adopted");
+    let base = common::fixture("adopted/form_events/input.cfe");
+    let src = dir.join("source");
+    let out = dir.join("changed.cfe");
+    let back = dir.join("back");
+    export(&base, &src, "8.3.27");
+    let form = Path::new("Catalogs/Справочник/Forms/ФормаЭлемента");
+    let descriptor = fs::read_to_string(src.join(form.with_extension("xml"))).unwrap();
+    let uuid = descriptor
+        .split_once("<Form uuid=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let key = format!("{uuid}.0");
+    let path = form.join("Ext/Form.xml");
+    let xml = fs::read_to_string(src.join(&path)).unwrap();
+    let noop = dir.join("noop.cfe");
+    success(overlay(&base, &noop, &src.join(&path), &key, "8.3.27"));
+    let original = decode(&fs::read(&base).unwrap(), "stored extension");
+    let retained = decode(&fs::read(noop).unwrap(), "retained extension");
+    for name in [key.as_str(), "configinfo"] {
+        assert_eq!(
+            original.entry(name).unwrap().packed_payload(),
+            retained.entry(name).unwrap().packed_payload()
+        );
+    }
+    let (outer, snapshot) = xml.split_once("<BaseForm ").unwrap();
+    let changed = format!(
+        "{outer}<BaseForm {}",
+        snapshot.replace(">ПриОткрытии<", ">ChangedBase<")
+    );
+    assert_ne!(xml, changed);
+    fs::write(src.join(&path), &changed).unwrap();
+    success(overlay(&base, &out, &src.join(&path), &key, "8.3.27"));
+    export(&out, &back, "8.3.27");
+    assert!(ibcmd_xml::equal_ignoring_source_formatting(
+        changed.as_bytes(),
+        &fs::read(back.join(&path)).unwrap()
+    ));
+
+    let missing = xml.replacen("<Attributes/>", r#"<ChildItems>
+        <CheckBoxField name="FlagField" id="1"><DataPath>Flag</DataPath>
+        <ContextMenu name="FlagMenu" id="2"/><ExtendedTooltip name="FlagTip" id="3"/></CheckBoxField>
+        </ChildItems><Attributes/>"#, 1);
+    assert_ne!(xml, missing);
+    fs::write(src.join(&path), missing).unwrap();
+    let refused = dir.join("missing.cfe");
+    rejected(
+        overlay(&base, &refused, &src.join(&path), &key, "8.3.27"),
+        &refused,
+        "main configuration",
+    );
+}
+
+#[test]
+fn only_the_requested_body_is_rendered_and_supplies_its_own_picture() {
+    let dir = common::Scratch::new("overlay-items");
+    let src = dir.join("src");
+    let fresh = dir.join("fresh.cf");
+    let stored = dir.join("stored.cf");
+    let export_dir = dir.join("export");
+    let result = dir.join("result.cf");
+    let expected = dir.join("expected.cf");
+    let platform = "8.3.27";
+    tree(&src, "2.20", "Version8_3_27");
+    let config = src.join("Configuration.xml");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        original.replace(
+            "<CommonForm>Probe</CommonForm>",
+            "<CommonForm>Probe</CommonForm><CommonForm>Other</CommonForm>",
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(src.join("CommonForms/Other/Ext")).unwrap();
+    let descriptor = fs::read_to_string(src.join("CommonForms/Probe.xml")).unwrap();
+    fs::write(
+        src.join("CommonForms/Other.xml"),
+        descriptor
+            .replace("Probe", "Other")
+            .replace(KEY.trim_end_matches(".0"), OTHER.trim_end_matches(".0")),
+    )
+    .unwrap();
+    fs::copy(src.join(FORM), src.join("CommonForms/Other/Ext/Form.xml")).unwrap();
+
+    let picture = Path::new("CommonForms/Probe/Ext/Form/Items/Press/Picture.png");
+    fs::create_dir_all(src.join(picture).parent().unwrap()).unwrap();
+    let png = super::decode_base64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    );
+    fs::write(src.join(picture), &png).unwrap();
+    let xml = fs::read_to_string(src.join(FORM)).unwrap();
+    fs::write(
+        src.join(FORM),
+        xml.replace(
+            "</CommandName>",
+            "</CommandName><Picture><xr:Abs>Picture.png</xr:Abs></Picture>",
+        ),
+    )
+    .unwrap();
+    bootstrap(&src, &fresh, platform);
+    export(&fresh, &export_dir, platform);
+    assert_eq!(fs::read(export_dir.join(picture)).unwrap(), png);
+    mark(&fresh, &stored);
+
+    let edit = fs::read_to_string(export_dir.join(FORM))
+        .unwrap()
+        .replace("BeforeTitle", "WithPicture");
+    assert!(edit.contains("WithPicture") && edit.contains("Picture.png"));
+    fs::write(src.join(FORM), &edit).unwrap();
+    bootstrap(&src, &expected, platform);
+    // Supply a detached XML file with no Items beside it.
+    let detached = dir.join("Form.xml");
+    fs::write(&detached, edit).unwrap();
+    success(overlay(&stored, &result, &detached, KEY, platform));
+    assert_eq!(body(&result, KEY), body(&expected, KEY));
+    assert_eq!(
+        body(&result, OTHER).as_slice(),
+        b"unreadable unselected form"
+    );
+}

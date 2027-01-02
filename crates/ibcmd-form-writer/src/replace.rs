@@ -78,8 +78,7 @@ pub fn replace_form_body(
     };
     let actual = export(&candidate.blob).context("cannot export rebuilt Form.xml")?;
     if !ibcmd_xml::equal_ignoring_source_formatting(xml, &actual)
-        && !ibcmd_xml::source_defaults::form_source_input_equal(xml, &actual)
-        && !ibcmd_xml::source_defaults::managed_form_load_equal(xml, &actual)
+        && !ibcmd_xml::source_defaults::overlay_form_readback_equal(xml, &actual)
     {
         let difference = ibcmd_xml::readback_difference(xml, &actual)
             .unwrap_or_else(|| "invalid Form.xml".to_owned());

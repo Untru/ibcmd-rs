@@ -624,7 +624,7 @@ impl ExtensionContext {
         }
     }
 
-    fn form_event_error(&self, row: &str) -> Option<String> {
+    pub(super) fn form_event_error(&self, row: &str) -> Option<String> {
         self.form_event_errors.lock().ok()?.get(row).cloned()
     }
 

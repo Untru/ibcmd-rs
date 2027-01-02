@@ -24,6 +24,8 @@ use ibcmd_rs::module_blob::unpack_module_blob_text;
 use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
 use serde_json::Value;
 
+mod rebuild;
+
 const PROFILE: &str = "storage:mssql-config-configsave";
 const MODULE_KEY: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.0";
 const ASSET_KEY: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.0";
@@ -226,43 +228,31 @@ fn unchanged_table_preserves_the_platform_fixture_body() {
 }
 
 #[test]
-fn table_top_changes_only_the_command_bar_slot() {
+fn table_edits_and_omissions_use_import_defaults() {
     let (base, xml) = table_compiler_input();
-    let (candidate, body) = overlay_table(&base, &xml);
-    let top = xml.replace("<CommandBarLocation>None", "<CommandBarLocation>Top");
-    let changed = overlay_table(&candidate, &top).1;
-    let text = std::str::from_utf8(&body).unwrap();
-    let start = text.find("{55,").unwrap();
-    let fields = ibcmd_form_body::record_text::scan_braced_fields(text, start).unwrap();
-    assert_eq!(&text[fields[18].clone()], "1");
-    let mut expected = text.to_owned();
-    expected.replace_range(fields[8].clone(), "2");
-    assert_eq!(changed, expected.as_bytes());
-}
-
-#[test]
-fn only_explicit_table_defaults_change_the_stored_values() {
-    let (base, xml) = table_compiler_input();
-    let explicit = xml.replace(
-        "<CommandBarLocation>None</CommandBarLocation>",
-        "<CommandBarLocation>Auto</CommandBarLocation><ChangeRowOrder>true</ChangeRowOrder>",
-    );
-    let absent = xml.replace("<CommandBarLocation>None</CommandBarLocation>", "");
-    let edited = xml.replacen(
+    let location = "<CommandBarLocation>None</CommandBarLocation>";
+    let top = xml.replace(location, "<CommandBarLocation>Top</CommandBarLocation>");
+    let edited = top.replacen(
         "<DataPath>",
         "<ChangeRowOrder>false</ChangeRowOrder><DataPath>",
         1,
     );
-    let (previous, preserved) = overlay_table(&base, &edited);
-    assert_eq!(overlay_table(&previous, &absent).1, preserved);
-    let mut expected = String::from_utf8(preserved).unwrap();
-    let start = expected.find("{55,").unwrap();
-    let fields = ibcmd_form_body::record_text::scan_braced_fields(&expected, start).unwrap();
-    for slot in [8, 18] {
-        assert_eq!(&expected[fields[slot].clone()], "0");
-        expected.replace_range(fields[slot].clone(), "1");
+    let (previous, changed) = overlay_table(&base, &edited);
+    let absent = xml.replace(location, "");
+    let reset = overlay_table(&previous, &absent).1;
+    assert_eq!(reset, overlay_table(&base, &absent).1);
+    let explicit = xml.replace(
+        location,
+        "<CommandBarLocation>Auto</CommandBarLocation><ChangeRowOrder>true</ChangeRowOrder>",
+    );
+    assert_eq!(reset, overlay_table(&previous, &explicit).1);
+    for (bytes, bar, order) in [(changed, "2", "0"), (reset, "1", "1")] {
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let start = text.find("{55,").unwrap();
+        let fields = ibcmd_form_body::record_text::scan_braced_fields(text, start).unwrap();
+        assert_eq!(&text[fields[8].clone()], bar);
+        assert_eq!(&text[fields[18].clone()], order);
     }
-    assert_eq!(overlay_table(&previous, &explicit).1, expected.as_bytes());
 }
 
 #[test]
@@ -291,7 +281,17 @@ fn every_native_form_xml_fixture_overlays_its_own_body_verbatim() {
             .find(|entry| sha256_hex(entry.unpacked_payload()) == expected)
             .unwrap();
         let source = String::from_utf8(read("native-form.xml.b64")).unwrap();
-        let (_, body) = overlay_form(&base, &source, entry.logical_key().as_str());
+        let key = entry.logical_key().as_str();
+        let (result, body) = overlay_form(&base, &source, key);
+        assert_eq!(
+            decode(&result, "round trip")
+                .entry(key)
+                .unwrap()
+                .packed_payload(),
+            entry.packed_payload(),
+            "{}",
+            dir.display()
+        );
         assert_eq!(
             body.as_slice(),
             entry.unpacked_payload(),

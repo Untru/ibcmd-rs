@@ -4486,36 +4486,13 @@ fn prepare_dump_rows(
         .iter()
         .map(|row| row.file_name.clone())
         .collect::<BTreeSet<_>>();
-    let needs_standalone_refs =
-        file_names_have_standalone_content_asset(file_names_owned.iter().map(String::as_str));
-    let needs_source_layout_refs = !write_binary_rows;
-    let standalone_required_refs = if needs_standalone_refs && !extract_metadata_xml {
-        standalone_content_reference_uuids_from_config_rows(&rows)
+    let overlay_inputs = if let Some(batch) = overlay.as_deref() {
+        let inputs = audit_for_model(&rows, extract_metadata_xml);
+        batch.add_predefined(&inputs.0.rows, &mut rows, &mut file_names_owned)?;
+        Some(inputs)
     } else {
-        BTreeSet::new()
+        None
     };
-    let (mut metadata_audit, mut descriptor_inputs) = if extract_metadata_xml
-        || extract_module_text
-        || needs_standalone_refs
-        || needs_source_layout_refs
-    {
-        audit_for_model(&rows, extract_metadata_xml)
-    } else {
-        Default::default()
-    };
-    if let Some(verified) = verified_cf {
-        // These service rows are completely validated, not unrecognized
-        // metadata or assets. Keep every other discovery miss for the
-        // ordinary strict full-source completeness proof.
-        metadata_audit
-            .misses
-            .retain(|name, _| !verified.service_rows.contains(name));
-    }
-    let metadata_texts = &metadata_audit.rows;
-    validate_index_header_revisions(metadata_texts)?;
-    if let Some(batch) = overlay.as_deref() {
-        batch.add_predefined(metadata_texts, &mut rows, &mut file_names_owned)?;
-    }
     let mut versions_blob = config_versions_blob(&rows)?;
     let check_archive = || {
         check_reference_inventory(
@@ -4537,6 +4514,35 @@ fn prepare_dump_rows(
         }
         _ => false,
     };
+    let needs_standalone_refs =
+        file_names_have_standalone_content_asset(file_names_owned.iter().map(String::as_str));
+    let needs_source_layout_refs = !write_binary_rows;
+    let standalone_required_refs = if needs_standalone_refs && !extract_metadata_xml {
+        standalone_content_reference_uuids_from_config_rows(&rows)
+    } else {
+        BTreeSet::new()
+    };
+    let (mut metadata_audit, mut descriptor_inputs) = if let Some(inputs) = overlay_inputs {
+        inputs
+    } else if extract_metadata_xml
+        || extract_module_text
+        || needs_standalone_refs
+        || needs_source_layout_refs
+    {
+        audit_for_model(&rows, extract_metadata_xml)
+    } else {
+        Default::default()
+    };
+    if let Some(verified) = verified_cf {
+        // These service rows are completely validated, not unrecognized
+        // metadata or assets. Keep every other discovery miss for the
+        // ordinary strict full-source completeness proof.
+        metadata_audit
+            .misses
+            .retain(|name, _| !verified.service_rows.contains(name));
+    }
+    let metadata_texts = &metadata_audit.rows;
+    validate_index_header_revisions(metadata_texts)?;
     if extract_metadata_xml && inventory_scope == RootMetadataInventoryScope::Full {
         validate_interfaces_with_inputs(
             metadata_texts,

@@ -56,7 +56,7 @@ pub fn rebuild_overlay_forms(
     requests: BTreeMap<&str, &[u8]>,
     extension: bool,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
-    use InfobaseConfigSourceVersion as Version;
+    use crate::legacy_version::InfobaseConfigSourceVersion as Version;
     use ibcmd_form_writer::form::load_8_5_1::{is_xml_2_21_form, is_xml_2_22_form};
 
     let mut batch = Batch {
@@ -211,7 +211,8 @@ impl Batch<'_> {
         let mut edited = false;
         for (&name, &xml) in &self.requests {
             let stored = self.entry(name)?.packed_payload();
-            let path = render(context, name, stored).with_context(|| failure_context(name))?;
+            let path = render(context, name, stored, &self.files)
+                .with_context(|| failure_context(name))?;
             let original = self
                 .files
                 .0
@@ -260,7 +261,7 @@ impl Batch<'_> {
                     if let Some(original) = before.take() {
                         return Ok(original.as_ref().clone());
                     }
-                    let path = render(context, name, blob)?;
+                    let path = render(context, name, blob, &self.files)?;
                     self.files
                         .take()?
                         .remove(&path)
@@ -275,7 +276,12 @@ impl Batch<'_> {
     }
 }
 
-fn render(context: &DumpRowContext<'_>, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+fn render(
+    context: &DumpRowContext<'_>,
+    name: &str,
+    bytes: &[u8],
+    files: &MemoryFiles,
+) -> Result<PathBuf> {
     let asset = context
         .source_assets
         .get(name)
@@ -283,7 +289,22 @@ fn render(context: &DumpRowContext<'_>, name: &str, bytes: &[u8]) -> Result<Path
         .with_context(|| format!("no managed form descriptor for {name}"))?;
     match write_source_asset(context, name, asset, bytes, None, &mut Default::default())? {
         WrittenSourceAsset::Emitted { primary_path, .. } => {
-            Ok(context.output_dir.join(primary_path))
+            let path = context.output_dir.join(primary_path);
+            // Match the standalone extension export's completion of service
+            // items and its deferred check of adopted event bindings.
+            if let Some(ext) = extension::active() {
+                if let Some(reason) = ext.form_event_error(name) {
+                    bail!("{reason}");
+                }
+                let mut files = files.0.lock().map_err(|_| anyhow!("form source lock"))?;
+                let xml = files.get_mut(&path).context("missing extension Form.xml")?;
+                if let Some(upgraded) =
+                    extension::form::upgrade_items(std::str::from_utf8(xml)?, None)
+                {
+                    *xml = Arc::new(upgraded.into_bytes());
+                }
+            }
+            Ok(path)
         }
         _ => bail!("cannot export Form.xml for {name}"),
     }

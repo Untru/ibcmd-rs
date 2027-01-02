@@ -48,7 +48,10 @@ fn unchanged_export_skips_compilation_even_for_a_read_only_form() -> Result<()> 
         false,
         |_| Ok(xml.to_vec()),
     )?;
-    assert_eq!(inflate_raw(&changed.blob)?, b"{4,{50,0},\"new\n\",0}");
+    assert_eq!(
+        inflate_raw(&changed.blob)?.as_slice(),
+        b"{4,{50,0},\"new\n\",0}"
+    );
     Ok(())
 }
 
