@@ -4389,6 +4389,8 @@ pub(crate) struct RootPatchDefaults {
     catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
     report_values: Vec<(&'static str, String)>,
     stored_empty_bag: bool,
+    table_restrictions: BTreeMap<String, (String, &'static str)>,
+    escaped_titles: BTreeMap<String, String>,
     stored_keys: Vec<String>,
 }
 
@@ -4496,7 +4498,11 @@ impl RootPatchDefaults {
 
     fn read_base(blob: &[u8], xml_2_22: bool) -> Result<Self> {
         let body = parse_form_body_blob(blob).context("cannot read stored Form root defaults")?;
-        if let Some(defaults) = Self::read_known_layout(&body.layout)? {
+        if let Some(mut defaults) = Self::read_known_layout(&body.layout)? {
+            defaults.table_restrictions = stored_table::empty_restrictions(&body.layout)?;
+            if let Some(section) = body.trailing.first() {
+                defaults.escaped_titles = stored_escaped_titles(section);
+            }
             return Ok(defaults);
         }
         let fields = scan_braced_fields(&body.layout, 0)?;
@@ -5623,11 +5629,13 @@ fn native_table_property_bag(
                 }
                 None => false,
             };
-            if table_defaults == Some(true)
+            let stored = target.and_then(|target| target.stored_restriction);
+            if (table_defaults == Some(true) || stored.is_some())
                 && bag.is_empty()
                 && item.row_picture_data_path.is_none()
                 && let Some(path) = item.data_path.as_deref()
                 && let Some(restrictions) = empty_table_restrictions(path, items, attributes)
+                && stored.is_none_or(|key| key == restrictions.0)
             {
                 bag.push(restrictions);
             } else if !omit_picture {
@@ -5953,6 +5961,7 @@ struct NativeItemTarget {
     /// Only a fresh ordinary table derives storage defaults from its handlers,
     /// excluded commands and buttons that run a standard command on it.
     fresh_table_defaults: Option<bool>,
+    stored_restriction: Option<&'static str>,
     /// Whether the item is bound to an attribute of type `cfg:DynamicList`,
     /// which is what tells two uuids of the same command name apart.
     dynamic_list: bool,
@@ -9160,6 +9169,11 @@ fn format_native_form_body_with_bindings(
             NativeItemTarget {
                 tag: item.tag.clone(),
                 id: item.id.clone(),
+                stored_restriction: defaults
+                    .table_restrictions
+                    .get(&item.name)
+                    .filter(|(id, _)| id == &item.id)
+                    .map(|(_, key)| *key),
                 fresh_table_defaults: (defaults.fresh_ordinary
                     && item.tag == FormTableSchema::XML_TAG)
                     .then_some(!item.events.is_empty() || !item.excluded_commands.is_empty()),
@@ -9186,6 +9200,7 @@ fn format_native_form_body_with_bindings(
             tag: "Form".to_string(),
             id: "0".to_string(),
             fresh_table_defaults: None,
+            stored_restriction: None,
             dynamic_list: main_attribute_class
                 == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE,
             main_table_kind: form_main_table_kind(bindings),
@@ -9327,6 +9342,7 @@ fn format_native_form_body_with_bindings(
         .collect::<Vec<_>>();
 
     let fresh_layout = defaults.fresh_ordinary;
+    let escaped_titles = std::mem::take(&mut defaults.escaped_titles);
     let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
     let one_slot_commands = defaults.one_slot_commands;
     if defaults.fresh_ordinary
@@ -9401,7 +9417,16 @@ fn format_native_form_body_with_bindings(
     let mut attributes = String::new();
     for attribute in &properties.attributes {
         let pattern = format_form_attribute_type_pattern(attribute, source)?;
-        let title = format_form_attribute_title(attribute, fresh_layout);
+        let title = if let Some(stored) = escaped_titles.get(&attribute.id) {
+            let escaped = format_form_attribute_title(attribute, true);
+            if one_c_values_equal_ignoring_ws(stored, &escaped) {
+                escaped
+            } else {
+                format_form_attribute_title(attribute, false)
+            }
+        } else {
+            format_form_attribute_title(attribute, fresh_layout)
+        };
         // Member 13 is the column count and members 14.. the column records;
         // `format_form_attribute` reads both off this vector.
         let mut columns = Vec::with_capacity(attribute.columns.len());
@@ -19823,6 +19848,30 @@ fn format_form_title_value(title: &[LocalizedString]) -> String {
     format_form_title_with(title, format_1c_string)
 }
 
+// A title edit elsewhere must preserve both literal and escaped stored text.
+fn stored_escaped_titles(section: &str) -> BTreeMap<String, String> {
+    use ibcmd_1c_text::split_1c_braced_fields as fields;
+    use ibcmd_form_schema::{FormBodyFieldRole, InitialFormAttribute, form_body_section_records};
+
+    let mut titles = BTreeMap::new();
+    if section.contains('\\')
+        && let Some(items) = fields(section, 0)
+        && let Some(records) = form_body_section_records(FormBodyFieldRole::Attributes, &items)
+    {
+        for record in &items[records] {
+            if let Some(members) = fields(record, 0)
+                && let Some(attr) = InitialFormAttribute::from_raw(&members)
+                && attr.title.contains('\\')
+                && let Some(identity) = fields(attr.identity, 0)
+                && let [id] = identity.as_slice()
+            {
+                titles.insert(id.trim().to_owned(), attr.title.to_owned());
+            }
+        }
+    }
+    titles
+}
+
 fn format_form_attribute_title(attribute: &FormXmlAttribute, fresh: bool) -> String {
     if fresh
         && attribute.type_sets.is_empty()
@@ -29683,6 +29732,36 @@ mod tests {
     }
 
     #[test]
+    fn patch_keeps_the_stored_scalar_title_spelling() -> anyhow::Result<()> {
+        let xml = format!(
+            r#"{FORM_XML_HEAD}<AutoCommandBar name="Bar" id="-1"/>
+            <Attributes><Attribute name="Note" id="1">
+            <Title><v8:item><v8:lang>en</v8:lang><v8:content>A🚀,B</v8:content></v8:item></Title>
+            <Type><v8:Type>xs:string</v8:Type></Type></Attribute></Attributes></Form>"#
+        );
+        let body = super::compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let escaped = r#"A"\d83d"\de80,B"#;
+        let literal = "A🚀,B";
+        let edit = xml.replace(
+            "<AutoCommandBar",
+            "<ReadOnly>true</ReadOnly><AutoCommandBar",
+        );
+        for spelling in [escaped, literal] {
+            let stored = super::deflate_raw(body.replace(escaped, spelling).as_bytes())?;
+            let patched = super::pack_native_form_body_blob_for_patch(
+                edit.as_bytes(),
+                None,
+                None,
+                None,
+                Some(&stored),
+            )?;
+            let raw = super::inflate_raw(&patched.blob)?;
+            assert!(std::str::from_utf8(&raw)?.contains(spelling));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn report_composer_resolves_the_generic_and_the_generated_type() -> anyhow::Result<()> {
         for (ty, expected) in [
             ("cfg:ReportObject", Some("Settings")),
@@ -29741,6 +29820,7 @@ mod tests {
                 tag: item.tag.clone(),
                 id: id.into(),
                 fresh_table_defaults: Some(true),
+                stored_restriction: None,
                 dynamic_list: false,
                 main_table_kind: None,
                 data_path: Some(path.into()),
@@ -29786,6 +29866,7 @@ mod tests {
                 tag: item.tag.clone(),
                 id: item.id.clone(),
                 fresh_table_defaults: Some(!item.events.is_empty()),
+                stored_restriction: None,
                 dynamic_list: false,
                 main_table_kind: None,
                 data_path: item.data_path.clone(),
@@ -29852,6 +29933,7 @@ mod tests {
             tag: item.tag.clone(),
             id: item.id.clone(),
             fresh_table_defaults: Some(false),
+            stored_restriction: None,
             dynamic_list: false,
             main_table_kind: None,
             data_path: item.data_path.clone(),

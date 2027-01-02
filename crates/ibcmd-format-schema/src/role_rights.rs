@@ -325,7 +325,9 @@ pub fn register_dependent_denials(
         }
         (
             "InformationRegister" | "AccumulationRegister",
-            [("Update", false)] | [("Read", true), ("Update", false), ("View", true)],
+            [("Update", false)]
+            | [("Read", true), ("Update", false)]
+            | [("Read", true), ("Update", false), ("View", true)],
         ) => (&["Edit"], false),
         _ => (&[], false),
     };
@@ -545,6 +547,12 @@ mod tests {
         assert!(missing("Catalog", &both).is_empty());
         let update = [("Read", true), ("Update", false), ("View", true)];
         assert_eq!(missing(register, &update), ["Edit"]);
+        for kind in ["InformationRegister", "AccumulationRegister"] {
+            assert_eq!(
+                missing(kind, &[("Read", true), ("Update", false)]),
+                ["Edit"]
+            );
+        }
         let mut explicit = update.to_vec();
         explicit.push(("Edit", true));
         assert!(missing(register, &explicit).is_empty());

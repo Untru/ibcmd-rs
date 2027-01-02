@@ -131,9 +131,7 @@ fn scheme_row(
     let pictures = path.with_extension("").join("Items");
     let mut row = Flowchart::new(&schema, context, owner, pictures)?.to_brace()?;
     flowchart_strings(&mut row);
-    if stores_layout_8_5_1(context)
-        || (owner == SchemeOwner::BusinessProcess && context.source.is_fresh_import_2_21())
-    {
+    if stores_layout_8_5_1(context) || context.source.is_fresh_import_2_21() {
         up_convert_primitives_8_5_1(&mut row);
     }
     Ok(Some(row))
@@ -1166,8 +1164,9 @@ mod tests {
         let carried = graphical_schema_row(&template, &context).unwrap().unwrap();
         assert_eq!(
             carried.at(&[1, 0, 1]).unwrap(),
-            &literal("{3,4,{0}}").unwrap()
+            &literal("{4,4,{0},4}").unwrap()
         );
+        assert!(super::super::brace::serialize(&carried).contains("{8,3,0,1,100}"));
     }
 
     #[test]

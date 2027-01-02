@@ -333,7 +333,29 @@ fn first_apply_checks_composer_restriction_type_and_contents() -> Result<()> {
         assert!(body.contains(&format!(r##",{key},{{"#",{kind},{payload}}}"##)));
         let types = BTreeMap::new();
         FormBodyContainer::validate_retained(&body, &types)?;
-        let nonempty = document.replace("/>", " unexpected=\"1\"/>");
+        let stored = ibcmd_module_blob::deflate_raw(body.as_bytes())?;
+        let edit = xml.replace(
+            "<AutoCommandBar name=\"Bar\"",
+            "<ReadOnly>true</ReadOnly><AutoCommandBar name=\"Bar\"",
+        );
+        let patched = ibcmd_form_writer::pack_native_form_body_blob_for_patch(
+            edit.as_bytes(),
+            None,
+            None,
+            None,
+            Some(&stored),
+        )?;
+        let layout = ibcmd_form_writer::parse_form_body_blob(&patched.blob)?.layout;
+        assert!(layout.contains(kind));
+        assert!(
+            ibcmd_form_writer::compact_1c_value(&layout)
+                .contains(&ibcmd_form_writer::compact_1c_value(&payload))
+        );
+        let root = match restriction {
+            Fields => "AvailableFieldUseRestrictions",
+            Parameters => "AvailableParameterUseRestrictions",
+        };
+        let nonempty = document.replace("/>", &format!("><item/></{root}>"));
         for invalid in [
             body.replace(kind, other.empty_document().1),
             body.replace(&payload, &token(&nonempty)),

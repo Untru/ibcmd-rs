@@ -167,6 +167,69 @@ pub(super) fn layout<'a>(text: &'a str, fields: &[Range<usize>]) -> Option<Layou
     })
 }
 
+/// A stored empty restriction can replace the picture default only on the
+/// same table and for the same kind of composer binding.
+pub(super) fn empty_restrictions(root: &str) -> Result<BTreeMap<String, (String, &'static str)>> {
+    use ibcmd_form_schema::{
+        FormControlFramingSchema as Frame, FormTableUseRestrictions as Restrictions,
+    };
+
+    let mut result = BTreeMap::new();
+    if !Restrictions::may_be_present(root) {
+        return Ok(result);
+    }
+    let mut pending = vec![root];
+    while let Some(text) = pending.pop() {
+        let fields = scan_braced_fields(text, 0)?;
+        pending.extend(
+            fields
+                .iter()
+                .map(|range| text[range.clone()].trim())
+                .filter(|value| value.starts_with('{') && Restrictions::may_be_present(value)),
+        );
+        if !fields
+            .first()
+            .is_some_and(|range| FormTableSchema::is_table_wrapper(text[range.clone()].trim()))
+        {
+            continue;
+        }
+        let Some(table) = layout(text, &fields) else {
+            continue;
+        };
+        let values = &table.values;
+        let Some((start, end)) = FormTableSchema.patch_bag_bounds(values) else {
+            continue;
+        };
+        let [key, value] = &values[start..end] else {
+            continue;
+        };
+        let Some(kind) = Restrictions::from_key(key) else {
+            continue;
+        };
+        let (key, uuid, xml) = kind.empty_document();
+        if !one_c_values_equal_ignoring_ws(value, &dynamic_list::document_field(uuid, &xml)) {
+            anyhow::bail!(StoredFormRootAdmissionError(
+                "unsupported stored table restrictions"
+            ));
+        }
+        let identity = values[Frame::IDENTITY_SLOT];
+        let ids = scan_braced_fields(identity, 0)?;
+        if let Some(id) = ids.get(Frame::IDENTITY_ID_SLOT)
+            && let Some(name) = ibcmd_form_body::form_body::parse_form_child_item_name(
+                FormTableSchema::REVISION,
+                values,
+            )
+        {
+            let previous = result.insert(name, (identity[id.clone()].trim().to_owned(), key));
+            anyhow::ensure!(
+                previous.is_none(),
+                StoredFormRootAdmissionError("ambiguous stored table restrictions")
+            );
+        }
+    }
+    Ok(result)
+}
+
 pub(crate) fn snapshot_bar_flag(
     text: &str,
     fields: &[Range<usize>],
