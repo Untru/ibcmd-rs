@@ -20676,6 +20676,7 @@ fn patch_form_layout_table(
             }
         } else {
             if target == LayoutTarget::Stored {
+                stored_table::require_default_visibility(item)?;
                 if item.table_command_bar_location.is_some()
                     || item.scalars.contains_key(FormTableSchema::CHANGE_ROW_ORDER)
                 {

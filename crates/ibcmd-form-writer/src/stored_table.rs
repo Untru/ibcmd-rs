@@ -301,6 +301,80 @@ pub(crate) fn snapshot_bar_flag(
     Ok(slot.map(|slot| fields[fields.len() - table.tail.len() + slot].clone()))
 }
 
+pub(super) fn require_default_visibility(item: &FormXmlChildItem) -> Result<()> {
+    if let Some(rights) = &item.user_visible {
+        anyhow::ensure!(
+            rights.common == Some(true) && rights.values.is_empty(),
+            "unsupported Table UserVisible without a stored visibility record"
+        );
+    }
+    Ok(())
+}
+
+fn table_visibility(
+    item: &FormXmlChildItem,
+    stored: &str,
+    bindings: &mut Bindings<'_>,
+) -> Result<Option<String>> {
+    let Some(mut rights) = item.user_visible.clone() else {
+        return Ok(None);
+    };
+    let common = rights.common.context("Table UserVisible lacks Common")?;
+    let mut missing = Vec::new();
+    for (name, _) in &mut rights.values {
+        let Some(role) = name.strip_prefix("Role.") else {
+            continue;
+        };
+        anyhow::ensure!(
+            ibcmd_1c_text::is_source_path_segment(role),
+            "invalid Table UserVisible role {name}"
+        );
+        if let Some(source) = bindings.source {
+            match source.resolve_simple_metadata_uuid(name, "Role", "Roles", "Role.") {
+                Ok(uuid) => {
+                    anyhow::ensure!(
+                        is_uuid_like_ascii(uuid.as_bytes()),
+                        "invalid Table UserVisible UUID for {name}"
+                    );
+                    *name = uuid;
+                    continue;
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(error) => return Err(error).context("cannot resolve Table UserVisible role"),
+            }
+        }
+        missing.push(name.clone());
+    }
+    if missing.is_empty() {
+        return native_rights(&rights, "Table UserVisible", None).map(Some);
+    }
+
+    // Only the UUID at an unresolved position is unknown. Never encode a
+    // replacement using a stored UUID as a guess for the missing role.
+    let matches = OverlayTableBindings::visibility_roles(stored, common).is_some_and(|old| {
+        old.len() == rights.values.len()
+            && old
+                .iter()
+                .zip(&rights.values)
+                .all(|((uuid, before), (name, after))| {
+                    Some(*before) == *after
+                        && (missing.contains(name) || name.eq_ignore_ascii_case(uuid))
+                })
+    });
+    anyhow::ensure!(
+        matches,
+        "unsupported change to Table UserVisible with unresolved roles: {}",
+        missing.join(", ")
+    );
+    for name in missing {
+        bindings.warn(item, &format!("UserVisible ({name})"));
+    }
+    Ok(None)
+}
+
 pub(super) fn edits(
     item: &FormXmlChildItem,
     wrapper: &str,
@@ -333,19 +407,21 @@ pub(super) fn edits(
     };
     let compare = FormTableSchema::is_revision_54(wrapper, fields.len());
     let mut edits = Vec::new();
-    if let Some(prefix) = prefix
-        && let Some(rights) =
-            native_user_visible(item, bindings.source).context("cannot encode Table UserVisible")?
-    {
+    if let Some(prefix) = prefix {
         // The prefix itself is absent from the normalized slot map.
         let raw = fields[prefix.prefix_slot()].clone();
-        if !one_c_values_equal_ignoring_ws(&text[raw.clone()], &rights) {
+        let stored = &text[raw.clone()];
+        if let Some(rights) = table_visibility(item, stored, bindings)?
+            && !one_c_values_equal_ignoring_ws(stored, &rights)
+        {
             anyhow::ensure!(
                 !compare,
                 "unsupported change to Table UserVisible on revision 54"
             );
             edits.push((raw, rights));
         }
+    } else {
+        require_default_visibility(item)?;
     }
     let mut put = |property: P, slot: usize, value: &str| -> Result<()> {
         let old = values[slot];
@@ -758,45 +834,109 @@ mod tests {
         Ok(())
     }
 
+    fn stored_table(visibility: Option<&str>) -> String {
+        let mut fields = vec!["0"; 99];
+        fields[0] = FormTableSchema::REVISION;
+        fields[1] = "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+        fields[5] = r#""Rows""#;
+        fields[55..61].copy_from_slice(&["{0}", "{0}", "1", "{0}", "1", "{0}"]);
+        if let Some(record) = visibility {
+            fields[4] = "1";
+            fields.insert(5, record);
+        }
+        format!("{{{}}}", fields.join(","))
+    }
+
+    fn patch_visibility(
+        original: &str,
+        common: bool,
+        roles: &[(&str, bool)],
+    ) -> Result<(String, Option<String>)> {
+        use std::fmt::Write;
+        let mut values = String::new();
+        for (name, value) in roles {
+            write!(values, r#"<xr:Value name="{name}">{value}</xr:Value>"#)?;
+        }
+        let xml = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+                <ChildItems><Table name="Rows" id="1">
+                    <UserVisible><xr:Common>{common}</xr:Common>{values}</UserVisible>
+                </Table></ChildItems>
+            </Form>"#
+        );
+        let properties =
+            adopted_form::parse_template_form_for(xml.as_bytes(), FormReadMode::Stored)?;
+        let attributes = BTreeMap::new();
+        let mut bindings = Bindings::new(original, &properties, None, &attributes);
+        let mut table = original.to_owned();
+        assert!(patch_form_layout_table(
+            LayoutTarget::Stored,
+            &mut table,
+            &properties.child_items[0],
+            None,
+            Some(&mut bindings),
+        )?);
+        Ok((table, bindings.summary()))
+    }
+
     #[test]
     fn stored_table_patches_only_changed_role_visibility() -> Result<()> {
         let role = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
         let old = format!(r#"{{0, {{0,{{"B",1}},1,{role},{{"B",0}}}}}}"#);
-        let mut fields = vec!["0"; 99];
-        fields[0] = FormTableSchema::REVISION;
-        fields[1] = "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
-        fields[4] = "1";
-        fields[5] = r#""Rows""#;
-        fields[55..61].copy_from_slice(&["{0}", "{0}", "1", "{0}", "1", "{0}"]);
-        fields.insert(5, &old);
-        let original = format!("{{{}}}", fields.join(","));
-        let patch = |name: &str, visible: bool| -> Result<String> {
-            let xml = format!(
-                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
-                    <ChildItems><Table name="Rows" id="1">
-                        <UserVisible><xr:Common>true</xr:Common><xr:Value name="{name}">{visible}</xr:Value></UserVisible>
-                    </Table></ChildItems>
-                </Form>"#
-            );
-            let properties =
-                adopted_form::parse_template_form_for(xml.as_bytes(), FormReadMode::Stored)?;
-            let attributes = BTreeMap::new();
-            let mut bindings = Bindings::new(&original, &properties, None, &attributes);
-            let mut table = original.clone();
-            assert!(patch_form_layout_table(
-                LayoutTarget::Stored,
-                &mut table,
-                &properties.child_items[0],
-                None,
-                Some(&mut bindings),
-            )?);
-            Ok(table)
-        };
-        assert_eq!(patch(role, false)?, original);
+        let original = stored_table(Some(&old));
+        assert_eq!(
+            patch_visibility(&original, true, &[(role, false)])?.0,
+            original
+        );
         let changed = format!(r#"{{0,{{0,{{"B",1}},1,{role},{{"B",1}}}}}}"#);
-        assert_eq!(patch(role, true)?, original.replace(&old, &changed));
-        let error = patch("Role.Missing", true).unwrap_err();
-        assert!(error.to_string().contains("UserVisible"));
+        assert_eq!(
+            patch_visibility(&original, true, &[(role, true)])?.0,
+            original.replace(&old, &changed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_role_keeps_only_matching_stored_visibility() -> Result<()> {
+        let first = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let second = "cccccccc-cccc-4ccc-accc-cccccccccccc";
+        let old = format!(r#"{{0, {{0,{{"B",1}},2,{first},{{"B",0}},{second},{{"B",1}}}}}}"#);
+        let original = stored_table(Some(&old));
+        let missing = ("Role.Missing", false);
+        let known = (second, true);
+        let (table, warning) = patch_visibility(&original, true, &[missing, known])?;
+        assert_eq!(table, original);
+        let warning = warning.context("missing visibility warning")?;
+        assert!(warning.contains("UserVisible") && warning.contains("Role.Missing"));
+
+        for (common, roles) in [
+            (false, vec![missing, known]),
+            (true, vec![missing]),
+            (true, vec![("Role.Missing", true), known]),
+            (true, vec![missing, (second, false)]),
+            (true, vec![missing, (first, true)]),
+        ] {
+            let error = patch_visibility(&original, common, &roles).unwrap_err();
+            assert!(error.to_string().contains("UserVisible"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_table_without_visibility_accepts_only_the_default() -> Result<()> {
+        let full = stored_table(None);
+        let short = r#"{55,{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb},0,0,0,"Rows"}"#;
+        for original in [full.as_str(), short] {
+            let (table, warning) = patch_visibility(original, true, &[])?;
+            assert_eq!(table, original);
+            assert_eq!(warning, None);
+            for result in [
+                patch_visibility(original, false, &[]),
+                patch_visibility(original, true, &[("Role.Missing", false)]),
+            ] {
+                assert!(result.unwrap_err().to_string().contains("UserVisible"));
+            }
+        }
         Ok(())
     }
 

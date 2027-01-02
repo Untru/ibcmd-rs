@@ -30347,6 +30347,18 @@ pub struct OverlayTableBindings {
 }
 
 impl OverlayTableBindings {
+    /// Compare the common flag and keep the overrides in export order, with
+    /// bare UUIDs even when the overlay has only a partial configuration.
+    pub fn visibility_roles(field: &str, common: bool) -> Option<Vec<(String, bool)>> {
+        if !crate::strict::valid_rights(field) {
+            return None;
+        }
+        match parse_form_rights_setting(field, &BTreeMap::new())? {
+            Some(rights) => (rights.common == common).then_some(rights.role_values),
+            None => common.then(Vec::new),
+        }
+    }
+
     pub fn from_body(body: &ParsedFormBodyBlob, names_by_id: &BTreeMap<&str, &str>) -> Self {
         let mut attributes = extract_form_body_attributes_with_dcs_type_index(
             &body.trailing,

@@ -152,10 +152,15 @@ impl MetadataSource for StubMetadataSource {
     fn resolve_simple_metadata_uuid(
         &self,
         reference: &str,
-        _expected_kind: &str,
+        expected_kind: &str,
         _folder: &str,
         _prefix: &str,
     ) -> Result<String> {
+        if expected_kind == "Role" {
+            return self.ref_uuids.get(reference).cloned().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "missing role").into()
+            });
+        }
         Err(anyhow!("unknown simple ref {reference}"))
     }
 
@@ -357,6 +362,40 @@ fn table_role_visibility_allows_an_unrelated_edit_with_or_without_restrictions()
         assert!(layout.contains(role));
         assert_eq!(layout.contains(kind), prior.contains(kind));
     }
+    Ok(())
+}
+
+#[test]
+fn stored_visibility_checks_resolved_roles_after_a_missing_role() -> Result<()> {
+    let first = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let second = "cccccccc-cccc-4ccc-accc-cccccccccccc";
+    let rights = format!(
+        r#"<UserVisible><xr:Common>true</xr:Common><xr:Value name="{first}">false</xr:Value><xr:Value name="{second}">true</xr:Value></UserVisible>"#
+    );
+    let xml = composer_table_form("Filter.FilterAvailableFields", &rights);
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+    let base = ibcmd_module_blob::deflate_raw(body.as_bytes())?;
+    let named = rights
+        .replace(first, "Role.Missing")
+        .replace(second, "Role.Known");
+    let edit = format!(
+        r#"{FORM_HEADER}<ChildItems><Table name="Grid" id="1">{named}</Table></ChildItems></Form>"#
+    );
+    let overlay = |uuid: &str| {
+        let mut source = StubMetadataSource::default();
+        source.ref_uuids.insert("Role.Known".into(), uuid.into());
+        ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+            &base,
+            edit.as_bytes(),
+            None,
+            Some(&source),
+            None,
+        )
+    };
+    let layout = ibcmd_form_writer::parse_form_body_blob(&overlay(second)?.blob)?.layout;
+    assert!(layout.contains(first) && layout.contains(second));
+    let error = overlay(first).unwrap_err();
+    assert!(format!("{error:#}").contains("Table UserVisible"));
     Ok(())
 }
 
