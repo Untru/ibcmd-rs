@@ -75,6 +75,7 @@ pub(super) struct Evidence {
     items: Vec<(bool, FormItemAsset)>,
     pub(super) handlers: FormHandlerBindings,
     pub(super) has_base: bool,
+    picture_colors: BTreeMap<(bool, String), String>,
     diagnostics: Vec<FormSourceAssetDiagnostic>,
     pub(super) base_diagnostics: Vec<FormSourceAssetDiagnostic>,
 }
@@ -93,6 +94,60 @@ pub(super) fn diagnostic_names(diagnostics: &[FormSourceAssetDiagnostic]) -> Str
 }
 
 impl Evidence {
+    // 2.21 aliases this colour to TextColor on export. 2.22 omits
+    // it entirely, so compare the actual 2.21 bag members by item id.
+    pub(super) fn collect_picture_colors(
+        &mut self,
+        base: bool,
+        facts: &ibcmd_form_body::layout_8_5_1::FormFactsV8_5_1,
+    ) {
+        use ibcmd_format_schema::{
+            form::{FORM_BAG_REVISIONS, UNSET_COLOR_8_3_BRACE},
+            form_v85_rules::{FACT_OBJECT_RULES, FactObject, FactSource},
+        };
+        for rule in FACT_OBJECT_RULES {
+            let (FactObject::Color, FactSource::Bag(revision, slot)) = (rule.object, rule.source)
+            else {
+                continue;
+            };
+            for (id, item) in &facts.items {
+                if item.bag_revision.as_deref() != Some(revision) {
+                    continue;
+                }
+                let Some((owner, _)) = ibcmd_form_body::layout_8_5_1::item_revision(&item.revision)
+                else {
+                    continue;
+                };
+                if FORM_BAG_REVISIONS.iter().any(|spec| {
+                    spec.owner_v8_3_rev == owner
+                        && Some(spec.kind_code) == item.kind.as_deref()
+                        && spec.bag_v8_5_1_rev == revision
+                        && spec.appended_defaults.get(slot).copied() == Some(UNSET_COLOR_8_3_BRACE)
+                }) && let Some(value) = item.bag_tail.get(slot)
+                    && value.to_text() != UNSET_COLOR_8_3_BRACE
+                {
+                    self.picture_colors
+                        .insert((base, id.clone()), value.to_text());
+                }
+            }
+        }
+    }
+
+    fn color_resets(&self, stored: &Self, name: &str, version: Version) -> Vec<String> {
+        stored
+            .picture_colors
+            .iter()
+            .filter(|(key, color)| self.picture_colors.get(*key) != Some(*color))
+            .map(|((base, id), _)| {
+                let owner = if *base { "BaseForm" } else { "Form" };
+                format!(
+                    "{name}: Form.xml {} reset {owner} item id={id} PictureColor",
+                    version.as_str()
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn collect_items(
         &mut self,
         base: bool,
@@ -723,6 +778,13 @@ impl Batch<'_> {
                         ));
                     }
                     warnings.extend(duplicate_warnings(name, xml, &actual)?);
+                    if context.source_version == Version::V2_22 {
+                        warnings.extend(rebuilt.color_resets(
+                            &stored,
+                            name,
+                            context.source_version,
+                        ));
+                    }
                     if let Some(source_version) = layout.reset_view {
                         let modern_context = DumpRowContext {
                             source_version,
@@ -749,6 +811,11 @@ impl Batch<'_> {
                                 .into_iter()
                                 .map(reset),
                         );
+                        warnings.extend(after.color_resets(
+                            &baseline,
+                            name,
+                            context.source_version,
+                        ));
                         warnings.extend(reset_warnings(name, &old, &original, &new)?);
                     }
                     Ok(actual)
@@ -846,13 +913,10 @@ impl EditLayout {
         let modern = target != FormProfile::V8_3_27;
         let legacy_xml = request == Version::V2_20;
         // An explicit 8.3 target can also reset properties of a stored 59.
-        let reset_view = (legacy_xml && (modern || stored == FormBodyRootKind::Modern)).then_some(
-            if target == FormProfile::V8_5_4 || configuration == Version::V2_22 {
-                Version::V2_22
-            } else {
-                Version::V2_21
-            },
-        );
+        // Even a classic Configuration can carry a 59 with 2.22-only
+        // document fields. The hidden 2.21 colours are read separately.
+        let reset_view = (legacy_xml && (modern || stored == FormBodyRootKind::Modern))
+            .then_some(Version::V2_22);
         Ok(Self {
             target,
             promote_to: (legacy_xml && modern).then_some(target),
@@ -1082,12 +1146,18 @@ fn descriptor_path(context: &DumpRowContext<'_>, id: &str) -> Option<PathBuf> {
 // Only report a stored value if it differs from both the 2.20 view and
 // the new 8.5 export. Walk through changed containers to name the leaf.
 fn reset_warnings(name: &str, old: &[u8], legacy: &[u8], new: &[u8]) -> Result<Vec<String>> {
-    fn matching<'a>(parent: Option<&'a XmlElement>, item: &XmlElement) -> Option<&'a XmlElement> {
-        children(parent?).find(|e| {
-            e.name() == item.name()
-                && attribute(e, "id") == attribute(item, "id")
-                && attribute(e, "name") == attribute(item, "name")
-        })
+    fn matching<'a>(
+        parent: Option<&'a XmlElement>,
+        item: &XmlElement,
+        ordinal: usize,
+    ) -> Option<&'a XmlElement> {
+        children(parent?)
+            .filter(|e| {
+                e.name() == item.name()
+                    && attribute(e, "id") == attribute(item, "id")
+                    && attribute(e, "name") == attribute(item, "name")
+            })
+            .nth(ordinal)
     }
     let old = XmlReader::from_slice(old)?;
     let legacy = XmlReader::from_slice(legacy)?;
@@ -1100,9 +1170,17 @@ fn reset_warnings(name: &str, old: &[u8], legacy: &[u8], new: &[u8]) -> Result<V
         "Form".to_owned(),
     )];
     while let Some((parent, legacy, new, path)) = pending.pop() {
+        let mut seen = BTreeMap::new();
         for item in children(parent) {
-            let visible = matching(legacy, item);
-            let actual = matching(new, item);
+            let key = (
+                item.name().raw(),
+                attribute(item, "id"),
+                attribute(item, "name"),
+            );
+            let ordinal = seen.entry(key).or_insert(0);
+            let visible = matching(legacy, item, *ordinal);
+            let actual = matching(new, item, *ordinal);
+            *ordinal += 1;
             if visible.is_some_and(|e| ibcmd_xml::source_elements_equal(e, item))
                 || actual.is_some_and(|e| ibcmd_xml::source_elements_equal(e, item))
             {
@@ -1202,6 +1280,38 @@ fn failure_context(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_comparison_distinguishes_repeated_children_and_hidden_colours() -> Result<()> {
+        let old = b"<Form><Value>A</Value><Value>B</Value></Form>";
+        let new = b"<Form><Value>X</Value><Value>Y</Value></Form>";
+        assert!(reset_warnings("key", old, old, new)?.is_empty());
+        let mut stored = Evidence::default();
+        use ibcmd_form_body::layout_8_5_1::{FormFactsV8_5_1, FormItemFactsV8_5_1, Node};
+        let mut facts = FormFactsV8_5_1::default();
+        facts.items.insert(
+            "42".into(),
+            FormItemFactsV8_5_1 {
+                revision: "48".into(),
+                kind: Some("4".into()),
+                bag_revision: Some("12".into()),
+                bag_tail: vec![Node::Leaf("0".into()), Node::Leaf("{3,0,{0}}".into())],
+                ..Default::default()
+            },
+        );
+        stored.collect_picture_colors(true, &facts);
+        assert!(
+            stored
+                .color_resets(&stored, "key", Version::V2_22)
+                .is_empty()
+        );
+        let warnings = Evidence::default().color_resets(&stored, "key", Version::V2_22);
+        assert_eq!(
+            warnings,
+            ["key: Form.xml 2.22 reset BaseForm item id=42 PictureColor"]
+        );
+        Ok(())
+    }
 
     #[test]
     fn handler_warnings_identify_reset_modes_duplicates_and_owners() -> Result<()> {

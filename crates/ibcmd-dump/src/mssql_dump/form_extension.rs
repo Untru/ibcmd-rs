@@ -139,6 +139,11 @@ pub(super) fn form_adoption(
     )? {
         Some(DetailedFormBodyExtraction::Emitted { xml, diagnostics }) => {
             if let Some(overlay) = overlay {
+                if source_version == InfobaseConfigSourceVersion::V2_22
+                    && let Some(facts) = &facts
+                {
+                    overlay.collect_picture_colors(true, facts);
+                }
                 overlay.has_base = true;
                 overlay.base_diagnostics = diagnostics;
                 if !overlay.xml_only {

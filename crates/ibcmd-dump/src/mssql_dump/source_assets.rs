@@ -2857,6 +2857,11 @@ pub(super) fn write_source_asset_inner(
                             )
                         })?;
                 converted_8_5_1 = converted;
+                if context.source_version == InfobaseConfigSourceVersion::V2_22
+                    && let Some(evidence) = overlay.as_deref_mut()
+                {
+                    evidence.collect_picture_colors(false, &facts);
+                }
                 facts_8_5_1 = Some(facts);
                 &converted_8_5_1
             } else {
