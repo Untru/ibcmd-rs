@@ -569,7 +569,7 @@ pub(crate) struct FormImports {
     warnings: std::sync::Mutex<BTreeMap<String, FormWarning>>,
     // Only the verified SQL route can defer comparison to the export
     // with all metadata names, sidecars and the selected XML dialect.
-    pub(super) staged_readback: Option<std::sync::Mutex<HashSet<String>>>,
+    pub(super) staged_readback: Option<std::sync::Mutex<BTreeMap<String, String>>>,
 }
 
 impl FormImports {
@@ -651,7 +651,10 @@ impl FormImports {
     pub(super) fn record_compatibility(&self, path: &Path, detail: &str) {
         let path = super::source_relative_path(&self.root, path);
         if let Some(paths) = &self.staged_readback {
-            paths.lock().unwrap().insert(path.clone());
+            paths
+                .lock()
+                .unwrap()
+                .insert(path.clone(), detail.to_owned());
         }
         self.warnings.lock().unwrap().insert(
             path.clone(),

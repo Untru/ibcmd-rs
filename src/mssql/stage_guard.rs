@@ -238,7 +238,7 @@ pub(super) fn verify_patch_stage(
     manifest: &SourceManifest,
     original: Option<&MetadataSourceContext>,
     rows: &[super::BulkStageRow<'_>],
-    changes: (&[String], &[String], HashSet<String>),
+    changes: (&[String], &[String], BTreeMap<String, String>),
 ) -> Result<StageVerification> {
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
     let (removed, added, stored_forms) = changes;
@@ -254,7 +254,7 @@ pub(super) fn verify_patch_stage(
         } else {
             added_forms.iter().cloned().collect()
         },
-        stored: stored_forms,
+        stored: Arc::new(stored_forms),
     };
     verify_comparison(
         &GuardRequest {
@@ -296,7 +296,7 @@ enum Comparison {
     Verify,
     Patch {
         added: HashSet<String>,
-        stored: HashSet<String>,
+        stored: Arc<BTreeMap<String, String>>,
     },
     BaseFree,
     FreshImport,
@@ -397,7 +397,7 @@ pub(crate) fn verify_staged_state_locked(
         StageKind::BaseFree => Comparison::BaseFree,
         StageKind::Patch => Comparison::Patch {
             added: request.added_forms.iter().cloned().collect(),
-            stored: HashSet::new(),
+            stored: Arc::default(),
         },
         StageKind::SparsePatch => Comparison::Verify,
     };
@@ -411,14 +411,22 @@ fn verify_comparison(
     comparison: Comparison,
 ) -> Result<StageVerification> {
     let started = Instant::now();
-    let (outcome, export) = compare_state(request, base, staged,comparison).map_err(|error| {
+    let stored = match &comparison {
+        Comparison::Patch { stored, .. } => stored.clone(),
+        _ => Arc::default(),
+    };
+    let (outcome, export) = compare_state(request, base, staged, comparison).map_err(|error| {
         let advice = if request.kind == StageKind::SparsePatch {
             SPARSE_PATCH_ADVICE
         } else {
             "Проверку можно отключить ключом --no-verify (тогда расхождения с деревом не обнаруживаются)."
         };
+        let mut reasons = String::new();
+        for (path, detail) in stored.iter() {
+            reasons.push_str(&format!("\n  {path}: {detail}"));
+        }
         anyhow!(
-            "Не удалось проверить результат загрузки: {error:#}\nЗагрузка не выполнена, в ConfigSave ничего не записано. {advice}"
+            "Не удалось проверить результат загрузки: {error:#}{reasons}\nЗагрузка не выполнена, в ConfigSave ничего не записано. {advice}"
         )
     })?;
     let total_seconds = started.elapsed().as_secs_f64();
@@ -428,6 +436,7 @@ fn verify_comparison(
             request.source_root,
             &outcome.differences,
             outcome.compared,
+            &stored,
         );
         return Err(anyhow::Error::new(
             StageRefused::new(message).with_differences(outcome.differences),
@@ -1000,7 +1009,7 @@ impl FileSink for TreeComparer {
                 compare_import_content(&relative, bytes, source, &mut warning)?
             };
             if let Comparison::Patch { stored, .. } = &self.comparison
-                && stored.contains(&relative)
+                && stored.contains_key(&relative)
             {
                 // The ordinary check above owns acceptance and handler warnings.
                 // Expand its capped diagnostic against the same import spelling.
@@ -1733,6 +1742,7 @@ fn refusal_text(
     tree: &Path,
     differences: &[FileDifference],
     compared: usize,
+    stored: &BTreeMap<String, String>,
 ) -> String {
     let mut lines = vec![format!(
         "Загрузка отменена: конфигурация базы после неё не совпала бы с деревом {} (файлов с расхождениями: {} из {}). В ConfigSave ничего не записано.",
@@ -1765,6 +1775,9 @@ fn refusal_text(
                 "  {}: файл есть в дереве, но в собранной конфигурации его нет",
                 difference.path
             )),
+        }
+        if let Some(reason) = stored.get(&difference.path) {
+            lines.push(format!("    {reason}"));
         }
     }
     if omitted > 0 {
@@ -2148,7 +2161,7 @@ mod tests {
             let (_root, mut target) = comparer(&[(path, source.as_bytes())], &[]);
             target.comparison = Comparison::Patch {
                 added: HashSet::new(),
-                stored: HashSet::from([path.to_owned()]),
+                stored: Arc::new([(path.to_owned(), "missing input".to_owned())].into()),
             };
             produce(&target, path, back.as_bytes());
             target.finish()
@@ -2174,15 +2187,23 @@ mod tests {
         let back = br#"<Form><ChildItems><InputField name="Editor" id="1">
             <DataPath>Object</DataPath><BackColor>#334455</BackColor></InputField></ChildItems></Form>"#;
         let (root, mut target) = comparer(&[(path, source)], &[]);
+        let mut forms = super::super::FormImports::new(&root);
+        forms.staged_readback = Some(Default::default());
+        forms.record_compatibility(
+            &root.join(path),
+            "retained stored layout: Roles/Missing.xml",
+        );
+        let stored = Arc::new(forms.staged_readback.unwrap().into_inner().unwrap());
         target.comparison = Comparison::Patch {
             added: HashSet::new(),
-            stored: HashSet::from([path.to_owned()]),
+            stored: stored.clone(),
         };
         produce(&target, path, back);
         let result = target.finish()?;
         for kind in [StageKind::Patch, StageKind::SparsePatch] {
-            let text = refusal_text(kind, &root, &result.differences, result.compared);
+            let text = refusal_text(kind, &root, &result.differences, result.compared, &stored);
             for detail in [
+                "Roles/Missing.xml",
                 "Editor",
                 "DataPath",
                 "TextColor",
@@ -2759,14 +2780,14 @@ mod tests {
             (
                 Comparison::Patch {
                     added: HashSet::from([PATH.to_owned()]),
-                    stored: HashSet::new(),
+                    stored: Arc::default(),
                 },
                 true,
             ),
             (
                 Comparison::Patch {
                     added: HashSet::new(),
-                    stored: HashSet::new(),
+                    stored: Arc::default(),
                 },
                 false,
             ),
@@ -3255,7 +3276,13 @@ mod tests {
                 difference: Difference::OnlyInState,
             },
         ];
-        let text = refusal_text(StageKind::Patch, Path::new("C:\\tree"), &differences, 100);
+        let text = refusal_text(
+            StageKind::Patch,
+            Path::new("C:\\tree"),
+            &differences,
+            100,
+            &BTreeMap::new(),
+        );
         let lines = text.lines().collect::<Vec<_>>();
         assert!(lines[0].starts_with("Загрузка отменена:"), "{text}");
         assert!(
@@ -3286,7 +3313,13 @@ mod tests {
                 difference: Difference::OnlyInTree,
             })
             .collect::<Vec<_>>();
-        let text = refusal_text(StageKind::Patch, Path::new("t"), &differences, 1000);
+        let text = refusal_text(
+            StageKind::Patch,
+            Path::new("t"),
+            &differences,
+            1000,
+            &BTreeMap::new(),
+        );
         assert!(text.contains("  Catalogs/C024.xml"), "{text}");
         assert!(!text.contains("Catalogs/C025.xml"), "{text}");
         assert!(text.contains("... и ещё файлов: 7"), "{text}");
