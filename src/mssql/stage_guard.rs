@@ -936,6 +936,10 @@ impl FileSink for TreeComparer {
                 }
                 if matches
                     || partial_help_doctype_matches(&relative, bytes, source)
+                    || (relative.ends_with("/Ext/Form.xml")
+                        && ibcmd_xml::source_defaults::partial_form_title_order_equal(
+                            source, bytes,
+                        ))
                     || (relative.ends_with("/Ext/Template.xml")
                         && ibcmd_xml::dcs_template_source_equivalent(source, bytes))
                 {
@@ -2750,6 +2754,36 @@ mod tests {
                 strict_import_content_equal(PATH, &state, &source, &mut None),
                 matches
             );
+        }
+    }
+
+    #[test]
+    fn partial_form_compares_the_title_in_export_order_without_losing_data() {
+        const PATH: &str = "Catalogs/Items/Forms/Edit/Ext/Form.xml";
+        let scope = "<UseForFoldersAndItems>Items</UseForFoldersAndItems>";
+        let title = "<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Edited</v8:content></v8:item></Title>";
+        for version in ["2.20", "2.21"] {
+            let form = |properties: &str| {
+                format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="{version}">{properties}<AutoCommandBar name="Bar" id="-1"/></Form>"#
+                )
+            };
+            let source = form(&format!("{scope}\r\n\t{title}"));
+            let state = form(&format!("{title}{scope}"));
+            let accepted = |input: &str, output: &str| {
+                let (_root, mut partial) = comparer(&[(PATH, input.as_bytes())], &[]);
+                partial.partial_inputs = Some(HashSet::from([PATH.to_owned()]));
+                produce(&partial, PATH, output.as_bytes());
+                partial.finish().unwrap().differences.is_empty()
+            };
+            assert!(accepted(&source, &state));
+            assert!(!accepted(&source, &state.replace("Edited", "Edited ")));
+            assert!(!accepted(&source, &state.replace(">Items<", ">Folders<")));
+            assert!(!accepted(&source, &state.replace(title, "")));
+            assert!(!accepted(
+                &form(&format!("{scope}{title}{title}")),
+                &form(&format!("{title}{scope}{title}")),
+            ));
         }
     }
 

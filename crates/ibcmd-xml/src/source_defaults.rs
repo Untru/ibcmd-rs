@@ -46,7 +46,8 @@ pub use adopted_form_titles::project_inherited_base_form_titles;
 pub use extension_readback::extension_readback_equal;
 pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{
-    managed_form_load_equal, project_form_bound_write_events, project_form_structural_readback,
+    managed_form_load_equal, partial_form_title_order_equal, project_form_bound_write_events,
+    project_form_structural_readback,
 };
 pub(crate) use table_bars::project_table_bars;
 pub use table_bars::{
