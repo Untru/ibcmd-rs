@@ -314,7 +314,9 @@ fn picture_rights_and_command_interface_follow_their_registered_rows() -> Result
             ".0",
             r#"<Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="2.20">
          <setForNewObjects>false</setForNewObjects><setForAttributesByDefault>true</setForAttributesByDefault>
-         <independentRightsOfChildObjects>false</independentRightsOfChildObjects></Rights>"#,
+         <independentRightsOfChildObjects>false</independentRightsOfChildObjects>
+         <object><name>Configuration.DcsFilterEvidence</name>
+         <right><name>ThinClient</name><value>false</value></right></object></Rights>"#,
         ),
         (
             "Subsystem",
@@ -386,6 +388,14 @@ fn picture_rights_and_command_interface_follow_their_registered_rows() -> Result
             }
         }
         assert!(originals.contains_key(&path));
+        if kind == "Role" {
+            // A default-valued right stays in storage but native export omits it.
+            assert!(!std::str::from_utf8(&originals[&path])?.contains("<right>"));
+            assert!(
+                std::str::from_utf8(&crate::module_blob::inflate_raw(&delta[&key])?)?
+                    .contains(",-1")
+            );
+        }
         assert_eq!(originals.contains_key(png), kind == "CommonPicture");
         assert_eq!(delta.len(), 1);
         assert!(!crate::module_blob::inflate_raw(&delta[&key])?.is_empty());

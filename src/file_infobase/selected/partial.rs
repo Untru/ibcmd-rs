@@ -329,7 +329,12 @@ impl Assets<'_> {
                 }
                 ("Role", SourceAssetRole::Rights) => {
                     let xml = self.input(&path)?;
-                    blob::pack_role_rights_blob_base_free(&xml, self.context)?.blob
+                    let (packed, exported) =
+                        blob::pack_role_rights_with_projection(&xml, self.context)?;
+                    // Compare the validated projection with the actual staged
+                    // export, which resolves names against the retained database.
+                    self.originals.insert(path, Arc::new(exported.into_bytes()));
+                    packed.blob
                 }
                 ("Subsystem", SourceAssetRole::CommandInterface) => {
                     let xml = self.input(&path)?;

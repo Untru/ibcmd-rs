@@ -232,6 +232,15 @@ pub fn pack_role_rights_blob_base_free(
     xml: &[u8],
     source: &MetadataSourceContext,
 ) -> Result<PackedRawDeflatedBlob> {
+    Ok(pack_role_rights_with_projection(xml, source)?.0)
+}
+
+/// Return the native XML projection only after validating it against the
+/// authored rights, including default-valued rights omitted by the reader.
+pub(crate) fn pack_role_rights_with_projection(
+    xml: &[u8],
+    source: &MetadataSourceContext,
+) -> Result<(PackedRawDeflatedBlob, String)> {
     use crate::compiler::bodies::role_rights_writer::{source_input_matches, write_role_rights};
 
     let written = write_role_rights(xml, source.role_rights_source())
@@ -253,11 +262,14 @@ pub fn pack_role_rights_blob_base_free(
         ));
     }
     let output_sha256 = hex_sha256(&blob);
-    Ok(PackedRawDeflatedBlob {
-        plain_bytes: written.plain.len(),
-        blob,
-        output_sha256,
-    })
+    Ok((
+        PackedRawDeflatedBlob {
+            plain_bytes: written.plain.len(),
+            blob,
+            output_sha256,
+        },
+        exported,
+    ))
 }
 
 /// Why a role's `Rights.xml` still needs the active base row: nothing when
