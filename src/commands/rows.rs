@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::adapters::mssql_legacy::LEGACY_MSSQL_STORAGE_PROFILE_ID;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use flate2::{Compression, write::DeflateEncoder};
@@ -155,7 +156,7 @@ fn entry(name: &str, packed: Vec<u8>, plain: Vec<u8>) -> Result<StorageEntry> {
         StoragePayloads::new(packed, plain)?,
         CompressionKind::raw_deflate(),
         StorageOrigin::new(
-            StorageProfileId::parse("storage:mssql-config-configsave")?,
+            StorageProfileId::parse(LEGACY_MSSQL_STORAGE_PROFILE_ID)?,
             StorageProvenance::new("offline managed form overlay")?,
         ),
     )?)
@@ -177,7 +178,7 @@ fn rebuild(
     let archive = decode_packed_archive(
         fs::File::open(path)?,
         limits,
-        StorageProfileId::parse("storage:mssql-config-configsave")?,
+        StorageProfileId::parse(LEGACY_MSSQL_STORAGE_PROFILE_ID)?,
     )
     .context("cannot read --base-cf")?;
     let mut decoder = PayloadDecoder::new(limits);

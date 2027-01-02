@@ -481,10 +481,35 @@ pub fn overlay_form_readback_equal(expected: &[u8], actual: &[u8]) -> bool {
         Some("2.22") => Build::V854,
         _ => return false,
     };
-    documents_equal(
-        &source.with_root(project(root, back.root(), build, true)),
-        &back,
-    )
+    let mut projected = project(root, back.root(), build, true);
+    // The form exporter always writes an Attributes section. A form
+    // without declarations can omit the final empty section on input.
+    // The overlay writer also verifies identical fresh bodies for both
+    // spellings. Never accept a missing declaration or a duplicate block.
+    if !elements(root).any(|e| e.name().raw() == "Attributes")
+        && let Some(section) = elements(back.root()).last()
+        && section.name().raw() == "Attributes"
+        && section.attributes().is_empty()
+        && section.children().is_empty()
+    {
+        let mut children = projected.children().to_vec();
+        children.push(XmlNode::Element(section.clone()));
+        projected = projected.with_children(children);
+    }
+    documents_equal(&source.with_root(projected), &back)
+}
+
+#[test]
+fn overlay_readback_allows_only_the_empty_final_attribute_section() {
+    let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><AutoCommandBar name="Bar" id="-1"/></Form>"#;
+    let matches = |section: &str| {
+        let back = form.replace("</Form>", &format!("{section}</Form>"));
+        overlay_form_readback_equal(form.as_bytes(), back.as_bytes())
+    };
+    assert!(matches("<Attributes/>"));
+    assert!(!matches("<Attributes/><Attributes/>"));
+    assert!(!matches("<Attributes><Attribute/></Attributes>"));
+    assert!(!matches("<Attributes extra='1'/>"));
 }
 
 #[test]

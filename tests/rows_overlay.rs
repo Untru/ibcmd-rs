@@ -9,7 +9,7 @@ use ibcmd_metadata_blob::pack_form_body_blob_from_form_xml_base_free;
 const KEY: &str = "00000000-0000-4000-8000-000000000003.0";
 const FILE: &str = "00000000-0000-4000-8000-000000000003.0__part0.bin";
 const FORM: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
-<AutoTitle>true</AutoTitle><AutoCommandBar name="FormCommandBar" id="-1"/><Attributes/>
+<AutoTitle>true</AutoTitle><AutoCommandBar name="FormCommandBar" id="-1"/>
 </Form>"#;
 
 fn unpack(blob: &[u8]) -> Vec<u8> {
