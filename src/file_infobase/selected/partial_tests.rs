@@ -548,6 +548,24 @@ fn partial_help_warns_for_a_missing_attachment_directory_only_on_the_rebuilt_row
 }
 
 #[test]
+fn partial_catalog_rejects_omitted_empty_and_edited_scalars_by_name() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let path = "Catalogs/CorpusList.xml";
+    let xml = fs::read_to_string(root.join(path))?;
+    for replacement in ["", "<CodeLength/>", "<CodeLength>11</CodeLength>"] {
+        fs::write(
+            root.join(path),
+            xml.replace("<CodeLength>9</CodeLength>", replacement),
+        )?;
+        let error = partial(&root, &[path], &before).unwrap_err();
+        assert!(error.to_string().contains("Catalog"), "{error:#}");
+        assert!(format!("{error:#}").contains("CodeLength"), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
 fn selecting_a_catalog_includes_its_own_help_row() -> Result<()> {
     let root = fixture()?;
     let page = "Catalogs/CorpusList/Ext/Help/ru.html";

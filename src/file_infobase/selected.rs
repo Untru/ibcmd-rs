@@ -432,9 +432,19 @@ fn plan_members(
                     .blob
                 }
                 "Catalog" | "Document" | "Form" | "Template" | "Recalculation" if partial => {
+                    if kind == "Catalog" {
+                        let retained = before
+                            .as_ref()
+                            .and_then(|files| files.get(path))
+                            .with_context(|| format!("missing stored Catalog {path}"))?;
+                        partial::check_catalog_scalars(retained, &xml)
+                            .with_context(|| format!("cannot import Catalog {path}"))?;
+                    }
                     // Preserve the physical shape. The sparse export guard below
                     // rejects edits the descriptor patcher could not represent.
-                    crate::module_blob::patch_metadata_header_blob(original, &xml)?.blob
+                    crate::module_blob::patch_metadata_header_blob(original, &xml)
+                        .with_context(|| format!("cannot patch {kind} {path}"))?
+                        .blob
                 }
                 _ => {
                     return Err(refuse(format!(

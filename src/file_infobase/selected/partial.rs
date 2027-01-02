@@ -52,6 +52,35 @@ pub(super) fn retained_descriptor(
         .with_context(|| format!("cannot verify retained descriptor {path}"))
 }
 
+/// A partial catalog selection may replace its header. Scalar edits require
+/// the full import path, even when the patch codec can encode the new value.
+pub(super) fn check_catalog_scalars(stored: &[u8], requested: &[u8]) -> Result<()> {
+    use crate::metadata_model::xml::MetadataXml;
+    use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema};
+    let old = MetadataXml::parse(stored)?;
+    let new = MetadataXml::parse(requested)?;
+    let profile = old
+        .version()
+        .and_then(ProfileId::from_xml_version)
+        .context("missing Catalog XML profile")?;
+    let stored = old
+        .object()?
+        .child("Properties")
+        .context("missing stored Catalog properties")?;
+    let requested = new
+        .object()?
+        .child("Properties")
+        .context("missing requested Catalog properties")?;
+    for field in ResolvedSchema::resolve_cached(ObjectKind::Catalog, profile).direct_scalars() {
+        let name = field.xml.tag;
+        ensure!(
+            stored.explicit_scalar(name)? == requested.explicit_scalar(name)?,
+            "partial import cannot change Catalog.{name}"
+        );
+    }
+    Ok(())
+}
+
 pub(super) struct Assets<'a> {
     pub source: &'a SelectedSource,
     pub context: &'a MetadataSourceContext,
