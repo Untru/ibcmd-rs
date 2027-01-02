@@ -200,14 +200,15 @@ fn cf_saved_by_8_5_exports_in_xml_2_21() {
 
 #[test]
 fn xml_2_21_bootstraps_into_the_cf_8_5_saved() {
+    use ibcmd_format_schema::configuration as cfg;
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+
     let scratch = Scratch::new("bootstrap");
     let original = common::fixture(CASE).join("input.cf");
     let tree = scratch.join("tree");
     export_v85(&original, &tree);
 
-    let built = scratch.join("built.cf");
-    let newer = scratch.join("1621.cf");
-    for (platform, archive) in [("8.5.1.1150", &built), ("8.5.1.1621", &newer)] {
+    let bootstrap = |platform: &str, archive: &Path| {
         let report = ok(&ibcmd_rs(&[
             "cf".as_ref(),
             "bootstrap".as_ref(),
@@ -220,7 +221,12 @@ fn xml_2_21_bootstraps_into_the_cf_8_5_saved() {
         assert_eq!(report["source_version"], "2.21");
         assert_eq!(report["target_profile"], "platform-8.5.1.1150");
         assert_eq!(report["revision"], "format15");
+    };
 
+    let projected = scratch.join("projected.cf");
+    let newer = scratch.join("1621.cf");
+    for (platform, archive) in [("8.5.1.1150", &projected), ("8.5.1.1621", &newer)] {
+        bootstrap(platform, archive);
         let rebuilt = scratch.join(&format!("rebuilt-{platform}"));
         ok(&ibcmd_rs(&[
             "cf".as_ref(),
@@ -233,8 +239,29 @@ fn xml_2_21_bootstraps_into_the_cf_8_5_saved() {
         assert_same_tree(&tree, &rebuilt);
     }
 
-    // The platform's records
+    // The fixture generator loaded cfe_base XML 2.20 with an explicit
+    // Version8_3_27 extension mode. The 2.21 export prints the reader
+    // edition instead. Reproduce the original input for the byte check.
+    let path = tree.join("Configuration.xml");
+    let xml = fs::read_to_string(&path).unwrap();
+    let reader_mode = "<ConfigurationExtensionCompatibilityMode>Version8_5_1</ConfigurationExtensionCompatibilityMode>";
+    let source_mode = "<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>";
+    assert_eq!(xml.matches(reader_mode).count(), 1);
+    fs::write(path, xml.replace(reader_mode, source_mode)).unwrap();
+    let built = scratch.join("built.cf");
+    bootstrap("8.5.1.1150", &built);
+
     let (theirs, ours) = (records(&original), records(&built));
+    // Changing that declaration alone must change exactly its stored field.
+    let mut row = parse_row_strict(&ours[CONFIGURATION_ROW]).unwrap();
+    let fields = row.as_list_mut().unwrap()[3].as_list_mut().unwrap()[1]
+        .as_list_mut()
+        .unwrap()[1]
+        .as_list_mut()
+        .unwrap();
+    let slot = cfg::property_slot(cfg::F_CONFIG_EXT_COMPAT_MODE).unwrap();
+    assert_eq!(fields[slot], Brace::num(80327));
+    fields[slot] = Brace::num(80501);
     assert_eq!(
         theirs.keys().collect::<Vec<_>>(),
         ours.keys().collect::<Vec<_>>()
@@ -264,6 +291,19 @@ fn xml_2_21_bootstraps_into_the_cf_8_5_saved() {
             .collect::<Vec<_>>()
     };
     assert_eq!(names(&ours["versions"]), names(&theirs["versions"]));
+    let mut expected = ours.clone();
+    expected.insert(CONFIGURATION_ROW.to_owned(), serialize_row(&row));
+    for archive in [&projected, &newer] {
+        let actual = records(archive);
+        assert!(actual.keys().eq(expected.keys()));
+        for (name, bytes) in &expected {
+            if name == "versions" {
+                assert_eq!(names(&actual[name]), names(bytes));
+            } else {
+                assert_eq!(&actual[name], bytes, "{name}");
+            }
+        }
+    }
     let (ours_root, theirs_root) = (
         String::from_utf8_lossy(&ours[CONFIGURATION_ROW]).into_owned(),
         String::from_utf8_lossy(&theirs[CONFIGURATION_ROW]).into_owned(),
@@ -626,10 +666,10 @@ fn form_222_bootstrap_exports_the_stored_group_in_each_dialect() {
         tree.as_os_str(),
         archive.as_os_str(),
     ]));
-    for (platform, version) in [
-        ("8.5.4", "2.22"),
-        ("8.5.1.1150", "2.21"),
-        ("8.3.27.2214", "2.20"),
+    for (platform, version, extension) in [
+        ("8.5.4", "2.22", "Version8_5_4"),
+        ("8.5.1.1150", "2.21", "Version8_5_1"),
+        ("8.3.27.2214", "2.20", "Version8_3_27"),
     ] {
         let output = scratch.join(version);
         assert_eq!(
@@ -638,6 +678,10 @@ fn form_222_bootstrap_exports_the_stored_group_in_each_dialect() {
         );
         let configuration = fs::read_to_string(output.join("Configuration.xml")).unwrap();
         assert!(configuration.contains(taxi), "{version}");
+        assert!(configuration.contains("<CompatibilityMode>Version8_3_27</CompatibilityMode>"));
+        assert!(configuration.contains(&format!(
+            "<ConfigurationExtensionCompatibilityMode>{extension}</ConfigurationExtensionCompatibilityMode>"
+        )));
         let xml = fs::read_to_string(output.join(relative)).unwrap();
         assert!(xml.contains(&format!(r#"version="{version}""#)), "{xml}");
         for property in [
