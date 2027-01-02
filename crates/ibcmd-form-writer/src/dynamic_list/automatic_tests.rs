@@ -241,6 +241,41 @@ fn hidden_keys_depend_on_the_physical_table() {
 }
 
 #[test]
+fn register_filter_keeps_unselected_dimensions_in_the_search() {
+    use super::available::{Declarations, manual_map};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let xml = "<MetaDataObject><InformationRegister><Properties><Name>Rates</Name>\
+               <WriteMode>Independent</WriteMode>\
+               <InformationRegisterPeriodicity>Second</InformationRegisterPeriodicity>\
+               </Properties><ChildObjects><Dimension><Properties><Name>Factor</Name>\
+               </Properties></Dimension><Dimension><Properties><Name>ObjectKey</Name>\
+               </Properties></Dimension></ChildObjects></InformationRegister></MetaDataObject>";
+    let text = "ВЫБРАТЬ 0 КАК A, 0 КАК H, T.Price КАК Q, 0 КАК Z, 0 КАК Я \
+                ИЗ РегистрСведений.Rates КАК T {ГДЕ T.Factor = &K}";
+    let paths = ["Rows.A", "Rows.H", "Rows.Q", "Rows.Z", "Rows.Я"]
+        .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+    let search = |text: &str| {
+        manual_map(
+            &parse(text)?,
+            "InformationRegister.Rates",
+            xml,
+            &Declarations::default(),
+            false,
+            &paths,
+        )
+    };
+    let map = search(text).unwrap();
+    assert_eq!(
+        paths
+            .each_ref()
+            .map(|(_, path)| map.required_id(path).unwrap()),
+        ["1", "3", "7", "11", "15"]
+    );
+    assert!(search(&text.replace(" ИЗ", " {ВЫБРАТЬ A, Z} ИЗ")).is_none());
+}
+
+#[test]
 fn marked_standard_names_resolve_only_when_the_canonical_field_is_available() {
     use super::available::{Declarations, manual_map};
     use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;

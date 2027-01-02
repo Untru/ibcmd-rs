@@ -1696,7 +1696,10 @@ pub(crate) mod available {
                         if projected.contains(&name.to_lowercase()) {
                             continue;
                         }
-                        if query.has_extensions() {
+                        // A selection extension can change the available
+                        // dimensions. Braced filters and joins leave them
+                        // in the search even when they are not projected.
+                        if query.extension().is_some() {
                             return None;
                         }
                         keys.insert(name);
