@@ -1,8 +1,34 @@
 //! Physical roles of existing file-base objects selected with --partial.
 use super::*;
+use crate::compiler::bodies::template::TemplateKind;
 use crate::compiler::families::assets::SourceAssetRole;
 use crate::module_blob::MetadataSourceContext;
 use crate::stored_objects::StoredObject;
+
+pub(super) type StoredShape = (crate::metadata_model::root::ConfigurationShape, bool);
+
+/// Partial import rewrites even a carried V68 template in the target
+/// layout. Do not infer the wire layout from the source's namespaces.
+pub(super) fn template_layout(
+    kind: TemplateKind,
+    platform: crate::platform::PlatformSpec,
+    shape: StoredShape,
+    version: InfobaseConfigSourceVersion,
+) -> Result<crate::platform::FormLayout> {
+    use crate::metadata_model::root::ConfigurationShape::{V68, V76};
+    let measured = matches!(
+        (platform.display(), shape),
+        ("8.3.27.2214", (V68, false))
+            | ("8.5.1.1621", (V68 | V76, false))
+            | ("8.5.4.2145", (V68, false) | (V76, true))
+    );
+    ensure!(
+        measured && platform.xml_version() == version && kind != TemplateKind::AddIn,
+        "no measured partial {kind} writer for {platform}, stored shape {shape:?}, XML {}",
+        version.as_str()
+    );
+    Ok(platform.form_layout())
+}
 
 /// An editor selection covers the top-level object. A partial import needs
 /// the exact descriptor at the end of the stored ownership chain.
@@ -268,10 +294,10 @@ impl Assets<'_> {
         owner: &StoredObject,
         xml: &[u8],
         stored: &mut StoredConfiguration,
+        shape: StoredShape,
     ) -> Result<()> {
         use crate::compiler::bodies::template::{
-            TemplateKind, TemplateSource, compile_evidenced_template,
-            compile_scalar_source_template,
+            TemplateSource, compile_evidenced_template, compile_scalar_source_template,
         };
         let declared = |xml: &[u8]| -> Result<TemplateKind> {
             let doc = crate::metadata_model::xml::MetadataXml::parse(xml)?;
@@ -284,6 +310,8 @@ impl Assets<'_> {
             Ok(TemplateKind::parse(name)?)
         };
         let kind = declared(xml)?;
+        let layout = template_layout(kind, stored.platform(), shape, self.source.version)?;
+        let modern = layout >= crate::platform::FormLayout::V8_5_1;
         ensure!(
             kind == declared(&retained_descriptor(owner, stored)?)?,
             "selected template type differs from the retained descriptor"
@@ -310,21 +338,59 @@ impl Assets<'_> {
                         number_format_hint: None,
                     },
                 )?;
-                crate::mssql::spreadsheet_template_for_platform(&bytes, packed, source)?
+                if modern {
+                    crate::mssql::modern_spreadsheet_template(packed)?
+                } else {
+                    packed
+                }
             }
-            TemplateKind::DataCompositionSchema => {
+            TemplateKind::DataCompositionSchema
+            | TemplateKind::DataCompositionAppearanceTemplate => {
+                let xml = if modern {
+                    ibcmd_1c_text::declare_palette_namespace_beside_style(bytes.as_ref().clone())
+                } else {
+                    ibcmd_xml::palette::strip_unused_palette_namespace(bytes.as_ref().clone())
+                };
+                if kind == TemplateKind::DataCompositionSchema {
+                    self.include_folder(&format!("{}/Ext/Template/", owner.folder))?;
+                    crate::mssql::compile_dcs_template_file(
+                        &self.source.held.canonical_root().join(&path),
+                        &xml,
+                        source,
+                    )?
+                } else {
+                    compile_evidenced_template(kind, TemplateSource::Bytes(&xml))?
+                }
+            }
+            TemplateKind::GeographicalSchema => {
+                let plain = ibcmd_xml::compile_geographical_schema_xml(&bytes)
+                    .map_err(|error| anyhow!("cannot compile {kind} at {path}: {error}"))?;
+                if modern {
+                    let text = crate::mssql_dump::up_convert_primitives_8_5_1_in_place(
+                        std::str::from_utf8(&plain)?,
+                    );
+                    crate::module_blob::deflate_raw(text.as_bytes())?
+                } else {
+                    crate::module_blob::deflate_raw(&plain)?
+                }
+            }
+            TemplateKind::HtmlDocument => {
                 self.include_folder(&format!("{}/Ext/Template/", owner.folder))?;
-                crate::mssql::compile_dcs_template_file(
-                    &self.source.held.canonical_root().join(&path),
-                    &bytes,
+                let props = crate::module_blob::parse_simple_metadata_xml_properties(xml)?;
+                let row = crate::mssql::html_template_source_row(
+                    &self.source.held.canonical_root().join(&owner.path),
+                    &props,
                     source,
                 )?
+                .with_context(|| format!("missing {kind} index at {path}"))?;
+                ensure!(row.body_id == key, "wrong {kind} owner at {path}");
+                row.blob
             }
             TemplateKind::GraphicalSchema => {
                 self.include_folder(&format!("{}/Ext/Template/Items/", owner.folder))?;
                 return self.model_body(owner, xml, &path);
             }
-            _ => {
+            TemplateKind::AddIn => {
                 return Err(refuse(format!(
                     "no verified partial writer for {kind} at {path}"
                 )));

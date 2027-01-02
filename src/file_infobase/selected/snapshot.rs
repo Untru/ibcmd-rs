@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 struct Snapshot {
     held: Arc<HeldSourceRoot>,
+    layout: crate::platform::FormLayout,
     descriptors: BTreeMap<PathBuf, Arc<Vec<u8>>>,
     digests: BTreeMap<String, [u8; 32]>,
 }
@@ -20,6 +21,12 @@ impl std::fmt::Debug for Snapshot {
 }
 
 impl OriginalSourceTree for Snapshot {
+    fn bound_form_layout(&self) -> Option<crate::platform::FormLayout> {
+        // Selected forms and graphical schemes are rewritten in the target
+        // layout even when unchanged records retain an older spelling.
+        Some(self.layout)
+    }
+
     fn canonical_root(&self) -> &Path {
         self.held.canonical_root()
     }
@@ -55,9 +62,11 @@ pub(super) fn context(
     source: &SelectedSource,
     before: &BTreeMap<String, Arc<Vec<u8>>>,
     selected: &BTreeSet<String>,
+    layout: crate::platform::FormLayout,
 ) -> Result<MetadataSourceContext> {
     let mut snapshot = Snapshot {
         held: source.held.clone(),
+        layout,
         descriptors: BTreeMap::new(),
         digests: BTreeMap::new(),
     };

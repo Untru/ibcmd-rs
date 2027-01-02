@@ -323,13 +323,16 @@ fn plan_published(
             )?,
         )?;
         let flags = snapshot::constant_flags(&configuration, &published)?;
+        let shape = ibcmd_metadata_model::metadata_model::root::export::stored_shape_and_v79(
+            &configuration,
+        )?;
         return ibcmd_form_writer::with_container_settings(
             move || flags.clone(),
             false,
-            || plan_members(platform, file, source, published, names),
+            || plan_members(platform, file, source, published, names, Some(shape)),
         );
     }
-    plan_members(platform, file, source, published, names)
+    plan_members(platform, file, source, published, names, None)
 }
 
 fn plan_members(
@@ -338,8 +341,9 @@ fn plan_members(
     source: &SelectedSource,
     published: BTreeMap<String, Arc<Vec<u8>>>,
     names: BTreeSet<String>,
+    shape: Option<partial::StoredShape>,
 ) -> Result<Stage> {
-    let partial = file && source.partial;
+    let partial = shape.is_some();
     let active_version = ibcmd_restructure::configuration_service::parse_version_plain(
         &ibcmd_restructure::configuration_service::inflate_complete_row(&published["version"])?,
     )?;
@@ -382,7 +386,7 @@ fn plan_members(
     let mut originals = BTreeMap::new();
     let context = before
         .as_ref()
-        .map(|files| snapshot::context(source, files, &selected))
+        .map(|files| snapshot::context(source, files, &selected, platform.form_layout()))
         .transpose()?;
     for (path, owner) in source.selection.owners().iter().zip(owners) {
         crate::cancel::check()?;
@@ -459,7 +463,7 @@ fn plan_members(
             // any unselected changes to that descriptor in the source tree.
             owner_delta.insert(id.clone(), original.as_ref().clone());
         }
-        if let Some(context) = &context {
+        if let (Some(context), Some(shape)) = (&context, shape) {
             let mut assets = partial::Assets {
                 source,
                 context,
@@ -471,7 +475,7 @@ fn plan_members(
             if matches!(kind.as_str(), "Form" | "CommonForm") {
                 assets.form(&owner, &xml)?;
             } else if kind == "Template" {
-                assets.template(&owner, &xml, &mut stored)?;
+                assets.template(&owner, &xml, &mut stored, shape)?;
             }
             if kind == "Configuration" {
                 assets.configuration_modules(&owner, &xml, &mut stored)?;

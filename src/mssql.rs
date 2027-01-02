@@ -6584,6 +6584,10 @@ pub(crate) fn spreadsheet_template_for_platform(
     {
         return Ok(packed);
     }
+    modern_spreadsheet_template(packed)
+}
+
+pub(crate) fn modern_spreadsheet_template(packed: Vec<u8>) -> Result<Vec<u8>> {
     let plain = crate::module_blob::inflate_raw(&packed)
         .context("failed to inflate a compiled spreadsheet template")?;
     let Some(text_start) = plain

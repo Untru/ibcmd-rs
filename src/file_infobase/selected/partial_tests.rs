@@ -48,20 +48,29 @@ fn partial(root: &Path, files: &[&str], published: &Rows) -> Result<BTreeMap<Str
 }
 
 fn partial_stage(root: &Path, files: &[&str], published: &Rows) -> Result<Stage> {
+    partial_on(
+        root,
+        files,
+        published,
+        crate::platform::parse("8.3.27.2214")?,
+    )
+}
+
+fn partial_on(
+    root: &Path,
+    files: &[&str],
+    published: &Rows,
+    platform: crate::platform::PlatformSpec,
+) -> Result<Stage> {
     let files = files.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let held = Arc::new(HeldSourceRoot::open_compiler_operation(root)?);
     let source = SelectedSource {
         selection: select_native_file(held.canonical_root(), &files, true)?,
         held,
-        version: InfobaseConfigSourceVersion::V2_20,
+        version: platform.xml_version(),
         partial: true,
     };
-    plan_published(
-        crate::platform::parse("8.3.27.2214")?,
-        true,
-        &source,
-        published.clone(),
-    )
+    plan_published(platform, true, &source, published.clone())
 }
 
 fn edit(root: &Path, path: &str, old: &str, new: &str) -> Result<()> {
@@ -716,6 +725,143 @@ fn sparse_report_form_initializes_the_same_hidden_state_as_a_complete_tree() -> 
 }
 
 const SCHEMA: &str = "Reports/FilterProbeReport/Templates/MainSchema/Ext/Template.xml";
+
+#[test]
+fn partial_templates_require_measured_kind_target_and_stored_shape() -> Result<()> {
+    use crate::compiler::bodies::template::TemplateKind::*;
+    use crate::metadata_model::root::ConfigurationShape::{V68, V76};
+    for (build, shape) in [
+        ("8.3.27.2214", (V68, false)),
+        ("8.5.1.1621", (V68, false)),
+        ("8.5.1.1621", (V76, false)),
+        ("8.5.4.2145", (V68, false)),
+        ("8.5.4.2145", (V76, true)),
+    ] {
+        let target = crate::platform::parse(build)?;
+        for kind in [
+            TextDocument,
+            BinaryData,
+            GraphicalSchema,
+            SpreadsheetDocument,
+            DataCompositionSchema,
+            HtmlDocument,
+            GeographicalSchema,
+            DataCompositionAppearanceTemplate,
+        ] {
+            assert_eq!(
+                partial::template_layout(kind, target, shape, target.xml_version())?,
+                target.form_layout()
+            );
+        }
+        let error =
+            partial::template_layout(AddIn, target, shape, target.xml_version()).unwrap_err();
+        assert!(error.to_string().contains("AddIn"));
+    }
+    let target = crate::platform::parse("8.5.1.1621")?;
+    let error = partial::template_layout(
+        SpreadsheetDocument,
+        target,
+        (V76, true),
+        target.xml_version(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("SpreadsheetDocument"));
+    Ok(())
+}
+
+#[test]
+fn graphical_template_uses_the_target_layout_despite_a_stale_configuration() -> Result<()> {
+    let root = fixture()?;
+    let descriptor = "Catalogs/CorpusList/Templates/Drawing.xml";
+    let body = "Catalogs/CorpusList/Templates/Drawing/Ext/Template.xml";
+    let id = "aac15091-3d45-489f-848b-806feb434c4e";
+    let sample =
+        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
+    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
+    edit(
+        &root,
+        "Catalogs/CorpusList.xml",
+        "</ChildObjects>",
+        "<Template>Drawing</Template></ChildObjects>",
+    )?;
+    fs::create_dir_all(root.join(body).parent().unwrap())?;
+    fs::write(
+        root.join(descriptor),
+        sample
+            .replace(&old, id)
+            .replace("MainSchema", "Drawing")
+            .replace("DataCompositionSchema", "GraphicalSchema"),
+    )?;
+    let drawing = include_str!(
+        "../../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/native/Catalogs/СхемыПроцессов/Templates/ШаблонЭлементаДекорация/Ext/Template.xml"
+    );
+    fs::write(
+        root.join(body),
+        drawing.replace("style:FieldBackColor", "auto"),
+    )?;
+    let before = compile(&root)?;
+    let key = format!("{id}.0");
+    for (build, colour) in [
+        ("8.3.27.2214", "{3,4,{0}}"),
+        ("8.5.1.1621", "{4,4,{0},4}"),
+        ("8.5.4.2145", "{4,4,{0},4}"),
+    ] {
+        let target = crate::platform::parse(build)?;
+        let files = partial::export_before(&before, target.xml_version())?;
+        for path in [descriptor, body] {
+            fs::write(root.join(path), files[path].as_slice())?;
+        }
+        edit(&root, body, "<GridEnabled>true", "<GridEnabled>false")?;
+        let stage = partial_on(&root, &[body], &before, target)?;
+        let row = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == key)
+            .context("missing graphical template")?;
+        let text = String::from_utf8(crate::module_blob::inflate_raw(&row.binary)?)?;
+        assert!(
+            text.split_whitespace().collect::<String>().contains(colour),
+            "{build}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_85_schema_rewrites_a_carried_template_without_a_source_palette() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let descriptor = "Reports/FilterProbeReport/Templates/MainSchema.xml";
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let target = crate::platform::parse(build)?;
+        let files = partial::export_before(&before, target.xml_version())?;
+        let sparse = TestScratch::new("partial-schema");
+        fs::create_dir_all(sparse.join(SCHEMA).parent().unwrap())?;
+        fs::write(sparse.join(descriptor), files[descriptor].as_slice())?;
+        let xml =
+            ibcmd_xml::palette::strip_unused_palette_namespace(files[SCHEMA].as_ref().clone());
+        assert!(!std::str::from_utf8(&xml)?.contains("xmlns:pal="));
+        fs::write(sparse.join(SCHEMA), xml)?;
+        edit(&sparse, SCHEMA, "web:Red", "web:Blue")?;
+        let key = format!(
+            "{}.0",
+            crate::module_blob::parse_simple_metadata_xml_properties(&files[descriptor])?.uuid
+        );
+        let stage = ibcmd_form_writer::with_container_settings(Vec::new, true, || {
+            partial_on(&sparse, &[SCHEMA], &before, target)
+        })?;
+        let row = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == key)
+            .context("missing schema body")?;
+        let bytes = crate::module_blob::inflate_raw(&row.binary)?;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains(ibcmd_1c_text::PALETTE_COLORS_NS), "{build}");
+        assert_ne!(bytes, crate::module_blob::inflate_raw(&before[&key])?);
+    }
+    Ok(())
+}
 
 #[test]
 fn partial_schema_requires_stored_type_and_style_ids() -> Result<()> {
