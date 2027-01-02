@@ -333,6 +333,20 @@ pub(super) fn edits(
     };
     let compare = FormTableSchema::is_revision_54(wrapper, fields.len());
     let mut edits = Vec::new();
+    if let Some(prefix) = prefix
+        && let Some(rights) =
+            native_user_visible(item, bindings.source).context("cannot encode Table UserVisible")?
+    {
+        // The prefix itself is absent from the normalized slot map.
+        let raw = fields[prefix.prefix_slot()].clone();
+        if !one_c_values_equal_ignoring_ws(&text[raw.clone()], &rights) {
+            anyhow::ensure!(
+                !compare,
+                "unsupported change to Table UserVisible on revision 54"
+            );
+            edits.push((raw, rights));
+        }
+    }
     let mut put = |property: P, slot: usize, value: &str| -> Result<()> {
         let old = values[slot];
         if old != value && !one_c_values_equal_ignoring_ws(old, value) {
@@ -741,6 +755,48 @@ mod tests {
             empty_restrictions(&wrap(&fields)),
             Err(error) if error.is::<StoredFormRootAdmissionError>()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_table_patches_only_changed_role_visibility() -> Result<()> {
+        let role = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let old = format!(r#"{{0, {{0,{{"B",1}},1,{role},{{"B",0}}}}}}"#);
+        let mut fields = vec!["0"; 99];
+        fields[0] = FormTableSchema::REVISION;
+        fields[1] = "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+        fields[4] = "1";
+        fields[5] = r#""Rows""#;
+        fields[55..61].copy_from_slice(&["{0}", "{0}", "1", "{0}", "1", "{0}"]);
+        fields.insert(5, &old);
+        let original = format!("{{{}}}", fields.join(","));
+        let patch = |name: &str, visible: bool| -> Result<String> {
+            let xml = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+                    <ChildItems><Table name="Rows" id="1">
+                        <UserVisible><xr:Common>true</xr:Common><xr:Value name="{name}">{visible}</xr:Value></UserVisible>
+                    </Table></ChildItems>
+                </Form>"#
+            );
+            let properties =
+                adopted_form::parse_template_form_for(xml.as_bytes(), FormReadMode::Stored)?;
+            let attributes = BTreeMap::new();
+            let mut bindings = Bindings::new(&original, &properties, None, &attributes);
+            let mut table = original.clone();
+            assert!(patch_form_layout_table(
+                LayoutTarget::Stored,
+                &mut table,
+                &properties.child_items[0],
+                None,
+                Some(&mut bindings),
+            )?);
+            Ok(table)
+        };
+        assert_eq!(patch(role, false)?, original);
+        let changed = format!(r#"{{0,{{0,{{"B",1}},1,{role},{{"B",1}}}}}}"#);
+        assert_eq!(patch(role, true)?, original.replace(&old, &changed));
+        let error = patch("Role.Missing", true).unwrap_err();
+        assert!(error.to_string().contains("UserVisible"));
         Ok(())
     }
 
