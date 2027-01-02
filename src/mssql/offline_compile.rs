@@ -922,13 +922,15 @@ mod tests {
                 expected.as_bytes()
             );
 
-            // The range writer can edit ReadOnly in isolation. Staging also
-            // needs a recognized root to exclude hidden handler bindings.
-            let updated = stage("2.21", base, source);
+            // A range edit needs only ReadOnly. Staging must also exclude
+            // hidden handlers and strictly export the resulting 8.5 layout.
+            let error = stage("2.21", base, source).unwrap_err();
             if marker == "59" {
-                assert_eq!(updated?.as_slice(), expected.as_bytes());
+                assert!(
+                    format!("{error:#}").contains("8.5 form root trailer"),
+                    "{error:#}"
+                );
             } else {
-                let error = updated.unwrap_err();
                 assert!(
                     error
                         .to_string()

@@ -588,3 +588,58 @@ fn module_only_import_splices_the_active_row_without_repacking() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn unmeasured_values_that_the_stored_writer_skips_refuse_the_import() -> Result<()> {
+    let original = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+        <AutoCommandBar name="Bar" id="-1"/><Commands><Command name="Run" id="1000001">
+        <Action>Start</Action></Command></Commands></Form>"#;
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        None,
+        None,
+        None,
+    )?;
+    for (request, reason) in [
+        (
+            original.replace("<Action>", "<Shortcut>UnknownKey</Shortcut><Action>"),
+            "UnknownKey",
+        ),
+        (
+            original.replace(
+                "<AutoCommandBar",
+                r#"<AutoCommandBar DisplayImportance="UnknownValue""#,
+            ),
+            "DisplayImportance",
+        ),
+    ] {
+        // The former readiness check propagated parse errors only. Its
+        // blocker list did not prevent an edit on a stored row.
+        let _ = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+            request.as_bytes(),
+            true,
+            0,
+            false,
+        )?;
+        let module = b"// edited";
+        let patched = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+            &stored.blob,
+            request.as_bytes(),
+            Some(module),
+            None,
+            None,
+        )?;
+        let body = crate::module_blob::parse_form_body_blob(&patched.blob)?;
+        assert_eq!(body.module_text, "// edited");
+        assert!(!body.layout.contains("UnknownValue"));
+        assert!(!body.layout.contains("UnknownKey"));
+
+        let fixture = Fixture::new();
+        fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+        fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+        fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
+        let error = stage_field(&fixture, &stored.blob, None).unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+    }
+    Ok(())
+}

@@ -22,11 +22,11 @@ apply to SQL and offline callers of the same staging function.
 | --- | --- | --- |
 | Module alone | Replace the quoted module field | Partial imports only. An empty XML file is an error. |
 | Complete standalone match | Compare strict export before compiling, splice any supplied module | No sidecars, inherited bindings, preloaded transforms or non-default handler slots. |
-| UUID storage reference without a resolver | Retry with an empty memory-only resolver | Single-object import. A bare identifier needs no metadata lookup. |
+| UUID storage reference without a resolver | Retry with a memory-only resolver containing just this form’s item files | Single-object import. A bare identifier needs no metadata lookup. |
 | Missing descriptor on a held tree | Preserve NotFound and use external bindings if supplied | Partial trees can omit role, type, style, picture, storage and other referenced files. An unreadable file is still an error. |
 | Missing input with no binding | Keep the guarded stored writer with a warning | For instance, a table can retain the same unresolved role visibility. An unverified role edit must fail. |
 | Missing implicit service controls | Keep the guarded stored writer with a warning | Partial and hand-written forms. New forms have a separate compact template path. |
-| Legacy root or unavailable stored defaults | Keep the guarded stored writer only after the handler check | No legacy roots among 5,360 measured forms, all root 50. Partial root 59 is covered synthetically. |
+| Legacy root or unavailable stored defaults | Keep the guarded stored writer only after the handler check | No legacy roots among 5,360 measured forms, all root 50. A partial root 59 without its trailer now fails strict export. |
 | Stored admission failure, invalid declaration or path, unmeasured value or document, other compiler error | Surface the writer error | Nine forms still bound removed attributes in the partial-import case in docs/import/override.md section 3.2. Both writers refused them. |
 
 The available full and partial platform imports measured row contents.
@@ -38,6 +38,69 @@ separate paths. The compact builder without a base cannot patch a stored row.
 The rights writer records 7,239 UserVisible blocks and 376 command Use
 blocks in its corpus. The settings writer records three cases of forms as
 storage. The frequencies of missing roles and unresolved UUIDs are unknown.
+
+## Static audit of unmeasured values
+
+Compared a20dab8ee (before the restriction), f5226513b and the revised
+import. All three have **184 matching source lines** under
+`crates/ibcmd-form-writer/src`. Count each line with a double quote and
+a case-insensitive match for
+`unmeasured|not measured|no measured|no 8\.5 code|cannot place|unplaceable`,
+excluding lines starting with `//` after trimming and stopping each file
+at `mod tests {`. The ranges below refer to d131cc1cb. A helper can have
+many callers. Other wording, including "unsupported", falls outside this
+count. These are static diagnostics. Runtime refusal counts are unknown.
+
+For 2.20, a parse error in the former readiness check stopped the import.
+A nonempty blocker list still allowed a stored edit. For 2.21 a projection
+failure could itself become a blocker and leave the original XML for the
+stored reader. "Edit attempted" below means **possible pass to refusal**
+whenever the stored reader and range writer accepted the input, including
+when they ignored the change. Shared validation failures stayed refusals.
+The new column applies when this is the first writer error. The same
+restriction on unmeasured values already applied at f5226513b.
+
+| Source and class | Lines | Before | Now |
+| --- | ---: | --- | --- |
+| lib.rs 1–700, measured slots and item templates | 6 | Edit attempted for writer-only checks | Refuse |
+| 701–3300, paths, UseAlways, saved data and mobile settings | 7 | Edit attempted after parsing, unresolved required patch bindings failed | Refuse unknown paths and values |
+| 3301–3940, common item properties, shortcuts, commands, rights and services | 11 | Edit attempted, retained controls could keep old settings | Refuse unknown values, missing services remain eligible |
+| 3941–4400 and 5177–5727, table records, enums, additions and events | 17 | Edit attempted subject to stored table checks | Refuse |
+| 4401–5176, root classes and property bags | 4 | Edit attempted unless destination admission failed | Refuse |
+| 5728–5949, groups, pages, popups and colours | 17 | Edit attempted, unsupported group styles could stay unchanged | Refuse |
+| 5950–6646, command targets, fonts, choices, parameters and shortcuts | 9 | Edit attempted after parsing, strict unresolved references failed | Refuse unknown values |
+| 6647–7316, field kinds, enums, periods and events | 15 | Edit attempted for writer-only checks | Refuse |
+| 7317–7866, decorations, borders, pictures, colours, events and tooltips | 14 | Edit attempted, retained items could keep old appearance | Refuse unknown values |
+| 7867–9050, link paths and typed values | 3 | Edit attempted after parsing | Refuse |
+| 9051–10000, root, bar and command values and associations | 9 | Passed for ignored bar DisplayImportance and command Shortcut on an otherwise writable row | Refuse, see unmeasured_values_that_the_stored_writer_skips_refuse_the_import |
+| 10001–10340, missing service helper | 1 | Edit attempted | Edit attempted with readback |
+| 10341–11380, strict PeriodField and unmapped properties | 17 | Shared parser refusals blocked both, writer-only checks allowed an edit attempt | Refuse |
+| 11381–17860, interface, group and metadata command references | 6 | Shared parse errors refused, otherwise edit attempted | Refuse unknown values |
+| 17861–28581, stored edit restrictions including Delete and CurrentRowUse | 3 | Refused by range writer | Still refused if reached |
+| form/load_8_5_1.rs, projected enums, colours, document fields and table modes | 5 | Projection blocker could allow edit attempt | Refuse unknown values |
+| dynamic_list.rs, DCS styles, types, tables, keys and structure | 9 | Edit attempted subject to stored DCS checks | Refuse |
+| form_chart.rs, charts, Gantt, gauges, data, labels, palette and styles | 23 | Edit attempted after parsing | Refuse |
+| form_planner.rs, planner dimensions, scale labels, lines and borders | 8 | Edit attempted after parsing | Refuse |
+
+Further acceptance boundaries outside the diagnostic count:
+
+- A present but empty Form.xml could pass as a module edit. It now fails.
+  An absent Form.xml still allows the module edit.
+- A missing style, owner or 8.5 picture could pass before f5226513b and
+  failed there. A typed missing input now permits an edit again. An
+  unreadable or malformed descriptor, invalid member, unsupported document
+  or missing declaration could pass if ignored by the former edit. Each
+  now fails when it causes the native refusal. A failed item file read
+  during the no-tree retry also fails the import.
+- An earlier missing input can hide later invalid values. A successful
+  edit now requires strict export. A partially writable but unexportable
+  row (including synthetic short root 59) changes from pass to refusal.
+  A verified patch can also change from pass to refusal on any difference
+  formerly skipped by comparison. The normal verification switch applies.
+  Without stage verification the warning enumerates differences, including
+  references that can only be exported as identifiers without name indexes.
+- Missing rows, destination admission, 2.22, non-default handlers and the
+  offline adopted-form adapter do not gain a new range fallback.
 
 ## Remaining range writes
 

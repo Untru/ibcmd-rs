@@ -52,3 +52,19 @@ report any compatibility patch for missing inputs or layout defaults.
 - **GIVEN** a stored form and only a module change
 - **WHEN** the compiler stages the module
 - **THEN** the inflated bytes outside the module field are unchanged
+
+#### Scenario: A partial import with item pictures
+- **GIVEN** a stored form, its item files and a storage UUID without a source tree
+- **WHEN** the compiler retries resolution
+- **THEN** the writer can use the supplied pictures and the UUID together
+
+#### Scenario: A stored edit skips requested changes
+- **GIVEN** a missing input that permits a stored edit
+- **WHEN** its strict export differs from Form.xml
+- **THEN** verification lists the affected elements and properties and refuses the stage
+- **AND** a route without verification or with permitted --no-verify lists the differences in a warning and continues
+
+#### Scenario: A stored edit cannot be exported
+- **GIVEN** a partial row that supports an isolated range edit
+- **WHEN** strict export of the result fails
+- **THEN** staging refuses the row even without stage verification
