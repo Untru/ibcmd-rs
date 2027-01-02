@@ -38,6 +38,7 @@ use quick_xml::name::ResolveResult;
 const DCS_SCHEMA_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/schema";
 const DCS_COMMON_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/common";
 const DCS_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/core";
+const DCS_CORE_VALUE: (Option<&[u8]>, &[u8]) = (Some(DCS_CORE_NS), b"value");
 const DCS_SETTINGS_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/settings";
 const DCS_AREA_TEMPLATE_NS: &[u8] = b"http://v8.1c.ru/8.1/data-composition-system/area-template";
 const DATA_CORE_NS: &[u8] = b"http://v8.1c.ru/8.1/data/core";
@@ -2074,7 +2075,7 @@ impl<'a> DataCompositionXmlWriter<'a> {
     /// element currently on top of the stack, so its `End` arm knows the
     /// mandatory child is already there.
     fn note_settings_parameter_value_child(&mut self, namespace: Option<&[u8]>, local: &[u8]) {
-        if namespace != Some(DCS_CORE_NS) || local != b"value" {
+        if (namespace, local) != DCS_CORE_VALUE {
             return;
         }
         if let Some(parent) = self.element_stack.last_mut()
@@ -2205,8 +2206,7 @@ impl<'a> DataCompositionXmlWriter<'a> {
                 )?;
             }
         }
-        let is_data_ui_picture_value = namespace == Some(DCS_CORE_NS)
-            && local == b"value"
+        let is_data_ui_picture_value = (namespace, local) == DCS_CORE_VALUE
             && data_composition_xsi_type_is(reader, event, DATA_UI_NS, b"Picture")?;
         if namespace == Some(DATA_CORE_NS)
             && matches!(local, b"Type" | b"TypeSet")
@@ -2304,8 +2304,7 @@ impl<'a> DataCompositionXmlWriter<'a> {
                 // ever writes.
                 if let Some(name) = data_composition_style_item_name(&value, self.object_refs) {
                     format!("style:{name}")
-                } else if namespace == Some(DCS_CORE_NS)
-                    && local == b"value"
+                } else if (namespace, local) == DCS_CORE_VALUE
                     && data_composition_xsi_type_is(reader, event, DATA_UI_NS, b"Font")?
                 {
                     self.unnamed_reference(&value, "StyleItem")?

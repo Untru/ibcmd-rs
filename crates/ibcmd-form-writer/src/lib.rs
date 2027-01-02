@@ -17701,7 +17701,7 @@ fn native_command_interface_item(
                 uuid
             } else if is_uuid_like_ascii(name.as_bytes()) {
                 name.to_string()
-            } else if let Some(source) = source.filter(|_| name.starts_with("CommandGroup.")) {
+            } else if let Some(source) = name.strip_prefix("CommandGroup.").and(source) {
                 source.resolve_metadata_reference_uuid(name)?
             } else {
                 return Err(anyhow!(

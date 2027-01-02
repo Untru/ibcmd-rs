@@ -24,7 +24,7 @@ apply to SQL and offline callers of the same staging function.
 | Complete standalone match | Compare strict export before compiling, splice any supplied module | No sidecars, inherited bindings, preloaded transforms or non-default handler slots. |
 | UUID storage reference without a resolver | Retry with a memory-only resolver containing just this form’s item files | Single-object import. A bare identifier needs no metadata lookup. |
 | Missing descriptor on a held tree | Preserve NotFound and use external bindings if supplied | Partial trees can omit role, type, style, picture, storage and other referenced files. An unreadable file is still an error. |
-| Missing input with no binding | Keep the guarded stored writer with a warning | For instance, a table can retain the same unresolved role visibility. The stored writer refuses a role edit it cannot bind. An ignored change appears in readback. |
+| Missing input with no binding | Keep the guarded stored writer with a warning | For instance, a table can retain the same unresolved role visibility. The stored writer refuses a role edit it cannot bind. Readback can expose ignored changes within the limits below. |
 | Missing implicit service controls | Keep the guarded stored writer with a warning | Partial and hand-written forms. New forms have a separate compact template path. |
 | Legacy root or unavailable stored defaults | Keep the guarded stored writer only after the handler check | No legacy roots among 5,360 measured forms, all root 50. A partial root 59 without its trailer now fails strict export. |
 | Stored admission failure, invalid declaration or path, unmeasured value or document, other compiler error | Surface the writer error | Nine forms still bound removed attributes in the partial-import case in docs/import/override.md section 3.2. Both writers refused them. |
@@ -41,8 +41,8 @@ storage. The frequencies of missing roles and unresolved UUIDs are unknown.
 
 ## Static audit of unmeasured values
 
-Compared a20dab8ee (before the restriction), f5226513b and the revised
-import. All three have **184 matching source lines** under
+Compared a20dab8ee (before the restriction), f5226513b and the import
+at 7541e3978. All three have **184 matching source lines** under
 `crates/ibcmd-form-writer/src`. Count each line with a double quote and
 a case-insensitive match for
 `unmeasured|not measured|no measured|no 8\.5 code|cannot place|unplaceable`,
@@ -92,15 +92,54 @@ Further acceptance boundaries outside the diagnostic count:
   or missing declaration could pass if ignored by the former edit. Each
   now fails when it causes the native refusal. A failed item file read
   during the no-tree retry also fails the import.
-- An earlier missing input can hide later invalid values. A successful
-  edit now requires strict export. A partially writable but unexportable
-  row (including synthetic short root 59) changes from pass to refusal.
-  A verified patch can also change from pass to refusal on any difference
-  formerly skipped by comparison. The normal verification switch applies.
-  Without stage verification the warning enumerates differences, including
-  references that can only be exported as identifiers without name indexes.
+- An earlier missing input can hide later invalid values. A damaged
+  result, including a synthetic short root 59, fails readback even when
+  stage verification is off. A missing name has separate handling below.
 - Missing rows, destination admission, 2.22, non-default handlers and the
   offline adopted-form adapter do not gain a new range fallback.
+
+## Stored edits and verification
+
+The native writer preserves a missing file through constant, register
+record set, composite owner, chart style and command group lookups. A
+successful alternative supplies the owner. Only a search in which every
+candidate returned NotFound qualifies as a missing file. An unknown member
+of a found owner, a malformed file or an unclassified failure cannot by
+itself authorize a stored edit.
+
+When SQL stage verification runs, the import records each compatibility
+form path and the reason for the edit. It compares the staged export in
+the requested scope using the ordinary import rules, including handler
+projection and native defaults such as an automatic button background.
+Only a mismatch triggers a detailed comparison of the normalized request.
+The refusal includes the missing input and every remaining difference for
+that form. If the export itself fails, it includes the recorded reasons.
+The first 25 files in SQL and the first 20 paths in file load are listed
+as usual. Only compatibility forms are also listed beyond those limits.
+A selected file import with changed objects and no Configuration.xml
+requires verification even with --no-verify or IBCMD_RS_STAGE_VERIFY=0.
+
+Without a verification stage, the import reads the edited row once with
+empty name indexes. It uses the requested XML profile and the adoption
+facts, including an embedded BaseForm when present. The 2.21 profile keeps
+the table events OnHover and OnSelectedRowsSetChange by name.
+
+- A successful read lists all comparable differences in the warning.
+  A symbolic reference facing a physical identifier or numeric binding
+  path cannot establish a loss. The diagnostic counts such references
+  under "not checked, no names". It compares explicit identifiers,
+  literal properties, missing elements and changes in group size. It
+  does not infer a mapping between named roles or types and UUIDs.
+- A dynamic list's conditional appearance may need a style item font or
+  common picture name to produce XML. The diagnostic pass retains a valid
+  unresolved reference internally while validating the remaining form.
+  If that is the only obstacle, the warning says "could not compare" and
+  identifies the reference. No such XML is published. Malformed references,
+  opaque records and other export failures still stop the import.
+
+A fresh table without handlers can omit the empty picture path. Rebuilding
+over a stored row can add `{"S",""}` in that position. This difference in
+stored defaults is invisible in Form.xml.
 
 ## SQL adopted forms
 

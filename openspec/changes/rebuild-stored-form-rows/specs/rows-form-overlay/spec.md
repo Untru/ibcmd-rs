@@ -58,13 +58,42 @@ report any compatibility patch for missing inputs or layout defaults.
 - **WHEN** the compiler retries resolution
 - **THEN** the writer can use the supplied pictures and the UUID together
 
-#### Scenario: A stored edit skips requested changes
-- **GIVEN** a missing input that permits a stored edit
-- **WHEN** its strict export differs from Form.xml
-- **THEN** verification lists the affected elements and properties and refuses the stage
-- **AND** a route without verification or with permitted --no-verify lists the differences in a warning and continues
+#### Scenario: Several candidate owners
+- **GIVEN** a composite attribute or a register record set path
+- **WHEN** lookup tries the possible owners
+- **THEN** a found owner supplies the binding context
+- **AND** only NotFound from every candidate qualifies as a missing file
 
-#### Scenario: A stored edit cannot be exported
+#### Scenario: Missing files in a partial tree
+- **GIVEN** an absent constant, register, owner, chart style or command group file
+- **WHEN** the native writer cannot resolve that reference
+- **THEN** the missing input remains typed through import
+- **AND** a malformed file or unknown member alone cannot authorize a stored edit
+
+#### Scenario: A native rewrite in a stored edit
+- **GIVEN** a stored edit with duplicate handlers or an automatic button background
+- **WHEN** the staged form passes ordinary import comparison
+- **THEN** verification accepts it with the ordinary handler warnings
+
+#### Scenario: A verified stored edit skips requested changes
+- **GIVEN** a missing input that permits a stored edit
+- **WHEN** ordinary import comparison detects a difference
+- **THEN** verification refuses the stage and names the missing input
+- **AND** it lists all remaining differences against the normalized request
+- **AND** only compatibility forms bypass the file listing limit
+
+#### Scenario: Readback without name indexes
+- **GIVEN** a stored edit without stage verification
+- **WHEN** the importer reads the result using the requested XML dialect and adoption facts
+- **THEN** it warns about every comparable difference and continues
+- **AND** it counts references requiring names separately from differences
+
+#### Scenario: A list appearance requires a name
+- **GIVEN** a valid stored list with a font or picture reference that needs a name
+- **WHEN** that missing name alone prevents readback without stage verification
+- **THEN** the import continues with a warning identifying the unresolvable reference
+
+#### Scenario: A damaged stored edit
 - **GIVEN** a partial row that supports an isolated range edit
-- **WHEN** strict export of the result fails
+- **WHEN** a malformed reference or other damage prevents export
 - **THEN** staging refuses the row even without stage verification
