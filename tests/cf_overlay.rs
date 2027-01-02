@@ -641,6 +641,23 @@ impl OverlayCodec for FixedOverlay {
     ) -> Result<Vec<u8>, String> {
         Ok(deflate(b"fixed versions"))
     }
+
+    fn requires_versions(&self) -> bool {
+        false
+    }
+
+    fn updates_configinfo(&self) -> bool {
+        true
+    }
+
+    fn update_configinfo(
+        &mut self,
+        _base: &StorageEntry,
+        changed: &[(String, Vec<u8>)],
+    ) -> Result<Vec<u8>, String> {
+        assert_eq!(changed.len(), 1);
+        Ok(deflate(sha1_base64(&changed[0].1).as_bytes()))
+    }
 }
 
 fn fixed_patch(key: &str) -> StoragePatch {
@@ -650,19 +667,19 @@ fn fixed_patch(key: &str) -> StoragePatch {
             MultipartIdentity::single(),
             StorageProvenance::new("packed comparison").unwrap(),
         ),
-        StoragePatchOutcome::compiled(deflate(b"replacement")).unwrap(),
+        StoragePatchOutcome::needs_base(StorageKey::new(key).unwrap(), "form replacement").unwrap(),
     )])
     .unwrap()
 }
 
 #[test]
 fn packed_overlay_matches_full_publication_byte_for_byte() {
-    for fixture in [
-        include_str!("fixtures/cf/format15-clean-room.cf.b64"),
-        include_str!("fixtures/cf/format16-clean-room.cf.b64"),
+    for bytes in [
+        decode_base64(include_str!("fixtures/cf/format15-clean-room.cf.b64")),
+        decode_base64(include_str!("fixtures/cf/format16-clean-room.cf.b64")),
+        base_cfe_archive(80327),
     ] {
         let temp = crate::common::Scratch::new("packed-overlay");
-        let bytes = decode_base64(fixture);
         let patch = fixed_patch("11111111-1111-4111-8111-111111111111");
         let limits = ResourceLimits::default();
         let old = temp.join("full.cf");

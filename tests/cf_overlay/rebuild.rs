@@ -96,6 +96,18 @@ fn check_upgrade(output: Output, key: &str) {
     );
 }
 
+fn assert_full_repack(base: &Path, noop: &Path) {
+    let expected = noop.with_extension("full");
+    let archive = decode(&fs::read(base).unwrap(), "full repack");
+    ibcmd_cf::writer::publish_repacked_new(
+        &archive,
+        &expected,
+        ibcmd_core::limits::ResourceLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(noop).unwrap(), fs::read(expected).unwrap());
+}
+
 fn assert_retained(before: &Path, after: &Path, key: &str) {
     let before = decode(&fs::read(before).unwrap(), "stored");
     let after = decode(&fs::read(after).unwrap(), "retained");
@@ -315,7 +327,9 @@ fn edited_form_reports_opaque_available_types_reset() {
         .into_bytes()
     });
     let tree_out = dir.join("export");
-    export(&base, &tree_out, platform);
+    // Use the known visible XML. A full export of the injected opaque
+    // value has its own completeness policy, independent of overlay.
+    export(&fresh, &tree_out, platform);
     let xml = fs::read_to_string(tree_out.join(FORM)).unwrap();
     assert!(!xml.contains("AvailableTypes"));
     fs::write(src.join(FORM), xml.replace("BeforeTitle", "AfterTitle")).unwrap();
@@ -803,6 +817,7 @@ fn unchanged_default_button_accepts_both_supported_build_spellings() {
             let out = dir.join(format!("{build}-{}.cf", platform.unwrap_or("auto")));
             unchanged(overlay_batch(&marked, &out, &[(KEY, &file)], platform));
             assert_retained(&marked, &out, KEY);
+            assert_full_repack(&marked, &out);
         }
     }
 }
@@ -964,6 +979,7 @@ fn adopted_snapshot_comes_from_the_replacement_xml() {
     unchanged(overlay_batch(&base, &modern_noop, &[(&key, &file)], None));
     assert_retained(&base, &modern_noop, &key);
     assert_retained(&base, &modern_noop, "configinfo");
+    assert_full_repack(&base, &modern_noop);
     let original = fs::read_to_string(&file).unwrap();
     let edit = original.replace(">ПриОткрытии<", ">ChangedBase<");
     assert_ne!(original, edit);
