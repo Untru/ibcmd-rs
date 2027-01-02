@@ -186,7 +186,17 @@ fn inventory_covers_outputs(tree: &Path, index: &index::TreeIndex, identical: bo
     };
     let mut listed = BTreeSet::new();
     for entry in info.entries {
-        if !identical && entry.config_version.is_empty() {
+        // A 2.22 blob stamp can differ from the raw indexed UUID. An
+        // incremental rewrite needs the exact stamp it will replace.
+        if entry.config_version.is_empty() && (!identical || index.dialect == "2.22") {
+            return false;
+        }
+        if !identical
+            && index
+                .versions
+                .get(&entry.id)
+                .is_some_and(|stamp| stamp != &entry.config_version)
+        {
             return false;
         }
         listed.insert(entry.id);

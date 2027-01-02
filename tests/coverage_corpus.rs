@@ -106,6 +106,23 @@ fn cf_inventory_keeps_uncounted_catalog_children_and_bodies() {
             sha256_hex(&bytes),
             "5b84e90a326878f7c275bdb7c477f8e8c61cd4e96ac5d55725c1ceb07bd368c3"
         );
+        // Native 8.5.1 keeps the same omissions. 8.5.4 derives the
+        // missing stamps from the uncompressed object bodies.
+        for (version, expected) in [
+            (
+                "2.21",
+                "d0b20725354483886b3be0f80b0b1466cd01665397058a80d3bdd4294394fe50",
+            ),
+            (
+                "2.22",
+                "78cdf7e2a83c108194fd12e9e30e0efe9afa529c9f98adf2e34e6a532e43067d",
+            ),
+        ] {
+            let out = temp.0.join(format!("{variant}-{version}"));
+            cf_export(&file, &out, version).unwrap();
+            let bytes = fs::read(out.join(DUMP_INFO)).unwrap();
+            assert_eq!(sha256_hex(&bytes), expected, "{variant} {version}");
+        }
     }
 }
 

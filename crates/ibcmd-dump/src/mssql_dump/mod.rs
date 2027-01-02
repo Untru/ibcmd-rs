@@ -5420,6 +5420,7 @@ fn dump_table_rows_with_options_mode(
                     ConfigDumpInfoPartialInventoryPolicy::Skip
                 },
                 ConfigDumpInfoInventory {
+                    cf_rows: Some(&rows_by_file_name),
                     emitted_rows: &manifests,
                     orphans: &orphans,
                     file_names: &file_names_owned,
@@ -5467,6 +5468,7 @@ fn dump_table_rows_with_options_mode(
                 packed_sha1,
                 ConfigDumpInfoPartialInventoryPolicy::Fail,
                 ConfigDumpInfoInventory {
+                    cf_rows: None,
                     emitted_rows: &manifests,
                     orphans: &orphans,
                     file_names: &file_names_owned,
@@ -6883,6 +6885,7 @@ fn dump_table_rows_streamed(
             VersionsBlobOrigin::MssqlConfigTable,
             ConfigDumpInfoPartialInventoryPolicy::Fail,
             ConfigDumpInfoInventory {
+                cf_rows: None,
                 emitted_rows: &[],
                 orphans: &orphans,
                 file_names: &file_names,
@@ -7229,6 +7232,7 @@ fn dump_table_rows_streamed(
                 .context("incremental export requires a verified Config inventory")?;
             let no_emitted_paths = BTreeMap::new();
             let inventory = ConfigDumpInfoInventory {
+                cf_rows: None,
                 emitted_rows: &[],
                 orphans: &orphans,
                 file_names: &file_names,
@@ -7902,6 +7906,7 @@ fn dump_table_rows_streamed(
             VersionsBlobOrigin::MssqlConfigTable,
             ConfigDumpInfoPartialInventoryPolicy::Fail,
             ConfigDumpInfoInventory {
+                cf_rows: None,
                 emitted_rows: &manifests,
                 orphans: &orphans,
                 file_names: &file_names,

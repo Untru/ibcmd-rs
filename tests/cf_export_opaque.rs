@@ -1321,6 +1321,25 @@ fn update_refreshes_the_inventory_when_only_the_count_changed() {
         fs::read_to_string(tree.join(".user/notes.txt")).unwrap(),
         "retained unindexed user file"
     );
+
+    // 8.5.4 projects a blob stamp for the short row. The raw index
+    // stamps still agree, so changing only the count must force a render.
+    let modern = temp.0.join("modern");
+    indexed(&short, &modern, "2.22");
+    let path = modern.join("ConfigDumpInfo.xml");
+    let projected = fs::read(&path).unwrap();
+    let mut legacy = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&projected).unwrap();
+    assert!(!legacy.entries[0].config_version.is_empty());
+    legacy.entries[0].config_version.clear();
+    fs::write(&path, legacy.to_native_bytes().unwrap()).unwrap();
+    success(run(&short, &modern, "2.22", &["--update"]));
+    assert_eq!(fs::read(&path).unwrap(), projected);
+    success(run(&full, &modern, "2.22", &["--update"]));
+    let control = temp.0.join("control");
+    success(run(&full, &control, "2.22", &[]));
+    let counted = fs::read(control.join("ConfigDumpInfo.xml")).unwrap();
+    assert_ne!(counted, projected);
+    assert_eq!(fs::read(path).unwrap(), counted);
 }
 
 #[test]

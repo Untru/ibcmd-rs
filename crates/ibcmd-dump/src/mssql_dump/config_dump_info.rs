@@ -96,8 +96,8 @@ pub(super) fn is_configuration_alias(id: &str, object_refs: &BTreeMap<String, St
 /// `8.5.1.1529/corpus-owned-observed-scalars`). Both origins therefore keep all
 /// pairs and mark the first `count` as [`ConfigVersionEntry::counted`].
 /// Native CF load expands the inventory and gives the remaining rows nil
-/// stamps. Export then lists them without configVersion, unlike export of
-/// a database whose own versions row still declares a short count.
+/// stamps. XML 2.20 and 2.21 omit configVersion for them. XML 2.22
+/// uses blob identities. A database with a short count omits the rows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum VersionsBlobOrigin {
     MssqlConfigTable,
@@ -141,6 +141,22 @@ impl ConfigVersionEntry {
     }
 }
 
+/// Native 8.5.4 CF load fills missing versions with the first 16 bytes
+/// of the object-store blob OID. The header counts inflated bytes.
+fn cf_blob_stamp(row: &ConfigRow) -> Result<String> {
+    use sha1::{Digest, Sha1};
+
+    let plain = inflate_raw_deflate(&row.binary_bytes()?)
+        .with_context(|| format!("cannot derive configVersion for {}", row.file_name))?;
+    let oid: [u8; 20] = Sha1::new()
+        .chain_update(format!("blob {}\0", plain.len()).as_bytes())
+        .chain_update(&plain)
+        .finalize()
+        .into();
+    let prefix = oid.first_chunk::<16>().expect("20-byte blob OID");
+    Ok(config_version(Uuid::from_bytes_le(*prefix)))
+}
+
 const NIL_CONFIG_VERSION: &str = "0000000000000000000000000000000000000000";
 
 use ibcmd_xml::config_dump_info::{
@@ -148,6 +164,7 @@ use ibcmd_xml::config_dump_info::{
 };
 
 pub(super) struct ConfigDumpInfoInventory<'a> {
+    pub(super) cf_rows: Option<&'a BTreeMap<&'a str, &'a ConfigRow>>,
     pub(super) emitted_rows: &'a [MssqlDumpRowManifest],
     pub(super) orphans: &'a OrphanDescriptors,
     pub(super) file_names: &'a BTreeSet<String>,
@@ -437,7 +454,17 @@ fn write_config_dump_info_entries(
             .into_iter()
             .map(|(id, name)| ConfigDumpChildMetadata { name, id })
             .collect();
-        let (id, config_version) = entry.into_export_pair(origin);
+        let (id, mut config_version) = entry.into_export_pair(origin);
+        if config_version.is_empty()
+            && origin == VersionsBlobOrigin::CfStorageImage
+            && source_version == InfobaseConfigSourceVersion::V2_22
+        {
+            let row = inventory
+                .cf_rows
+                .and_then(|rows| rows.get(id.as_str()))
+                .with_context(|| format!("missing CF body for configVersion [id={id}]"))?;
+            config_version = cf_blob_stamp(row)?;
+        }
         metadata.push(ConfigDumpMetadata {
             name,
             id,
