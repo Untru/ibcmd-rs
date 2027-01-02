@@ -982,6 +982,50 @@ fn sparse_list_uses_published_fields_and_configuration() -> Result<()> {
 }
 
 #[test]
+fn partial_title_edit_preserves_physical_styles_in_form_and_list_readback() -> Result<()> {
+    let root = fixture()?;
+    let path = "Catalogs/FilterProbe/Forms/ListForm/Ext/Form.xml";
+    let version = InfobaseConfigSourceVersion::V2_20;
+    let before = compile(&root)?;
+    let files = partial::export_before(&before, version)?;
+    let layout = std::str::from_utf8(&files[path])?;
+    let physical = "0:12345678-9abc-4def-8012-3456789abcde";
+    let colors = layout.replace("web:Red", physical);
+    let fonts = layout.replace("ЦветТекста", "Шрифт").replace(
+        r#"xsi:type="v8ui:Color">web:Red</dcscor:value>"#,
+        &format!(r#"xsi:type="v8ui:Font" ref="{physical}" kind="StyleItem"/>"#),
+    );
+    for xml in [colors, fonts] {
+        assert_eq!(xml.matches(physical).count(), 2);
+        let mut effective = before.clone();
+        let edited = xml.replace("Filter probe", "Edited title");
+        for input in [xml, edited] {
+            fs::write(root.join(path), input)?;
+            let delta = partial(&root, &[path], &effective)?;
+            assert_eq!(delta.len(), 5);
+            for (name, bytes) in delta {
+                effective.insert(name, Arc::new(bytes));
+            }
+        }
+        let after = partial::export_before(&effective, version)?;
+        let edited = std::str::from_utf8(&after[path])?;
+        assert!(edited.contains("Edited title"));
+        let (list, form) = edited
+            .split_once("<ConditionalAppearance>")
+            .context("missing form appearance")?;
+        let (_, list) = list
+            .split_once("<dcsset:conditionalAppearance>")
+            .context("missing list appearance")?;
+        for section in [list, form] {
+            assert_eq!(section.matches(physical).count(), 1);
+        }
+        fs::write(root.join(path), edited.replace(physical, "0:Missing"))?;
+        assert!(partial(&root, &[path], &effective).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
     let root = fixture()?;
     let published = compile(&root)?;

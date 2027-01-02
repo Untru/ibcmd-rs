@@ -2301,10 +2301,13 @@ mod tests {
     fn stored_and_partial_forms_resolve_typed_style_aliases() -> Result<()> {
         let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"
             xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core"
+            xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings"
+            xmlns:xs="http://www.w3.org/2001/XMLSchema"
             xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
             xmlns:v8ui="http://v8.1c.ru/8.1/data/ui"
             xmlns:p="http://v8.1c.ru/8.1/data/ui/style">
             <Attributes><ConditionalAppearance>
+            <dcsset:filter><dcsset:right xsi:type="xs:string">Text</dcsset:right></dcsset:filter>
             <dcscor:value xsi:type="v8ui:Color">p:Accent</dcscor:value>
             <dcscor:value xsi:type="v8ui:Font" ref="p:Caption"/>
             </ConditionalAppearance></Attributes></Form>"#;
@@ -2312,8 +2315,17 @@ mod tests {
             .replace("xmlns:p=", "xmlns:style=")
             .replace(">p:", ">style:")
             .replace("ref=\"p:", "ref=\"style:");
+        let crlf = source.replace(">Text<", ">A\r\nB<");
+        let lf = back.replace(">Text<", ">A\nB<");
+        assert!(ibcmd_xml::appearance_styles::equivalent(
+            crlf.as_bytes(),
+            lf.as_bytes()
+        ));
         for compare in [compare_stored_form, compare_partial_form] {
             assert!(compare(source, &back)?.differences.is_empty());
+            assert!(compare(&crlf, &lf)?.differences.is_empty());
+            let explicit = crlf.replace("\r\n", "&#13;\n");
+            assert_eq!(compare(&explicit, &lf)?.differences.len(), 1);
             for changed in ["Caption", "Accent", "/ui/style"] {
                 let result = compare(source, &back.replace(changed, "Other"))?;
                 assert_eq!(result.differences.len(), 1, "{changed}");
