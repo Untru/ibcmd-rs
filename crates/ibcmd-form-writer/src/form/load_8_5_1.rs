@@ -1654,8 +1654,30 @@ pub(crate) fn format_8_3_form_storage(body: &str) -> Result<String> {
     Ok(out)
 }
 
+// List appearance uses the grouped line endings of its own document writer.
+// Only preserve that representation on the typed, validated binary payload.
+fn grouped_list_appearance(members: &[Node]) -> bool {
+    let [Node::Leaf(tag), Node::Leaf(kind), Node::List(data)] = members else {
+        return false;
+    };
+    if tag != ibcmd_form_schema::automatic_list::TYPED_VALUE_TAG
+        || kind != ibcmd_format_schema::form_commands::DYNAMIC_LIST_KIND_APPEARANCE_UUID
+    {
+        return false;
+    }
+    let [Node::Leaf(text)] = data.as_slice() else {
+        return false;
+    };
+    let Some(payload) = text.strip_prefix("#base64:") else {
+        return false;
+    };
+    ibcmd_1c_text::decode_base64_mime(payload)
+        .is_some_and(|bytes| payload == ibcmd_1c_text::grouped_base64(&bytes))
+}
+
 fn normalize_8_3_storage_leaves(node: &mut Node) -> Result<()> {
     match node {
+        Node::List(members) if grouped_list_appearance(members) => {}
         Node::List(members) => {
             for member in members {
                 normalize_8_3_storage_leaves(member)?;

@@ -12927,6 +12927,7 @@ mod vertical_scroll_use_tests {
 
 /// Metadata selectors of the measured automatic dynamic-list queries.
 pub mod automatic_list {
+    pub const TYPED_VALUE_TAG: &str = "\"#\"";
     pub const COMMON_ATTRIBUTE: &str = "CommonAttribute";
     pub const CONTENT_ITEM: &str = "xr:Item";
     pub const JOURNAL_COLUMN: &str = "Column";

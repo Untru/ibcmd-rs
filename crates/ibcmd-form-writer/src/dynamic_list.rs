@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow};
-use ibcmd_1c_text::{format_1c_string as quoted, platform_base64, platform_base64_token};
+use ibcmd_1c_text::{
+    asset_base64_token, format_1c_string as quoted, grouped_base64, platform_base64_token,
+};
 use ibcmd_metadata_source::MetadataSource;
 
 #[cfg(test)]
@@ -2187,7 +2189,12 @@ pub(crate) fn catalog_query_fields(xml: &str, name: &str) -> Option<BTreeSet<Str
 fn document_field(kind: &str, document: &str) -> String {
     let mut payload = vec![0xEF, 0xBB, 0xBF];
     payload.extend_from_slice(document.as_bytes());
-    format!("{{\"#\",{kind},{}}}", platform_base64_token(&payload))
+    let token = if kind == KIND_APPEARANCE {
+        asset_base64_token(&payload)
+    } else {
+        platform_base64_token(&payload)
+    };
+    format!("{{\"#\",{kind},{token}}}")
 }
 
 const DOCUMENT_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
@@ -2268,7 +2275,7 @@ fn server_state(
         position += size;
     }
     raw.extend_from_slice(b"  ");
-    Ok(format!("{{\"S\",\"{}\"}}", platform_base64(&raw)))
+    Ok(format!("{{\"S\",\"{}\"}}", grouped_base64(&raw)))
 }
 
 use ibcmd_format_schema::form_commands::{
@@ -2731,6 +2738,22 @@ mod tests {
             manual_query_fields(&children).unwrap(),
             BTreeSet::from(["Flag".to_owned()])
         );
+    }
+
+    #[test]
+    fn list_appearance_omits_the_final_break_after_sixteen_lines_and_one() {
+        for lines in [16, 17, 18, 32, 33, 34, 48, 49, 50] {
+            // A line encodes 48 bytes. The writer prepends a three-byte BOM.
+            let text = "x".repeat(48 * lines - 3);
+            let appearance = document_field(KIND_APPEARANCE, &text);
+            let final_break = !matches!(lines, 17 | 33 | 49);
+            assert_eq!(appearance.ends_with("\r\r\n}}"), final_break);
+            let stored = crate::form::load_8_5_1::format_8_3_form_storage(&appearance).unwrap();
+            assert_eq!(
+                stored.matches("\r\r\n").count(),
+                lines - usize::from(!final_break)
+            );
+        }
     }
 
     #[test]

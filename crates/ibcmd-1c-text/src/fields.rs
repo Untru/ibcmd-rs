@@ -224,19 +224,24 @@ pub fn platform_base64(bytes: &[u8]) -> String {
     format_platform_base64(bytes, "", "", false)
 }
 
-/// Help and picture records omit the final break on a full line
-/// immediately following one or more groups of sixteen lines.
+/// List server state omits the final break on a full line immediately
+/// following one or more groups of sixteen lines.
+pub fn grouped_base64(bytes: &[u8]) -> String {
+    format_platform_base64(bytes, "", "", true)
+}
+
+/// Help, pictures and list appearance use the same grouping inside a token.
 pub fn asset_base64_token(bytes: &[u8]) -> String {
     format_platform_base64(bytes, "{#base64:", "}", true)
 }
 
-fn format_platform_base64(bytes: &[u8], prefix: &str, suffix: &str, asset: bool) -> String {
+fn format_platform_base64(bytes: &[u8], prefix: &str, suffix: &str, grouped: bool) -> String {
     let encoded = encode_base64(bytes);
     let mut token =
         String::with_capacity(prefix.len() + encoded.len() + encoded.len() / 64 * 3 + suffix.len());
     token.push_str(prefix);
     let lines = encoded.len().div_ceil(64);
-    let omit_last_break = asset && lines > 1 && lines % 16 == 1;
+    let omit_last_break = grouped && lines > 1 && lines % 16 == 1;
     for (index, line) in encoded.as_bytes().chunks(64).enumerate() {
         token.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
         if line.len() == 64 && !(omit_last_break && index + 1 == lines) {
