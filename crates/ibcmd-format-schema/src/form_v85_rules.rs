@@ -340,6 +340,71 @@ pub const FORM_FIELD_TAGS: &[&str] = &[
 /// shows a settings composer's user settings (`ComplexSettingsViewMode`).
 pub const COMPLEX_SETTINGS_VIEW_MODE_TYPE_UUID: &str = "2eb62aaa-e6c1-48b6-a047-435354d5ae82";
 
+/// Defaults observed on a field's directly bound table with a table handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceTableDefaults {
+    Empty,
+    PicturePath,
+    RowFilterAndPicturePath,
+}
+
+impl ServiceTableDefaults {
+    pub fn for_handler(binding: Option<&str>) -> Self {
+        use crate::builtin_types::{GANTT_CHART_TYPE_UUID, builtin_type_id};
+
+        match binding {
+            Some("v8:ValueTable") => Self::RowFilterAndPicturePath,
+            Some("v8:ValueTree" | "v8:ValueListType") => Self::PicturePath,
+            Some(ty) if builtin_type_id(ty) == Some(GANTT_CHART_TYPE_UUID) => Self::PicturePath,
+            _ => Self::Empty,
+        }
+    }
+}
+
+/// Revision 73 stores the location in the table head and visibility in
+/// two tail members. An omitted visibility is set only on field services.
+pub struct TableCommandBar {
+    pub location: Option<&'static str>,
+    pub set: bool,
+    pub value: &'static str,
+}
+
+impl TableCommandBar {
+    pub const SET_SLOT: usize = 11;
+    pub const VALUE_SLOT: usize = 12;
+
+    pub fn from_xml(
+        parent: Option<&str>,
+        location: Option<&str>,
+        shown: Option<&str>,
+    ) -> Result<Self, String> {
+        let location = match location {
+            None | Some("Auto") => None,
+            Some("None") => Some("None"),
+            Some("Top") => Some("Top"),
+            Some("Bottom") => Some("Bottom"),
+            Some(other) => return Err(format!("CommandBarLocation {other} has no 8.5 code")),
+        };
+        let (location, value) = match shown {
+            Some("false") => (Some("None"), "0"),
+            Some("true") if location == Some("Bottom") => (location, "1"),
+            Some("true") => (Some("Top"), "1"),
+            Some("auto") => (None, "2"),
+            None => match location {
+                Some("None") => (location, "0"),
+                Some(_) => (location, "1"),
+                None => (None, "2"),
+            },
+            Some(other) => return Err(format!("ShowCommandBar {other} has no 8.5 code")),
+        };
+        Ok(Self {
+            location,
+            set: shown.is_some() || parent.is_some_and(|tag| FORM_FIELD_TAGS.contains(&tag)),
+            value,
+        })
+    }
+}
+
 /// Whether `tag` is a `CheckBoxField` (8.5.1 has no `Auto` check box).
 pub fn is_checkbox_field_tag(tag: &str) -> bool {
     tag == "CheckBoxField"
@@ -1032,7 +1097,7 @@ pub const FACT_RULES: &[FactRule] = &[
     },
     FactRule {
         tags: &["Table"],
-        source: FactSource::ItemPair("73", 11, 12),
+        source: FactSource::ItemPair("73", TableCommandBar::SET_SLOT, TableCommandBar::VALUE_SLOT),
         element: "ShowCommandBar",
         replaces: &[],
         values: &form_schema::TABLE_SHOW_COMMAND_BAR_VALUES,

@@ -99,6 +99,7 @@ fn write_record(item: &FormXmlChildItem) -> Result<String> {
         source: None,
         implicit_label_columns: BTreeSet::new(),
         anonymous_skeleton_services: false,
+        fresh_modern: false,
     };
     let (_, record) = format_native_child_item(
         item,

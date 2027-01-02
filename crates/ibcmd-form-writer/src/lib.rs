@@ -396,6 +396,7 @@ mod measured_slots {
             form: native_data_path_form(props, &BTreeMap::new()),
             implicit_label_columns: BTreeSet::new(),
             anonymous_skeleton_services: false,
+            fresh_modern: false,
         };
         let text = layout.as_str();
         let mut records: BTreeMap<(&str, &str), Stored<'_>> = BTreeMap::new();
@@ -2312,6 +2313,7 @@ struct NativeDataPaths<'a> {
     source: Option<&'a dyn MetadataSource>,
     implicit_label_columns: BTreeSet<(&'a str, &'a str)>,
     anonymous_skeleton_services: bool,
+    fresh_modern: bool,
 }
 
 impl NativeDataPaths<'_> {
@@ -3959,10 +3961,7 @@ fn native_row_picture_path(
     })
 }
 
-/// `format_native_table`, and the table a `<GanttChartField>` nests: that
-/// one's bag holds no empty `RowPictureDataPath` (key 19) -- 15 of the 16 of
-/// ERP УХ store none, the sixteenth is the one whose table spells a dozen
-/// properties; the exporter publishes nothing for the empty key either way.
+/// Ordinary tables and the direct service table of a field share this record.
 #[allow(clippy::too_many_arguments)]
 fn format_native_table_record(
     item: &FormXmlChildItem,
@@ -4047,6 +4046,19 @@ fn format_native_table_record(
             })
             .ok_or_else(|| anyhow!("a table's command bar names something unplaceable"))?;
             measured_slots::fill(record, bar, source)?
+        }
+        None if data_paths.fresh_modern => {
+            let script = source
+                .and_then(dynamic_list::automatic::configuration)
+                .and_then(|config| {
+                    ConfigurationScriptVariant::from_metadata_name(&config.script_variant)
+                })
+                .ok_or_else(|| missing_service("a table with no command bar or known script"))?;
+            let suffix = match script {
+                ConfigurationScriptVariant::Russian => "КоманднаяПанель",
+                ConfigurationScriptVariant::English => "CommandBar",
+            };
+            native::format_implicit_table_command_bar(&format!("{}{suffix}", item.name))
         }
         None => return Err(missing_service("a table with no command bar")),
     };
@@ -4272,8 +4284,26 @@ fn format_native_table_record(
     .ok_or_else(|| anyhow!("<Table> names a spelling the tail writer cannot place"))?;
 
     let mut bag = native_table_property_bag(item, items, data_paths.attributes)?;
+    // On a fresh 8.5 service table its own handlers materialize the empty
+    // picture path. A handler on the field or form does not.
     if nested_in_field {
-        bag.retain(|(key, value)| !(*key == "19" && value == "{\"S\",\"\"}"));
+        use ibcmd_format_schema::form_v85_rules::ServiceTableDefaults;
+        let defaults = if data_paths.fresh_modern && !item.events.is_empty() {
+            ServiceTableDefaults::for_handler(direct_table_type(item, data_paths.attributes))
+        } else {
+            ServiceTableDefaults::Empty
+        };
+        let picture = TableBagKey::PicturePathString.key();
+        if defaults == ServiceTableDefaults::Empty {
+            bag.retain(|(key, value)| *key != picture || value != TableBagKey::EMPTY_STRING);
+        } else if defaults == ServiceTableDefaults::RowFilterAndPicturePath
+            && let [(key, value)] = bag.as_slice()
+            && *key == picture
+            && value == TableBagKey::EMPTY_STRING
+        {
+            // A direct value table also initializes the nil row filter.
+            bag.insert(0, (TableBagKey::RowFilter.key(), r#"{"U"}"#.to_owned()));
+        }
     }
     let events = native_item_events(item, main_attribute_class)
         .map_err(|_| anyhow!("a table names an event the writer cannot place"))?;
@@ -5240,24 +5270,27 @@ fn form_slots_for_table_bag(item: &FormXmlChildItem) -> impl Iterator<Item = Str
     })
 }
 
+fn direct_table_type<'a>(
+    item: &FormXmlChildItem,
+    attributes: &'a [FormXmlAttribute],
+) -> Option<&'a str> {
+    let path = item.data_path.as_deref()?.trim();
+    let mut matches = attributes.iter().filter(|attr| attr.name == path);
+    let attr = matches.next()?;
+    let [ty] = attr.types.as_slice() else {
+        return None;
+    };
+    (matches.next().is_none() && attr.type_sets.is_empty()).then_some(ty.as_str())
+}
+
 fn directly_bound_record_set(item: &FormXmlChildItem, attributes: &[FormXmlAttribute]) -> bool {
     use ibcmd_schema::{
         GeneratedMetadataOwnerFamily as Family, GeneratedMetadataOwnerRole as Role,
     };
 
-    let Some(path) = item.data_path.as_deref() else {
-        return false;
-    };
-    let mut matches = attributes.iter().filter(|attr| attr.name == path.trim());
-    let Some(attr) = matches.next() else {
-        return false;
-    };
-    let [ty] = attr.types.as_slice() else {
-        return false;
-    };
-    matches.next().is_none()
-        && attr.type_sets.is_empty()
-        && ibcmd_schema::parse_generated_metadata_owner(ty).is_some_and(|owner| {
+    direct_table_type(item, attributes)
+        .and_then(ibcmd_schema::parse_generated_metadata_owner)
+        .is_some_and(|owner| {
             owner.role() == Role::RecordSet
                 && matches!(
                     owner.family(),
@@ -8981,6 +9014,7 @@ fn format_native_form_body_with_bindings(
         form: native_data_path_form(bindings, binding_lists),
         source,
         anonymous_skeleton_services: defaults.anonymous_skeleton_services,
+        fresh_modern: defaults.fresh_ordinary && defaults.native_8_5_layout,
         implicit_label_columns: properties
             .child_items
             .iter()
@@ -20317,6 +20351,7 @@ fn patch_form_layout_child_items(
             form: native_data_path_form(properties, &lists),
             implicit_label_columns: BTreeSet::new(),
             anonymous_skeleton_services: false,
+            fresh_modern: false,
         };
         fn bind(items: &mut [FormXmlChildItem], paths: &NativeDataPaths<'_>) {
             for item in items {

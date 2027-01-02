@@ -1639,6 +1639,115 @@ fn isolated_empty_table_values_are_strings_not_undefined() -> Result<()> {
 }
 
 #[test]
+fn table_bar_visibility_follows_its_direct_owner_and_location() -> Result<()> {
+    use ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1;
+
+    for dialect in ["2.21", "2.22"] {
+        for owner in ["", "GanttChartField", "CalendarField"] {
+            for (location, shown, stored, code) in [
+                ("", "", "", "2"),
+                ("Auto", "", "", "2"),
+                ("None", "", "None", "0"),
+                ("Top", "", "Top", "1"),
+                ("Bottom", "", "Bottom", "1"),
+                ("", "false", "None", "0"),
+                ("", "true", "Top", "1"),
+                ("Bottom", "true", "Bottom", "1"),
+                ("None", "true", "Top", "1"),
+                ("Bottom", "false", "None", "0"),
+                ("Top", "auto", "", "2"),
+            ] {
+                let property = |name, value: &str| {
+                    if value.is_empty() {
+                        String::new()
+                    } else {
+                        element(name, value)
+                    }
+                };
+                let table = format!(
+                    r#"<Table name="Probe" id="1">{}{PATH}{}{}</Table>"#,
+                    property("CommandBarLocation", location),
+                    property("ShowCommandBar", shown),
+                    table_services()
+                );
+                let child = if owner.is_empty() {
+                    table
+                } else {
+                    format!(
+                        r#"<{owner} name="Graph" id="21">{PATH}<ContextMenu name="FieldMenu" id="22"/>
+                        <ExtendedTooltip name="FieldTip" id="23"/>{table}</{owner}>"#
+                    )
+                };
+                let source = format!("{FORM}{BAR}<ChildItems>{child}</ChildItems>{ATTRS}</Form>")
+                    .replace("2.20", dialect);
+                let body = compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+                let parsed = parse_form_body_plain(&body)?;
+                let (_, facts) = down_convert_form_body_8_5_1(&parsed)?;
+                let table = &facts.items["1"];
+                let set = !owner.is_empty() || !shown.is_empty();
+                assert_eq!(table.tail[11].as_leaf(), Some(if set { "1" } else { "0" }));
+                assert_eq!(table.tail[12].as_leaf(), Some(code));
+                let xml = modern_export(&parsed, dialect)?;
+                let (_, rest) = xml.split_once("<Table ").context("no table")?;
+                let (head, _) = rest.split_once("<ContextMenu ").context("no menu")?;
+                let value = match code {
+                    "0" => "false",
+                    "1" => "true",
+                    _ => "auto",
+                };
+                for (name, expected) in [
+                    ("ShowCommandBar", if set { value } else { "" }),
+                    ("CommandBarLocation", stored),
+                ] {
+                    let actual = head
+                        .split_once(&format!("<{name}>"))
+                        .and_then(|(_, text)| text.split_once('<'))
+                        .map_or("", |(value, _)| value);
+                    assert_eq!(actual, expected, "{source}\n{xml}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_table_handlers_keep_the_empty_picture_path_on_modern_import() -> Result<()> {
+    let handler = r#"<Events><Event name="OnActivateRow">Activate</Event></Events>"#;
+    for dialect in ["2.20", "2.21", "2.22"] {
+        for (events, ty) in [
+            ("", "v8:ValueTable"),
+            (handler, "v8:ValueTable"),
+            (handler, "v8:ValueTree"),
+            (handler, "v8:ValueListType"),
+            (handler, "d5p1:GanttChart"),
+        ] {
+            let xml = format!(
+                r#"{FORM}{BAR}<ChildItems><GanttChartField name="Graph" id="21">{PATH}
+                <ContextMenu name="FieldMenu" id="22"/><ExtendedTooltip name="FieldTip" id="23"/>
+                <Table name="Probe" id="1">{PATH}{}{events}</Table>
+                </GanttChartField></ChildItems><Attributes><Attribute name="Rows" id="1">
+                <Type><v8:Type xmlns:d5p1="http://v8.1c.ru/8.2/data/chart">{ty}</v8:Type></Type>
+                </Attribute></Attributes></Form>"#,
+                table_services()
+            )
+            .replace("2.20", dialect);
+            let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+            let parsed = parse_form_body_plain(&body)?;
+            let layout = ibcmd_form_body::layout_8_5_1::parse_node(&parsed.layout)?.to_text();
+            let active = dialect != "2.20" && !events.is_empty();
+            assert_eq!(layout.contains(r#",19,{"S",""},"#), active, "{xml}");
+            assert_eq!(
+                layout.contains(r#",13,{"U"},19,{"S",""},"#),
+                active && ty == "v8:ValueTable",
+                "{xml}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn fields_keep_their_counted_table_as_a_direct_service() -> Result<()> {
     let services = table_services()
         .replace(r#"name="Menu""#, r#"name="TableMenu""#)

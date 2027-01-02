@@ -1472,28 +1472,26 @@ fn validate_strict_scalar_elements(xml: &str) -> Result<()> {
 }
 
 fn load_table(edits: &mut XmlEdits<'_>, element: usize, item: &mut ItemFacts) -> Result<()> {
-    // Member 11 says whether the table sets its command bar visibility, 12
-    // which: false 0, true 1, auto 2 -- or, unset, the bar location's own
-    // reading (None 0, Top/Bottom 1, absent 2).
-    let bar = take(edits, element, "ShowCommandBar")?;
+    use rules::TableCommandBar;
+
+    let shown = take(edits, element, "ShowCommandBar")?;
     let location = peek(edits, element, "CommandBarLocation")?;
-    let (set, which) = match bar.as_deref() {
-        Some("false") => ("1", "0"),
-        Some("true") => ("1", "1"),
-        Some("auto") => ("1", "2"),
-        Some(other) => bail!("<Table> ShowCommandBar {other} has no 8.5 code"),
-        None => (
-            "0",
-            match location.as_deref() {
-                Some("None") => "0",
-                Some("Top" | "Bottom") => "1",
-                None => "2",
-                Some(other) => bail!("<Table> CommandBarLocation {other} has no 8.5 code"),
-            },
-        ),
-    };
-    item.tail.insert(11, set.to_owned());
-    item.tail.insert(12, which.to_owned());
+    let parent = edits.elements[element]
+        .parent
+        .map(|index| edits.elements[index].tag.as_str());
+    let bar = TableCommandBar::from_xml(parent, location.as_deref(), shown.as_deref())
+        .map_err(|error| anyhow!("Table.{error}"))?;
+    if bar.location != location.as_deref() {
+        if let Some(value) = bar.location {
+            put(edits, element, "CommandBarLocation", value)?;
+        } else {
+            take(edits, element, "CommandBarLocation")?;
+        }
+    }
+    item.tail
+        .insert(TableCommandBar::SET_SLOT, u8::from(bar.set).to_string());
+    item.tail
+        .insert(TableCommandBar::VALUE_SLOT, bar.value.to_owned());
     match take(edits, element, "ComplexSettingsViewMode")?.as_deref() {
         None => {}
         Some("Show") => item.complex_settings_view_mode = true,
@@ -2895,6 +2893,17 @@ mod tests {
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\">\r\n\t<ChildItems>\r\n\t\t<Table name=\"Rows\" id=\"1\">\r\n{property}\t\t</Table>\r\n\t</ChildItems>\r\n</Form>"
         )
+    }
+
+    #[test]
+    fn explicit_table_visibility_cannot_hide_an_unknown_location() {
+        for (location, shown) in [("Side", "auto"), ("Bottom", "sometimes")] {
+            let xml = hierarchy_table(&format!(
+                "\t\t\t<CommandBarLocation>{location}</CommandBarLocation>\r\n\
+                 \t\t\t<ShowCommandBar>{shown}</ShowCommandBar>\r\n"
+            ));
+            assert!(down_convert_xml_2_21_form(&xml, None, None).is_err());
+        }
     }
 
     #[test]
