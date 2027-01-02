@@ -595,9 +595,12 @@ fn select_with(
                 if file_database
                     && (is_owner_xml(&relative) || file_eds_table_root(&relative).is_some())
                 {
-                    return Err(failed(format!(
-                        "selected metadata file {relative} was not found"
-                    )));
+                    let reason = if path.parent().is_some_and(Path::is_dir) {
+                        "Файл не обнаружен"
+                    } else {
+                        "Каталог не обнаружен"
+                    };
+                    return Err(failed(format!("{reason} \"{relative}\"")));
                 }
                 skipped.push(relative);
                 continue;
@@ -646,7 +649,9 @@ fn select_with(
         owners.push(if selected_eds {
             relative.clone()
         } else if file_database && native == Some(true) && !relative.contains('/') {
-            return Err(failed(format!("file {relative} has no metadata owner")));
+            return Err(failed(format!(
+                "По пути \"{relative}\" нельзя определить полное имя объекта метаданных"
+            )));
         } else {
             owner_of(root, &relative, file_database && native == Some(true))?
         });
@@ -1040,10 +1045,15 @@ mod tests {
         let missing = "Catalogs/X/Ext/ManagerModule.bsl";
         let selection = select_native_file(&tree.0, &list(&[missing]), true).unwrap();
         assert_eq!(selection.skipped(), [missing]);
-        for path in ["Catalogs/Y.xml", "unknown.txt"] {
+        for (path, reason) in [
+            ("Catalogs/Y.xml", "Файл не обнаружен"),
+            ("Documents/Y.xml", "Каталог не обнаружен"),
+            ("unknown.txt", "имя объекта метаданных"),
+        ] {
             let error = select_native_file(&tree.0, &list(&[missing, path]), true).unwrap_err();
             assert!(!error.unsupported);
             assert!(error.message.contains(path));
+            assert!(error.message.contains(reason));
         }
     }
 
