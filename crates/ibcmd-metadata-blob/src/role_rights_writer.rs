@@ -1482,6 +1482,7 @@ pub struct SourceTreeRoleRightsSource {
     files: Arc<Mutex<HashMap<PathBuf, Option<Arc<UuidNode>>>>>,
     /// Files already in memory (`MetadataSourceContext::with_preloaded`).
     preloaded: crate::PreloadedSourceFiles,
+    closed: bool,
     external_objects: Arc<HashMap<String, String>>,
     scoped_fields: Arc<HashMap<String, String>>,
 }
@@ -1514,9 +1515,14 @@ impl SourceTreeRoleRightsSource {
             root: root.into(),
             files: Arc::default(),
             preloaded,
+            closed: false,
             external_objects: Arc::default(),
             scoped_fields: Arc::default(),
         }
+    }
+
+    pub(crate) fn use_preloaded_only(&mut self) {
+        self.closed = true;
     }
 
     pub(crate) fn set_scoped_fields(
@@ -1556,6 +1562,8 @@ impl SourceTreeRoleRightsSource {
         };
         let parsed = if let Some(xml) = self.preloaded.0.get(&path) {
             Some(parse(xml)?)
+        } else if self.closed {
+            None
         } else {
             match std::fs::read(&path) {
                 Ok(xml) => Some(parse(&xml)?),

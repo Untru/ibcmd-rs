@@ -1,0 +1,85 @@
+//! Partial body writers see the stored metadata graph. A selected descriptor
+//! contributes its own XML, while asset reads still use the held source.
+use super::*;
+use crate::module_blob::{MetadataSourceContext, OriginalSourceDigests, OriginalSourceTree};
+use ibcmd_schema::metadata_kind::is_descriptor_xml;
+use sha2::{Digest, Sha256};
+
+struct Snapshot {
+    held: Arc<HeldSourceRoot>,
+    descriptors: BTreeMap<PathBuf, Arc<Vec<u8>>>,
+    digests: BTreeMap<String, [u8; 32]>,
+}
+
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("descriptors", &self.descriptors.len())
+            .finish()
+    }
+}
+
+impl OriginalSourceTree for Snapshot {
+    fn canonical_root(&self) -> &Path {
+        self.held.canonical_root()
+    }
+
+    fn original_digests(&self) -> Option<OriginalSourceDigests<'_>> {
+        Some(Box::new(
+            self.digests
+                .iter()
+                .map(|(path, digest)| (path.as_str(), digest)),
+        ))
+    }
+
+    fn read_original_path(&self, path: &Path) -> Result<Arc<Vec<u8>>> {
+        let relative = path.strip_prefix(self.canonical_root())?;
+        if is_descriptor_xml(relative.to_str().context("non-Unicode descriptor path")?) {
+            return self.descriptors.get(path).cloned().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("no published metadata descriptor {}", relative.display()),
+                )
+                .into()
+            });
+        }
+        OriginalSourceTree::read_original_path(self.held.as_ref(), path)
+    }
+
+    fn require_unchanged(&self) -> Result<()> {
+        Ok(self.held.require_unchanged()?)
+    }
+}
+
+pub(super) fn context(
+    source: &SelectedSource,
+    before: &BTreeMap<String, Arc<Vec<u8>>>,
+    selected: &BTreeSet<String>,
+) -> Result<MetadataSourceContext> {
+    let mut snapshot = Snapshot {
+        held: source.held.clone(),
+        descriptors: BTreeMap::new(),
+        digests: BTreeMap::new(),
+    };
+    for (path, stored) in before {
+        if !is_descriptor_xml(path) {
+            continue;
+        }
+        let xml = if selected.contains(path) {
+            source.held.source_bytes(path)?
+        } else {
+            stored.clone()
+        };
+        snapshot
+            .digests
+            .insert(path.clone(), Sha256::digest(xml.as_slice()).into());
+        snapshot
+            .descriptors
+            .insert(source.held.canonical_root().join(path), xml);
+    }
+    ensure!(
+        snapshot.digests.contains_key("Configuration.xml"),
+        "missing published Configuration.xml"
+    );
+    MetadataSourceContext::with_partial_descriptors(Arc::new(snapshot))
+}

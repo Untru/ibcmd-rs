@@ -31,6 +31,7 @@ use super::Stage;
 mod partial;
 #[cfg(test)]
 mod partial_tests;
+mod snapshot;
 
 struct SelectedSource {
     held: Arc<HeldSourceRoot>,
@@ -355,9 +356,10 @@ fn plan_published(
         .then(|| partial::export_before(&published, source.version))
         .transpose()?;
     let mut originals = BTreeMap::new();
-    let context = partial.then(|| {
-        crate::module_blob::MetadataSourceContext::with_original_source(source.held.clone())
-    });
+    let context = before
+        .as_ref()
+        .map(|files| snapshot::context(source, files, &selected))
+        .transpose()?;
     for (path, owner) in source.selection.owners().iter().zip(owners) {
         crate::cancel::check()?;
         ensure!(

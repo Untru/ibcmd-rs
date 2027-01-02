@@ -194,11 +194,19 @@ impl Assets<'_> {
         self.context.cached_descriptor_context(|| {
             let held = &self.source.held;
             let root = held.canonical_root();
-            let files = held
-                .baseline()
-                .files()
-                .filter(|file| is_descriptor_xml(file.path()))
-                .map(|file| Ok((root.join(file.path()), held.source_bytes(file.path())?)))
+            let snapshot = self
+                .context
+                .original_source()
+                .context("missing metadata snapshot")?;
+            let files = snapshot
+                .original_digests()
+                .context("missing descriptor census")?
+                .filter(|(path, _)| is_descriptor_xml(path))
+                .map(|(name, _)| {
+                    let path = root.join(name);
+                    let bytes = snapshot.read_original_path(&path)?;
+                    Ok((path, bytes))
+                })
                 .collect::<Result<Vec<_>>>()?;
             Ok(DescriptorContext {
                 root: root.to_owned(),

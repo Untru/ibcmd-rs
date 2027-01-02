@@ -569,3 +569,126 @@ fn selecting_a_catalog_includes_its_own_help_row() -> Result<()> {
     assert_eq!(tree[&key], single[&key]);
     Ok(())
 }
+
+#[test]
+fn sparse_list_uses_published_fields_and_configuration() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    edit(&root, FORM, "Corpus list probe FE3", "Sparse list")?;
+    let expected = partial(&root, &[FORM], &before)?;
+    let sparse = TestScratch::new("only-layout");
+    for path in [FORM, MODULE] {
+        fs::create_dir_all(sparse.join(path).parent().unwrap())?;
+        fs::copy(root.join(path), sparse.join(path))?;
+    }
+    let owner = "Catalogs/CorpusList.xml";
+    let id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join(DESCRIPTOR),
+    )?)?
+    .uuid;
+    let key = format!("{id}.0");
+    assert_eq!(partial(&sparse, &[FORM], &before)?[&key], expected[&key]);
+    fs::copy(root.join(DESCRIPTOR), sparse.join(DESCRIPTOR))?;
+    assert_eq!(partial(&sparse, &[FORM], &before)?[&key], expected[&key]);
+    edit(
+        &root,
+        owner,
+        "<Name>SortKey</Name>",
+        "<Name>UnselectedField</Name>",
+    )?;
+    assert_eq!(partial(&root, &[FORM], &before)?[&key], expected[&key]);
+    edit(&root, FORM, "Catalog.CorpusList", "Catalog.NoSuchList")?;
+    let error = partial(&root, &[FORM], &before).unwrap_err();
+    assert!(format!("{error:#}").contains("NoSuchList"), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn partial_form_attribute_binds_to_the_active_type_id() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    edit(
+        &root,
+        FORM,
+        "</Attributes>",
+        r#"<Attribute name="Target" id="500"><Type><v8:Type>cfg:CatalogRef.FilterProbe</v8:Type></Type></Attribute></Attributes>"#,
+    )?;
+    let owner = "Catalogs/FilterProbe.xml";
+    let descriptor = fs::read_to_string(root.join(owner))?;
+    let id = descriptor
+        .split("name=\"CatalogRef.FilterProbe\"")
+        .nth(1)
+        .unwrap()
+        .split("<xr:TypeId>")
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap();
+    let form_id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join(DESCRIPTOR),
+    )?)?
+    .uuid;
+    let key = format!("{form_id}.0");
+    let expected = partial(&root, &[FORM], &before)?;
+    assert!(String::from_utf8(crate::module_blob::inflate_raw(&expected[&key])?)?.contains(id));
+    edit(&root, owner, id, "c72eb2ed-080f-4338-b618-fd1736e50f3f")?;
+    assert_eq!(partial(&root, &[FORM], &before)?[&key], expected[&key]);
+    let sparse = copy_except(&root, owner)?;
+    assert_eq!(partial(&sparse, &[FORM], &before)?[&key], expected[&key]);
+    edit(
+        &root,
+        FORM,
+        "CatalogRef.FilterProbe",
+        "CatalogRef.NotStored",
+    )?;
+    let error = partial(&root, &[FORM], &before).unwrap_err();
+    assert!(format!("{error:#}").contains("NotStored"), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn sparse_report_form_initializes_the_same_hidden_state_as_a_complete_tree() -> Result<()> {
+    let root = fixture()?;
+    let report = "Reports/FilterProbeReport";
+    let form = "Reports/FilterProbeReport/Forms/Main/Ext/Form.xml";
+    let id = "8176dc98-9e57-45fb-9f1e-99a530d49019";
+    edit(
+        &root,
+        &format!("{report}.xml"),
+        "</ChildObjects>",
+        "<Form>Main</Form></ChildObjects>",
+    )?;
+    fs::create_dir_all(root.join(form).parent().unwrap())?;
+    let descriptor = fs::read_to_string(root.join(DESCRIPTOR))?;
+    let old = crate::module_blob::parse_simple_metadata_xml_properties(descriptor.as_bytes())?.uuid;
+    fs::write(
+        root.join(format!("{report}/Forms/Main.xml")),
+        descriptor.replace(&old, id).replace("ListForm", "Main"),
+    )?;
+    let list = fs::read_to_string(root.join(FORM))?;
+    let header = list
+        .split_once("<Form ")
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap()
+        .0;
+    fs::write(
+        root.join(form),
+        format!(
+            r#"<Form {header}><ReportFormType>Main</ReportFormType>
+<AutoShowState>Auto</AutoShowState><ReportResultViewMode>Auto</ReportResultViewMode>
+<ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>
+<AutoCommandBar name="" id="-1"/><Attributes><Attribute name="Report" id="1">
+<Type><v8:Type>cfg:ReportObject.FilterProbeReport</v8:Type></Type>
+<MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"#
+        ),
+    )?;
+    let before = compile(&root)?;
+    let expected = partial(&root, &[form], &before)?;
+    let sparse = copy_except(&root, "Configuration.xml")?;
+    let key = format!("{id}.0");
+    assert_eq!(partial(&sparse, &[form], &before)?[&key], expected[&key]);
+    Ok(())
+}

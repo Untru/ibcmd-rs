@@ -2702,6 +2702,7 @@ fn native_dynamic_list_field_maps(
         if attribute.types.first().map(|value| value.trim()) != Some("cfg:DynamicList") {
             continue;
         }
+        let strict = source.is_some_and(MetadataSource::requires_resolved_names);
         let ordered = form_text.and_then(|text| {
             if fresh && let Some(source) = source {
                 let references = native_dynamic_list_references(
@@ -2717,6 +2718,9 @@ fn native_dynamic_list_field_maps(
                     return Some((references, map));
                 }
             }
+            if strict {
+                return None;
+            }
             let fields = native_query_fields(text, &attribute.name, source)?;
             let references = native_dynamic_list_references(
                 properties,
@@ -2726,6 +2730,17 @@ fn native_dynamic_list_field_maps(
             let map = FieldMap::from_query_fields(fields, &references)?;
             Some((references, map))
         });
+        if strict && ordered.is_none() {
+            let table = attribute
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.main_table.as_deref())
+                .unwrap_or("manual query");
+            return Err(anyhow!(
+                "cannot resolve dynamic list {} for {table}",
+                attribute.name
+            ));
+        }
         let (references, mut map) = ordered.unwrap_or_else(|| {
             let references = native_dynamic_list_references(
                 properties,
@@ -9371,6 +9386,13 @@ fn format_native_form_body_with_bindings(
         && let Some(configuration) = source.configuration_uuid()
     {
         defaults.initialize_report(properties, &configuration, script);
+    } else if defaults.fresh_ordinary
+        && properties.report_form_type.is_some()
+        && source.is_some_and(MetadataSource::requires_resolved_names)
+    {
+        return Err(anyhow!(
+            "cannot initialize report form from published Configuration.xml"
+        ));
     }
     let root_bag = native_root_property_bag(
         properties,

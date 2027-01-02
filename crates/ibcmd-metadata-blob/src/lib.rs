@@ -368,6 +368,7 @@ pub struct MetadataSourceContext {
     external_common_form_types: Arc<BTreeMap<String, &'static str>>,
     edt_form_projection: bool,
     fresh_import_2_21: bool,
+    partial_descriptors: bool,
     external_metadata_source: Option<Arc<MetadataSourceContext>>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
     ///
@@ -453,6 +454,7 @@ impl MetadataSourceContext {
             external_common_form_types: Arc::default(),
             edt_form_projection: false,
             fresh_import_2_21: false,
+            partial_descriptors: false,
             external_metadata_source: None,
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
@@ -642,6 +644,37 @@ impl MetadataSourceContext {
             original_source: Some(source.clone()),
             ..Self::new(source.canonical_root().to_owned())
         }
+    }
+
+    /// Build the auxiliary indexes from the same closed descriptor census
+    /// used for generated types and form data paths. No directory scans.
+    #[doc(hidden)]
+    pub fn with_partial_descriptors(source: Arc<dyn OriginalSourceTree>) -> Result<Self> {
+        let mut files = HashMap::new();
+        let mut styles = BTreeMap::new();
+        let mut refs = BTreeMap::new();
+        for (name, _) in source
+            .original_digests()
+            .context("missing partial descriptor census")?
+        {
+            let path = source.canonical_root().join(name);
+            let xml = source.read_original_path(&path)?;
+            if name.starts_with("StyleItems/") || name.starts_with("CommonPictures/") {
+                let props = parse_simple_metadata_xml_properties(&xml)?;
+                if props.kind == "StyleItem" {
+                    styles.insert(props.uuid.to_ascii_lowercase(), props.name.clone());
+                }
+                refs.insert(props.uuid, format!("{}.{}", props.kind, props.name));
+            }
+            files.insert(path, xml);
+        }
+        let mut context = Self::with_preloaded(source.canonical_root().to_owned(), Arc::new(files));
+        Arc::make_mut(&mut context.role_rights_source).use_preloaded_only();
+        context.original_source = Some(source);
+        context.partial_descriptors = true;
+        context.style_items = Arc::new(std::sync::OnceLock::from(styles));
+        context.moxel_object_refs = Arc::new(std::sync::OnceLock::from(Ok(refs)));
+        Ok(context)
     }
 
     #[doc(hidden)]
@@ -1366,6 +1399,10 @@ impl MetadataSourceContext {
 /// trait's), so a writer that reads the tree through the trait gets the very
 /// answers, errors and memoised values a call on the context gives.
 impl MetadataSource for MetadataSourceContext {
+    fn requires_resolved_names(&self) -> bool {
+        self.partial_descriptors
+    }
+
     fn source_root(&self) -> &Path {
         &self.source_root
     }
