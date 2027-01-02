@@ -1594,7 +1594,7 @@ pub(crate) mod available {
     use ibcmd_form_schema::automatic_list as schema;
     use ibcmd_format_schema::{
         business_process, chart_of_characteristic_types as characteristics, document_journal,
-        enum_object, task,
+        enum_object, exchange_plan, task,
     };
     use ibcmd_metadata_source::MetadataSource;
     use ibcmd_schema::accumulation_register as accumulation;
@@ -1748,6 +1748,14 @@ pub(crate) mod available {
                     if scalar(&props, "HierarchyType")? == FOLDER_HIERARCHY {
                         keys.insert(schema::IS_FOLDER.to_owned());
                     }
+                }
+            }
+            exchange_plan::KIND | characteristics::KIND if projected.contains(REFERENCE) => {
+                keys.insert(DELETION_MARK.to_owned());
+                if kind == characteristics::KIND
+                    && scalar(&props, "Hierarchical")?.parse::<bool>().ok()?
+                {
+                    keys.extend([schema::PARENT, schema::IS_FOLDER].map(String::from));
                 }
             }
             DOCUMENT | document_journal::KIND if projected.contains(REFERENCE) => {
@@ -2006,9 +2014,10 @@ pub(crate) mod available {
                 | schema::REGISTER
                 | document_journal::KIND
                 | business_process::KIND
-                | accumulation::KIND => true,
-                task::KIND => manual,
-                characteristics::KIND | enum_object::KIND => !manual,
+                | accumulation::KIND
+                | characteristics::KIND => true,
+                task::KIND | exchange_plan::KIND => manual,
+                enum_object::KIND => !manual,
                 _ => false,
             };
             if !supported || !identifier(name) {

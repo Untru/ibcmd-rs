@@ -278,6 +278,42 @@ fn list_keys_follow_the_physical_source_even_under_an_alias() {
 }
 
 #[test]
+fn plan_and_characteristic_queries_keep_physical_keys_and_implicit_version() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    for (kind, source, hierarchy) in [
+        ("ExchangePlan", "ПланОбмена", false),
+        (
+            "ChartOfCharacteristicTypes",
+            "ПланВидовХарактеристик",
+            false,
+        ),
+        ("ChartOfCharacteristicTypes", "ПланВидовХарактеристик", true),
+    ] {
+        let xml = format!(
+            "<MetaDataObject><{kind}><Properties><Name>Probe</Name>\
+             <Hierarchical>{hierarchy}</Hierarchical></Properties></{kind}></MetaDataObject>"
+        );
+        let fields = |member: &str| {
+            let query = format!("ВЫБРАТЬ T.{member} КАК X, T.ВерсияДанных ИЗ {source}.Probe КАК T");
+            projection(
+                &parse(&query)?,
+                &format!("{kind}.Probe"),
+                &xml,
+                &Declarations::default(),
+            )
+        };
+        let mut expected = BTreeSet::from(["DataVersion", "DeletionMark", "X"].map(String::from));
+        if hierarchy {
+            expected.extend(["IsFolder", "Parent"].map(String::from));
+        }
+        assert_eq!(fields("Ссылка").unwrap(), expected);
+        assert!(fields("Код").is_none());
+    }
+}
+
+#[test]
 fn register_filter_keeps_unselected_dimensions_in_the_search() {
     use super::available::{Declarations, manual_map};
     use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
