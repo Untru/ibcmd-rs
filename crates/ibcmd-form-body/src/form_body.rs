@@ -12364,7 +12364,8 @@ pub fn parse_form_localized_strings(field: &str) -> Vec<(String, String)> {
     parse_1c_synonyms(field)
 }
 
-pub(super) fn parse_form_localized_strings_complete(field: &str) -> Option<Vec<(String, String)>> {
+/// Decode a complete localized value, rejecting partial language/content pairs.
+pub fn parse_form_localized_strings_complete(field: &str) -> Option<Vec<(String, String)>> {
     let field = field.trim();
     (scan_1c_braced_value(field, 0)? == field.len()).then_some(())?;
     let fields = split_1c_braced_fields(field, 0)?;

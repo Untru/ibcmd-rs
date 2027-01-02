@@ -9366,7 +9366,7 @@ fn format_native_form_body_with_bindings(
         .collect::<Vec<_>>();
 
     let fresh_layout = defaults.fresh_ordinary;
-    let escaped_titles = std::mem::take(&mut defaults.escaped_titles);
+    let mut escaped_titles = std::mem::take(&mut defaults.escaped_titles);
     let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
     let one_slot_commands = defaults.one_slot_commands;
     if defaults.fresh_ordinary
@@ -9441,10 +9441,23 @@ fn format_native_form_body_with_bindings(
     let mut attributes = String::new();
     for attribute in &properties.attributes {
         let pattern = format_form_attribute_type_pattern(attribute, source)?;
-        let title = if let Some(stored) = escaped_titles.get(&attribute.id) {
-            let escaped = format_form_attribute_title(attribute, true);
-            if one_c_values_equal_ignoring_ws(stored, &escaped) {
-                escaped
+        let title = if let Some(stored) = escaped_titles.remove(&attribute.id) {
+            // A single title can mix literal characters and UTF-16 escapes.
+            let decoded =
+                ibcmd_form_body::form_body::parse_form_localized_strings_complete(&stored).ok_or(
+                    StoredFormRootAdmissionError("invalid escaped attribute title"),
+                )?;
+            if decoded.len() == attribute.title.len()
+                && decoded
+                    .iter()
+                    .zip(&attribute.title)
+                    .all(|((lang, text), value)| {
+                        lang == &value.lang
+                            && (text == &value.content
+                                || *text == ibcmd_1c_text::crlf_line_breaks(&value.content))
+                    })
+            {
+                stored
             } else {
                 format_form_attribute_title(attribute, false)
             }
@@ -29760,18 +29773,22 @@ mod tests {
         let xml = format!(
             r#"{FORM_XML_HEAD}<AutoCommandBar name="Bar" id="-1"/>
             <Attributes><Attribute name="Note" id="1">
-            <Title><v8:item><v8:lang>en</v8:lang><v8:content>A🚀,B</v8:content></v8:item></Title>
+            <Title><v8:item><v8:lang>en</v8:lang><v8:content>A🚀,B🚀</v8:content></v8:item></Title>
             <Type><v8:Type>xs:string</v8:Type></Type></Attribute></Attributes></Form>"#
         );
         let body = super::compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
-        let escaped = r#"A"\d83d"\de80,B"#;
-        let literal = "A🚀,B";
+        let escaped = r#"A"\d83d"\de80,B"\d83d"\de80"#;
+        let literal = "A🚀,B🚀";
         let edit = xml.replace(
             "<AutoCommandBar",
             "<ReadOnly>true</ReadOnly><AutoCommandBar",
         );
-        for spelling in [escaped, literal] {
-            let stored = super::deflate_raw(body.replace(escaped, spelling).as_bytes())?;
+        assert!(body.contains(escaped));
+        let mixed = r#"A"\d83d"\de80,B🚀"#;
+        for spelling in [escaped, literal, mixed] {
+            let prior =
+                super::form::load_8_5_1::format_8_3_form_storage(&body.replace(escaped, spelling))?;
+            let stored = super::deflate_raw(prior.as_bytes())?;
             let patched = super::pack_native_form_body_blob_for_patch(
                 edit.as_bytes(),
                 None,
@@ -29780,7 +29797,19 @@ mod tests {
                 Some(&stored),
             )?;
             let raw = super::inflate_raw(&patched.blob)?;
-            assert!(std::str::from_utf8(&raw)?.contains(spelling));
+            let title = format!("{{1,1,\r\n{{\"en\",\"{spelling}\"}}\r\n}}");
+            assert!(prior.contains(&title));
+            assert!(std::str::from_utf8(&raw)?.contains(&title));
+
+            let renamed = super::pack_native_form_body_blob_for_patch(
+                edit.replace(literal, "Changed").as_bytes(),
+                None,
+                None,
+                None,
+                Some(&stored),
+            )?;
+            let raw = super::inflate_raw(&renamed.blob)?;
+            assert!(std::str::from_utf8(&raw)?.contains(r#"{"en","Changed"}"#));
         }
         Ok(())
     }
