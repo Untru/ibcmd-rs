@@ -181,10 +181,10 @@ impl Assets<'_> {
         } else if stored.module_text.is_empty() {
             None
         } else {
-            // A sparse layout keeps the active module, including line endings.
-            let bytes = Arc::new(format!("\u{feff}{}", stored.module_text).into_bytes());
-            self.originals.insert(module, bytes.clone());
-            Some(bytes)
+            // Leave the prior export as the exact comparator for this peer.
+            Some(Arc::new(
+                format!("\u{feff}{}", stored.module_text).into_bytes(),
+            ))
         };
         let items = format!("{}/Ext/Form/Items/", owner.folder);
         self.include_folder(&items)?;

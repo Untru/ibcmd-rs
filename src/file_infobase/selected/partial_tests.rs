@@ -665,6 +665,42 @@ fn sparse_list_uses_published_fields_and_configuration() -> Result<()> {
 }
 
 #[test]
+fn partial_85_form_preserves_module_and_resolves_its_owner_without_descriptors() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let id = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join(DESCRIPTOR),
+    )?)?
+    .uuid;
+    let key = format!("{id}.0");
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let target = crate::platform::parse(build)?;
+        let files = partial::export_before(&before, target.xml_version())?;
+        let sparse = TestScratch::new("partial-layout");
+        fs::create_dir_all(sparse.join(FORM).parent().unwrap())?;
+        fs::write(sparse.join(FORM), files[FORM].as_slice())?;
+        edit(
+            &sparse,
+            FORM,
+            "Corpus list probe FE3",
+            "Title without owner",
+        )?;
+        let stage = partial_on(&sparse, &[FORM], &before, target)?;
+        let body = stage
+            .rows
+            .iter()
+            .find(|r| r.file_name == key)
+            .context("missing form row")?;
+        let old = crate::module_blob::parse_form_body_blob(&before[&key])?;
+        let new = crate::module_blob::parse_form_body_blob(&body.binary)?;
+        assert!(!old.module_text.is_empty());
+        assert_eq!(new.module_text, old.module_text);
+        assert_eq!(stage.verification.unwrap().checked_files, files.len());
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_form_attribute_binds_to_the_active_type_id() -> Result<()> {
     let root = fixture()?;
     let before = compile(&root)?;
