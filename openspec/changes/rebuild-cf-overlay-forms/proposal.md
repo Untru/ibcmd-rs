@@ -13,6 +13,7 @@ Overlay selects storage for each changed form and resolves the descriptors
 on demand after applying other replacements in the batch. Comparisons
 treat literal LF and CRLF alike. Raw DEFLATE archives with form requests
 use packed copies and version 2 of the overlay report section.
-The report names layout upgrades, reset properties and handlers. Publication requires matching embedded files and no new or
+The report names layout upgrades, reset properties and handlers.
+Publication requires matching embedded files and no new or
 requested property omissions.
 Rows overlay and the SQL fallback keep their existing contracts.

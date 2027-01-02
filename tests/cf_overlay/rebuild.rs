@@ -372,7 +372,12 @@ fn complete_edits_match_bootstrap_and_export() {
     let xml = fs::read_to_string(tree_out.join(FORM)).unwrap();
     let noop = dir.join("noop.cf");
     unchanged(overlay(&base, &noop, &tree_out.join(FORM), KEY, platform));
-    let before = decode(&fs::read(&base).unwrap(), "before");
+    let original = fs::read(&base).unwrap();
+    let collision = overlay(&base, &base, &tree_out.join(FORM), KEY, platform);
+    assert!(!collision.status.success());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("destination already exists"));
+    assert_eq!(fs::read(&base).unwrap(), original);
+    let before = decode(&original, "before");
     let after = decode(&fs::read(noop).unwrap(), "after");
     for entry in before.image().entries() {
         let key = entry.logical_key().as_str();
@@ -825,6 +830,17 @@ fn unchanged_default_button_accepts_both_supported_build_spellings() {
             assert_retained(&marked, &out, KEY);
             assert_full_repack(&marked, &out);
         }
+        let edit = dir.join(format!("edit-{build}.cf"));
+        let changed = xml.replace("BeforeTitle", "AfterTitle");
+        assert_ne!(changed, xml);
+        fs::write(&file, &changed).unwrap();
+        let target = if main { None } else { Some("8.5.1.1529") };
+        success(overlay_batch(&marked, &edit, &[(KEY, &file)], target));
+        let check = dir.join(format!("check-{build}"));
+        export(&edit, &check, "8.5.1.1529");
+        let rebuilt = fs::read_to_string(check.join(FORM)).unwrap();
+        assert!(rebuilt.contains("AfterTitle"));
+        assert!(rebuilt.contains("<ButtonImportance>Main</ButtonImportance>"));
     }
 }
 

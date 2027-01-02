@@ -30,6 +30,11 @@ and rebuild edits with the import writer using the supplied XML defaults.
 Overlay SHALL check the edited form and its BaseForm against their own
 stored export diagnostics and embedded files before publication.
 
+#### Scenario: Implicit default button importance
+- **GIVEN** an edited modern form with a default button and no explicit importance
+- **WHEN** the target build adds `Main` for an implicit default and the complete alternate export matches the request
+- **THEN** overlay accepts the edit after the same diagnostic and embedded file checks
+
 #### Scenario: Omission on export
 - **GIVEN** a changed form
 - **WHEN** export reports a new diagnostic or one naming a requested property

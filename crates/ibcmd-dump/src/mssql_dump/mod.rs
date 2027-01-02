@@ -143,8 +143,7 @@ mod form_body_entry;
 mod form_extension;
 mod form_overlay;
 pub use form_overlay::{
-    OverlayForms, is_overlay_form_reference, rebuild_overlay_forms,
-    rebuild_overlay_forms_with_packed,
+    OverlayForms, is_overlay_form_reference, rebuild_overlay_forms_with_packed,
 };
 #[doc(hidden)]
 pub use refs::constant_row_always_used;
@@ -5263,6 +5262,12 @@ fn prepare_dump_rows(
         eds_export.as_ref(),
         &asset_files,
     );
+    // Only edited forms need to bind configuration names into the EDS index.
+    let overlay_eds = if overlay.is_some() {
+        eds_export.take()
+    } else {
+        None
+    };
     let context = DumpRowContext {
         orphans: &orphans,
         asset_names: &asset_names,
@@ -5328,6 +5333,7 @@ fn prepare_dump_rows(
             metadata_texts,
             overlay_plan.context("missing overlay plan")?,
             &ordered_aliases,
+            overlay_eds,
         )?;
         return Ok(None);
     }

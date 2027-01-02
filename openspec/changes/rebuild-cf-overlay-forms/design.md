@@ -25,8 +25,10 @@ literal CRLF to LF before parsing for comparison only. Character references
 such as `&#13;` remain significant. Pass the original XML to the writer.
 For unchanged modern XML, try both default-button exports unless a build
 profile establishes the spelling. Use one spelling for both owners.
-Compare each requested Items file by
-owner, control, file name and bytes before flattening the paths, then check
+On read-back, a build may synthesize Main for an implicit default.
+Accept the alternate spelling only if the entire alternate export matches.
+Compare each requested Items file by owner, control, file name and bytes
+before flattening the paths, then check
 the emitted files. Both parts of an adopted form read the same directory,
 so conflicting bytes at one path require refusal. Adjacent files on disk
 are outside this operation.

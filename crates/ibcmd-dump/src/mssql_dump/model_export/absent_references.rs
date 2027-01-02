@@ -1653,6 +1653,7 @@ fn overlay_and_full_names_resolve_the_same_copied_values() -> Result<()> {
             let bodies = [body];
             let (audit, inputs) = audit_for_model(&rows, true);
             let texts = &audit.rows;
+            assert_eq!(texts.len(), rows.len());
             let refs = build_metadata_object_reference_indexes_with_inputs(texts, &inputs);
             let types = build_metadata_type_index_from_texts(texts);
             let owners = build_body_owner_source_index_from_texts(texts, &BTreeMap::new());
@@ -1676,15 +1677,20 @@ fn overlay_and_full_names_resolve_the_same_copied_values() -> Result<()> {
             let plan = ModelPlan::from_inputs(&rows, texts, version, true, inputs);
             let full = ModelExport::build(plan, &rows, texts, &bodies, None, None, extension)?;
             let (a, b) = (light.names(), full.names());
+            assert_eq!(b.name(LIVE), Some("Enum.Targets.EnumValue.Open"));
             assert_eq!(a.sizes(), b.sizes());
+            assert_eq!(a.name_pass_diagnostic(), b.name_pass_diagnostic());
             assert_eq!(a.raw_unresolved_refs(), b.raw_unresolved_refs());
             for (id, name) in b.name_entries() {
                 assert_eq!(a.name(id), Some(name));
                 assert_eq!(a.known_object(id), b.known_object(id));
+                assert_eq!(a.absent_object(id), b.absent_object(id));
                 assert_eq!(a.command_name(id), b.command_name(id));
             }
             for (id, name) in b.type_entries() {
                 assert_eq!(a.type_name(id), Some(name));
+                assert_eq!(a.type_has_string(id), b.type_has_string(id));
+                assert_eq!(a.absent_type(id), b.absent_type(id));
             }
             assert_eq!(b.predefined_in("Catalog.Items", GONE), Some("Open"));
             for id in [GONE, "70000000-0000-4000-8000-000000000004", LIVE] {

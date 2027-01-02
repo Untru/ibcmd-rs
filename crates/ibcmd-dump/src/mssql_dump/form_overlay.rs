@@ -133,11 +133,38 @@ impl Evidence {
         }
     }
 
-    fn color_resets(&self, stored: &Self, name: &str, version: Version) -> Vec<String> {
-        stored
+    fn color_resets(
+        &self,
+        stored: &Self,
+        name: &str,
+        version: Version,
+        xml: &[u8],
+    ) -> Result<Vec<String>> {
+        if stored.picture_colors.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Attribute and command IDs can coincide with control IDs.
+        let document = XmlReader::from_slice(xml)?;
+        let mut pending = vec![(document.root(), false)];
+        let mut controls = BTreeSet::new();
+        while let Some((node, base)) = pending.pop() {
+            let base = base || node.name().local() == ibcmd_form_schema::FORM_BASE_ELEMENT;
+            for child in children(node) {
+                if node.name().local() == ibcmd_form_schema::FormFieldSchema::CHILD_ITEMS
+                    && let Some(id) = attribute(child, "id")
+                {
+                    controls.insert((base, id));
+                }
+                pending.push((child, base));
+            }
+        }
+        Ok(stored
             .picture_colors
             .iter()
-            .filter(|(key, color)| self.picture_colors.get(*key) != Some(*color))
+            .filter(|(key, color)| {
+                controls.contains(&(key.0, key.1.as_str()))
+                    && self.picture_colors.get(*key) != Some(*color)
+            })
             .map(|((base, id), _)| {
                 let owner = if *base { "BaseForm" } else { "Form" };
                 format!(
@@ -145,7 +172,7 @@ impl Evidence {
                     version.as_str()
                 )
             })
-            .collect()
+            .collect())
     }
 
     pub(super) fn collect_items(
@@ -227,6 +254,7 @@ impl Evidence {
         }
         let document = XmlReader::from_slice(xml)?;
         let mut pending = vec![(document.root(), false)];
+        let mut elements = BTreeSet::new();
         let mut properties = BTreeSet::new();
         while let Some((element, base)) = pending.pop() {
             let tag = element.name().local();
@@ -237,8 +265,12 @@ impl Evidence {
             } else {
                 "id"
             };
+            let id = attribute(element, key);
+            if let Some(id) = id {
+                elements.insert((base, tag, id));
+            }
             for child in children(element) {
-                if let Some(id) = attribute(element, key) {
+                if let Some(id) = id {
                     properties.insert((base, tag, id, child.name().local()));
                 }
                 pending.push((child, base));
@@ -269,6 +301,13 @@ impl Evidence {
                 remaining.swap_remove(index);
             }
             for diagnostic in remaining {
+                if !elements.contains(&(
+                    base,
+                    diagnostic.form_item_tag,
+                    diagnostic.form_item_id.as_str(),
+                )) {
+                    continue;
+                }
                 let reason = diagnostic_names(std::slice::from_ref(diagnostic));
                 warnings.push(format!("{owner}: reset {reason}"));
             }
@@ -364,21 +403,11 @@ fn row(name: &str, binary: Vec<u8>) -> Result<ConfigRow> {
     }))
 }
 
-/// Share indexes across all request dialects. No unselected form, BSL, template or help
-/// payload enters the source exporter.
-pub fn rebuild_overlay_forms(
-    entries: &[StorageEntry],
-    requests: BTreeMap<&str, &[u8]>,
-    extension: bool,
-    platform: Option<PlatformSpec>,
-) -> Result<OverlayForms> {
-    rebuild_overlay_forms_with_packed(entries, &BTreeMap::new(), requests, extension, platform)
-}
-
 pub fn is_overlay_form_reference(name: &str) -> bool {
     is_uuid_like_ascii(name.as_bytes())
 }
 
+/// Share indexes across request dialects, keeping unrelated assets packed.
 pub fn rebuild_overlay_forms_with_packed(
     entries: &[StorageEntry],
     packed: &BTreeMap<&str, &[u8]>,
@@ -565,6 +594,11 @@ impl Batch<'_> {
             .is_some_and(|platform| platform.writes_default_button_importance())
     }
 
+    fn unknown_button_spelling(&self) -> bool {
+        self.platform
+            .is_none_or(|p| !p.is_exact_build() || p.has_only_format_evidence())
+    }
+
     fn compare(&mut self, context: &DumpRowContext<'_>, requests: &mut Requests<'_>) -> Result<()> {
         for (name, xml) in std::mem::take(requests) {
             let entry = self.entry(name)?;
@@ -587,9 +621,7 @@ impl Batch<'_> {
             // The same spelling applies to the form and its snapshot.
             if matches(self.default_importance())?
                 || (context.source_version != Version::V2_20
-                    && self
-                        .platform
-                        .is_none_or(|p| !p.is_exact_build() || p.has_only_format_evidence())
+                    && self.unknown_button_spelling()
                     && matches(!self.default_importance())?)
             {
                 let packed = stored.to_vec();
@@ -608,13 +640,16 @@ impl Batch<'_> {
         texts: &[MetadataTextRow],
         plan: model_export::ModelPlan,
         ordered_aliases: &BTreeMap<String, Vec<String>>,
+        mut eds: Option<eds_export::EdsExport<'_>>,
     ) -> Result<()> {
         let prepared = Instant::now();
         let mut groups = std::mem::take(&mut self.groups);
         for (version, requests) in &mut groups {
-            with_dialect(context, texts, *version, |view| {
-                self.compare(view, requests)
-            })?;
+            let view = DumpRowContext {
+                eds_export: eds.as_ref(),
+                ..*context
+            };
+            with_dialect(&view, texts, *version, |view| self.compare(view, requests))?;
         }
         let compared = Instant::now();
         let changed = groups.iter().map(|(_, group)| group.len()).sum::<usize>();
@@ -637,6 +672,9 @@ impl Batch<'_> {
                 context.type_index,
                 extension::active().as_deref(),
             );
+            if let Some(export) = &mut eds {
+                export.bind_configuration(model.names());
+            }
             for (version, requests) in groups {
                 if requests.is_empty() {
                     continue;
@@ -647,14 +685,22 @@ impl Batch<'_> {
                     _ => version,
                 };
                 model.overlay_version(descriptor_version);
+                if let Some(export) = &mut eds {
+                    export.overlay_version(descriptor_version.as_str());
+                }
                 let descriptor_context = DumpRowContext {
                     source_version: descriptor_version,
+                    eds_export: eds.as_ref(),
                     model_export: Some(&model),
                     asset_names: model.names(),
                     ..*context
                 };
                 let descriptors = DescriptorIndex::new(&descriptor_context, rows);
-                with_dialect(context, texts, version, |view| {
+                let view = DumpRowContext {
+                    eds_export: eds.as_ref(),
+                    ..*context
+                };
+                with_dialect(&view, texts, version, |view| {
                     self.edit(view, &requests, configuration, &descriptors)
                 })?;
             }
@@ -763,7 +809,28 @@ impl Batch<'_> {
                     );
                     rebuilt.check_items(&requested, &stored)?;
                     self.files.check_files(&path, &requested, &rebuilt)?;
-                    let actual = self.files.xml(&path)?;
+                    let mut actual = self.files.xml(&path)?;
+                    // A build can synthesize Main for a default button with
+                    // no stored importance. Verify the entire alternate export
+                    // before accepting the writer's implicit default.
+                    if context.source_version != Version::V2_20
+                        && (self.default_importance() || self.unknown_button_spelling())
+                        && !ibcmd_form_writer::overlay_form_xml_equal(&actual, xml)
+                    {
+                        let (path, _) = render(
+                            context,
+                            name,
+                            blob,
+                            None,
+                            &self.files,
+                            true,
+                            !self.default_importance(),
+                        )?;
+                        let alternate = self.files.xml(&path)?;
+                        if ibcmd_form_writer::overlay_form_xml_equal(&alternate, xml) {
+                            actual = alternate;
+                        }
+                    }
                     if stored.has_base && !rebuilt.has_base {
                         warnings.push(format!("{name}: BaseForm snapshot removed"));
                     }
@@ -787,7 +854,8 @@ impl Batch<'_> {
                             &stored,
                             name,
                             context.source_version,
-                        ));
+                            xml,
+                        )?);
                     }
                     if let Some(source_version) = layout.reset_view {
                         let modern_context = DumpRowContext {
@@ -819,7 +887,8 @@ impl Batch<'_> {
                             &baseline,
                             name,
                             context.source_version,
-                        ));
+                            xml,
+                        )?);
                         warnings.extend(reset_warnings(name, &old, &original, &new)?);
                     }
                     Ok(actual)
@@ -1128,6 +1197,9 @@ fn descriptor_path(context: &DumpRowContext<'_>, id: &str) -> Option<PathBuf> {
         return (route.suffix().strip_prefix('.')? == suffix)
             .then(|| owner.object_path.join(route.relative_path()));
     }
+    if let Some(path) = context.eds_export.and_then(|eds| eds.descriptor_path(id)) {
+        return Some(path);
+    }
     let row = context.metadata_texts_by_file_name.get(id);
     let header = row.and_then(|row| row.header.as_ref());
     context
@@ -1304,12 +1376,22 @@ mod tests {
             },
         );
         stored.collect_picture_colors(true, &facts);
+        let kept =
+            br#"<Form><BaseForm><ChildItems><Button id="42"/></ChildItems></BaseForm></Form>"#;
+        let deleted = br#"<Form><ChildItems><Button id="42"/></ChildItems>
+            <BaseForm><Attributes><Attribute id="42"/></Attributes></BaseForm></Form>"#;
         assert!(
             stored
-                .color_resets(&stored, "key", Version::V2_22)
+                .color_resets(&stored, "key", Version::V2_22, kept)?
                 .is_empty()
         );
-        let warnings = Evidence::default().color_resets(&stored, "key", Version::V2_22);
+        let rebuilt = Evidence::default();
+        assert!(
+            rebuilt
+                .color_resets(&stored, "key", Version::V2_22, deleted)?
+                .is_empty()
+        );
+        let warnings = rebuilt.color_resets(&stored, "key", Version::V2_22, kept)?;
         assert_eq!(
             warnings,
             ["key: Form.xml 2.22 reset BaseForm item id=42 PictureColor"]
@@ -1451,7 +1533,9 @@ mod tests {
 
         let mut rebuilt = Evidence::default();
         rebuilt.diagnostics.push(omitted);
-        assert!(clean.check_diagnostics(&rebuilt, plain)?[0].starts_with("Form: reset"));
+        assert!(clean.check_diagnostics(&rebuilt, plain)?.is_empty());
+        let retained = br#"<Form><InputField id="17"/></Form>"#;
+        assert!(clean.check_diagnostics(&rebuilt, retained)?[0].starts_with("Form: reset"));
         let error = rebuilt.check_diagnostics(&stored, plain).unwrap_err();
         assert!(error.to_string().contains("available_types.opaque_omitted"));
         Ok(())

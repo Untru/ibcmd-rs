@@ -39,23 +39,15 @@ const CONFIGINFO_KEY: &str = "configinfo";
 pub trait OverlayCodec {
     /// In-memory overlays apply entries in request order after preflight.
     /// Dependent codecs can inspect the replacements already materialized.
-    fn prepare_needs_base(
-        &mut self,
-        _target: &StoragePatchTarget,
-        _entries: &[StorageEntry],
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
     /// Additional packed-only rows are available for owner-qualified lookups.
     /// A decoded image supplies an empty map.
     fn prepare_with_packed(
         &mut self,
-        target: &StoragePatchTarget,
-        entries: &[StorageEntry],
+        _target: &StoragePatchTarget,
+        _entries: &[StorageEntry],
         _packed: &BTreeMap<&str, &[u8]>,
     ) -> Result<(), String> {
-        self.prepare_needs_base(target, entries)
+        Ok(())
     }
 
     /// Resolves a compiler outcome that explicitly requires one base entry.

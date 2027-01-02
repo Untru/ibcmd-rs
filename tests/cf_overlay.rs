@@ -721,10 +721,12 @@ fn packed_overlay_matches_full_publication_byte_for_byte() {
 #[test]
 fn packed_overlay_only_decodes_selected_payloads() {
     use ibcmd_v8::reader::StreamingReader;
+    // An invalid DEFLATE stream spanning several physical pages.
+    let opaque = vec![0xff; 4097];
     let bytes = write_format15_to_vec(&Format15Document::new(
         7,
         vec![
-            Format15Element::named("opaque.0", Some(vec![0xff])),
+            Format15Element::named("opaque.0", Some(opaque.clone())),
             Format15Element::named("absent", None),
             Format15Element::named(MODULE_KEY, Some(deflate(b"old"))),
             Format15Element::named("versions", Some(deflate(b"versions"))),
@@ -751,7 +753,7 @@ fn packed_overlay_only_decodes_selected_payloads() {
         .publish(&patch, &mut FixedOverlay, &out)
         .unwrap();
     let mut reader = StreamingReader::open(fs::File::open(out).unwrap(), limits).unwrap();
-    assert_eq!(reader.read_entry_data(0).unwrap(), Some(vec![0xff]));
+    assert_eq!(reader.read_entry_data(0).unwrap(), Some(opaque));
     assert_eq!(reader.read_entry_data(1).unwrap(), None);
 }
 

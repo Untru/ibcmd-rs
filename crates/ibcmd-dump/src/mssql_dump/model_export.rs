@@ -1012,6 +1012,13 @@ impl ModelExport {
         let mut source_directories = HashMap::new();
         let mut reference_positions = HashMap::new();
         let mut headers = HashMap::new();
+        // Form type lookup deliberately omits some categories (for
+        // example EnumManager). Descriptor values can reference them.
+        let partial_types = ibcmd_format_schema::generated_types::OWNERS
+            .iter()
+            .filter(|owner| owner.types.iter().any(|ty| !owner.indexes(ty.category)))
+            .map(|owner| owner.kind.xml_name())
+            .collect::<BTreeSet<_>>();
         for (position, row) in texts.iter().enumerate() {
             let id = &row.file_name;
             let Some(kind) = plan.kind_of(id) else {
@@ -1026,6 +1033,17 @@ impl ModelExport {
                 && ibcmd_1c_text::is_source_path_segment(&header.name)
             {
                 headers.insert(id.as_str(), header.name.as_str());
+                if partial_types.contains(kind)
+                    && let Ok(tree) = metadata::descriptor_tree(&row.text, plan.inputs.get(id))
+                    && let Ok(identity) = object_names(kind, &tree)
+                    && identity.uuid == *id
+                {
+                    for ty in identity.types {
+                        if !types.contains_key(&ty.type_id) {
+                            names.insert_type(&ty.type_id, &ty.name);
+                        }
+                    }
+                }
                 if plan.kinds.contains_key(id)
                     && let Some(folder) = kind_folder(kind)
                 {

@@ -423,7 +423,6 @@ pub struct MetadataSourceWithReader<'reader> {
     /// ERP УХ's stage re-read metadata XMLs 150 000 times, about 20 ms each.
     preloaded: PreloadedSourceFiles,
     preloaded_only: bool,
-    descriptor_failures: Arc<HashMap<PathBuf, String>>,
     failed_read: Arc<std::sync::OnceLock<String>>,
     /// Explicit operation-local original census, never a path-cache fallback.
     original_source: Option<Arc<dyn OriginalSourceTree>>,
@@ -480,7 +479,6 @@ impl<'reader> MetadataSourceWithReader<'reader> {
             preloaded: PreloadedSourceFiles::default(),
             preloaded_only: false,
             descriptors: None,
-            descriptor_failures: Arc::default(),
             failed_read: Arc::default(),
             original_source: None,
             tree_layout_8_5_1: Arc::default(),
@@ -663,13 +661,21 @@ impl<'reader> MetadataSourceWithReader<'reader> {
 
     pub fn with_container_descriptors(mut self, reader: &'reader dyn ContainerDescriptors) -> Self {
         self.descriptors = Some(reader);
+        Arc::make_mut(&mut self.role_rights_source).incomplete_inventory =
+            Some(self.failed_read.clone());
         self
     }
 
-    /// Install before the first container lookup. An optional resolver may
-    /// swallow the I/O error, so retain it through the end of the operation.
-    pub fn record_descriptor_failures(&mut self, failures: HashMap<PathBuf, String>) {
-        self.descriptor_failures = Arc::new(failures);
+    // Preloaded form files are only a subset of a lazy container. Record
+    // the refusal even when the caller treats a lookup as optional.
+    fn require_inventory(&self, operation: &str) -> Result<()> {
+        if self.descriptors.is_some() {
+            let reason = self
+                .failed_read
+                .get_or_init(|| format!("{operation} requires a complete descriptor inventory"));
+            anyhow::bail!("{reason}");
+        }
+        Ok(())
     }
 
     pub fn check_descriptor_reads(&self) -> Result<()> {
@@ -716,12 +722,6 @@ impl<'reader> MetadataSourceWithReader<'reader> {
                 .read_original_path(path)
                 .map(SourceBytes::Shared)
                 .map_err(|error| std::io::Error::other(error.to_string()));
-        }
-        if self.preloaded_only
-            && let Some(reason) = self.descriptor_failures.get(path)
-        {
-            self.failed_read.get_or_init(|| reason.clone());
-            return Err(std::io::Error::other(reason.clone()));
         }
         match self.preloaded.0.get(path) {
             Some(bytes) => Ok(SourceBytes::Shared(bytes.clone())),
@@ -782,6 +782,10 @@ impl<'reader> MetadataSourceWithReader<'reader> {
     /// The tree's configuration style items: lowercase uuid -> name. A file
     /// that does not parse contributes nothing rather than failing the scan.
     fn dcs_style_items(&self) -> &BTreeMap<String, String> {
+        if self.require_inventory("DCS style lookup").is_err() {
+            static EMPTY: BTreeMap<String, String> = BTreeMap::new();
+            return &EMPTY;
+        }
         self.style_items.get_or_init(|| {
             if !self.preloaded_only {
                 return style_reference_types_from_source_root(&self.source_root);
@@ -871,6 +875,7 @@ impl<'reader> MetadataSourceWithReader<'reader> {
     }
 
     pub fn moxel_object_refs(&self) -> Result<BTreeMap<String, String>> {
+        self.require_inventory("MOXCEL object lookup")?;
         let refs = self.moxel_object_refs.get_or_init(|| {
             let mut refs = BTreeMap::new();
             self.collect_simple_metadata_refs("CommonPictures", "CommonPicture", &mut refs)
@@ -1062,6 +1067,7 @@ impl<'reader> MetadataSourceWithReader<'reader> {
     /// A detached colour may refer to a live style item when the default
     /// style is gone. No other object or inline child can supply that colour.
     fn check_style_color_id(&self, id: &str) -> Result<()> {
+        self.require_inventory("Style colour validation")?;
         let ids = self
             .non_style_ids
             .get_or_init(|| {
@@ -7696,29 +7702,36 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_descriptor_read_survives_an_optional_lookup() -> anyhow::Result<()> {
-        use std::{collections::HashMap, path::PathBuf, sync::Arc};
-
-        let root = PathBuf::from("overlay");
-        let path = root.join("Catalogs/Probe.xml");
-        let mut source = super::MetadataSourceContext::from_container(
-            root.clone(),
-            HashMap::from([(path.clone(), Arc::new(Vec::new()))]),
-        );
-        source.record_descriptor_failures(HashMap::from([(
-            path,
-            "descriptor probe-id: invalid field".to_owned(),
-        )]));
+    fn partial_container_files_cannot_supply_metadata_inventories() {
+        use super::role_rights_writer::RoleRightsSource;
+        #[derive(Debug)]
+        struct Reader;
+        impl super::ContainerDescriptors for Reader {
+            fn read(&self, _: &std::path::Path) -> anyhow::Result<Option<std::sync::Arc<Vec<u8>>>> {
+                Ok(None)
+            }
+        }
+        let source = || {
+            super::MetadataSourceWithReader::from_container("overlay".into(), Default::default())
+                .with_container_descriptors(&Reader)
+        };
+        let styles = source();
+        assert!(styles.dcs_style_items().is_empty());
+        assert!(styles.check_descriptor_reads().is_err());
+        assert!(source().moxel_object_refs().is_err());
         assert!(
-            source
-                .read_source(&root.join("Catalogs/Other.xml"))
+            source()
+                .check_style_color_id("10000000-0000-4000-8000-000000000001")
                 .is_err()
         );
-        source.check_descriptor_reads()?;
-        assert!(source.configuration_object("Catalog.Probe").is_none());
-        let refusal = source.check_descriptor_reads().unwrap_err().to_string();
-        assert!(refusal.contains("probe-id") && refusal.contains("invalid field"));
-        Ok(())
+        let roles = source();
+        assert!(
+            roles
+                .role_rights_source()
+                .metadata_object_uuid("Catalog.Probe")
+                .is_err()
+        );
+        assert!(roles.check_descriptor_reads().is_err());
     }
 
     #[test]
