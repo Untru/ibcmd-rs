@@ -992,6 +992,17 @@ impl FileSink for TreeComparer {
                 None
             };
             let source = normalized.as_deref().unwrap_or(source);
+            if let Comparison::Patch { stored, .. } = &self.comparison
+                && stored.contains_key(&relative)
+            {
+                // Indexed paths lose the order of siblings with different tags.
+                if strict_import_content_equal(&relative, bytes, source, &mut warning) {
+                    return None;
+                }
+                return Some(Difference::Changed {
+                    leaves: stored_form_details(&relative, bytes, source),
+                });
+            }
             // The patch comparison may omit an empty-language section synonym.
             // A fresh chart must retain it when the translation has content.
             let leaves = if descriptor && relative.starts_with("ChartsOfAccounts/") {
@@ -1002,21 +1013,6 @@ impl FileSink for TreeComparer {
             } else {
                 compare_import_content(&relative, bytes, source, &mut warning)?
             };
-            if let Comparison::Patch { stored, .. } = &self.comparison
-                && stored.contains_key(&relative)
-            {
-                // The ordinary check above owns acceptance and handler warnings.
-                // Expand its capped diagnostic against the same import spelling.
-                let projected =
-                    ibcmd_form_writer::project_form_handler_slots_with_losses(source, false);
-                let request = projected.as_ref().map_or(source, |p| p.xml.as_slice());
-                let normalized = normalize_import_xml(&relative, request, None);
-                let details = ibcmd_form_writer::form_readback_differences(&normalized, bytes)
-                    .unwrap_or_else(|error| vec![format!("Form.xml: {error:#}")]);
-                return Some(Difference::Changed {
-                    leaves: if details.is_empty() { leaves } else { details },
-                });
-            }
             if self.allow_reader_edition
                 && relative == "Configuration.xml"
                 && ibcmd_xml::metadata::matches_configuration_reader_edition(source, bytes)
@@ -1205,6 +1201,19 @@ pub(crate) fn projected_form_matches(
     }
     *warning = handler_warning(relative, &projection.dropped);
     true
+}
+
+fn stored_form_details(relative: &str, state: &[u8], source: &[u8]) -> Vec<String> {
+    let projected = ibcmd_form_writer::project_form_handler_slots_with_losses(source, false);
+    let request = projected.as_ref().map_or(source, |p| p.xml.as_slice());
+    let normalized = normalize_import_xml(relative, request, None);
+    let details = ibcmd_form_writer::form_readback_differences(&normalized, state)
+        .unwrap_or_else(|error| vec![format!("Form.xml: {error:#}")]);
+    if details.is_empty() {
+        compare_content(relative, state, source).unwrap_or_default()
+    } else {
+        details
+    }
 }
 
 fn compare_import_content(
@@ -2147,11 +2156,14 @@ mod tests {
     #[test]
     fn stored_forms_accept_native_rewrites_and_list_only_remaining_losses() -> Result<()> {
         let path = "CommonForms/Item/Ext/Form.xml";
-        let source = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Events><Event name="OnOpen">Earlier</Event><Event name="OnOpen">Open</Event></Events><ChildItems><Button name="Run" id="1"><BackColor>auto</BackColor><TextColor>#112233</TextColor></Button></ChildItems></Form>"#;
+        let field = r#"<InputField name="Editor" id="2"/>"#;
+        let source = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Events><Event name="OnOpen">Earlier</Event><Event name="OnOpen">Open</Event></Events><ChildItems>{field}<Button name="Run" id="1"><BackColor>auto</BackColor><TextColor>#112233</TextColor></Button></ChildItems></Form>"#
+        );
         let native = source
             .replace(r#"<Event name="OnOpen">Earlier</Event>"#, "")
             .replace("<BackColor>auto</BackColor>", "");
-        let check = |back: &str| {
+        let check = |source: &str, back: &str| {
             let (_root, mut target) = comparer(&[(path, source.as_bytes())], &[]);
             target.comparison = Comparison::Patch {
                 added: HashSet::new(),
@@ -2160,15 +2172,27 @@ mod tests {
             produce(&target, path, back.as_bytes());
             target.finish()
         };
-        let accepted = check(&native)?;
+        let accepted = check(&source, &native)?;
         assert!(accepted.differences.is_empty());
         assert!(accepted.warnings.join("\n").contains("Earlier"));
-        let lost = check(&native.replace("<TextColor>#112233</TextColor>", ""))?;
+        let lost = check(
+            &source,
+            &native.replace("<TextColor>#112233</TextColor>", ""),
+        )?;
         let Difference::Changed { leaves } = &lost.differences[0].difference else {
             anyhow::bail!("missing property must be a changed file");
         };
         assert_eq!(leaves.len(), 1, "{leaves:?}");
         assert!(leaves[0].contains("TextColor"));
+        // Per-tag indices are unchanged when different controls trade places.
+        let reordered = native
+            .replace(field, "")
+            .replace("</ChildItems>", &format!("{field}</ChildItems>"));
+        let lost = check(&native, &reordered)?;
+        let Difference::Changed { leaves } = &lost.differences[0].difference else {
+            anyhow::bail!("reordered controls must be a changed file");
+        };
+        assert!(leaves.iter().any(|leaf| leaf.starts_with("order ")));
         Ok(())
     }
 
