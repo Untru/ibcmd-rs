@@ -270,6 +270,30 @@ impl Assets<'_> {
         self.stage(key, blob)
     }
 
+    pub(super) fn predefined(
+        &mut self,
+        owner: &StoredObject,
+        xml: &[u8],
+        stored: &mut StoredConfiguration,
+    ) -> Result<()> {
+        let Some(route) = SourceAssetRegistry.route(&owner.kind, SourceAssetRole::Predefined)
+        else {
+            return Ok(());
+        };
+        let path = format!("{}/{}", owner.folder, route.relative_path());
+        if !self.selected.contains(&path) {
+            return Ok(());
+        }
+        self.input(&path)?;
+        // Unselected properties such as code length cannot change the table.
+        if self.selected.contains(&owner.path) {
+            self.model_body(owner, xml, &path)
+        } else {
+            let retained = self.retained_descriptor(owner, stored)?;
+            self.model_body(owner, &retained, &path)
+        }
+    }
+
     fn module(&mut self, path: &str, key: String, xml: &[u8]) -> Result<()> {
         let bytes = self.input(path)?;
         let packed = crate::mssql::pack_selected_module_body(Path::new(path), &key, xml, &bytes)?;

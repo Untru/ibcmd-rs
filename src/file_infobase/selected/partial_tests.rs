@@ -260,3 +260,29 @@ fn sparse_layout_retains_the_active_module() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn selected_predefined_data_keeps_the_catalog_header() -> Result<()> {
+    let root = fixture()?;
+    let path = "Catalogs/CorpusList/Ext/Predefined.xml";
+    fs::write(
+        root.join(path),
+        r#"<PredefinedData xmlns="http://v8.1c.ru/8.3/xcf/predef" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CatalogPredefinedItems" version="2.20">
+    <Item id="7c008585-c84d-4335-8284-b4b39a9f7579"><Name>Sample</Name><Code>001</Code><Description>Before</Description><IsFolder>false</IsFolder></Item>
+</PredefinedData>"#,
+    )?;
+    let before = compile(&root)?;
+    let owner = crate::module_blob::parse_simple_metadata_xml_properties(&fs::read(
+        root.join("Catalogs/CorpusList.xml"),
+    )?)?
+    .uuid;
+    edit(&root, path, "Before", "After")?;
+    let expected = compile(&root)?;
+    let rows = partial(&root, &[path], &before)?;
+    let key = format!("{owner}.1c");
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[&owner], *before[&owner]);
+    assert_ne!(rows[&key], *before[&key]);
+    assert_eq!(rows[&key], *expected[&key]);
+    Ok(())
+}

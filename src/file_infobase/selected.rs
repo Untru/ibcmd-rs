@@ -426,6 +426,7 @@ fn plan_published(
                 assets.configuration_modules(&owner, &xml, &mut stored)?;
             } else {
                 assets.commands(&owner, &xml, &mut stored)?;
+                assets.predefined(&owner, &xml, &mut stored)?;
             }
         }
         if owner.kind == COMMON_TEMPLATE_KIND {
