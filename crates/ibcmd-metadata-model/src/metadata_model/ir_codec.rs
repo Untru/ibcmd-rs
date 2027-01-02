@@ -203,11 +203,11 @@ fn descriptor_profiles(
 ) -> Result<(ProfileId, ProfileId)> {
     let profile = profile_for_codec(codec, context)?;
     let kind = codec.object_kind();
-    // Report and Enum use the configuration compatibility mode for their
-    // writer, even when the XML dialect exposes a newer optional field.
+    // Retained Report and Enum rows can predate optional XML fields.
+    // A fresh import can explicitly request the target writer's layout.
     Ok(if matches!(kind, ObjectKind::Enum | ObjectKind::Report) {
         let compat = compatibility(context);
-        let write_profile = if writer_layout && kind == ObjectKind::Report {
+        let write_profile = if writer_layout {
             profile
         } else if kind == ObjectKind::Report && compat.since_8_5_4() {
             profile.max(ProfileId::V8_5_4)

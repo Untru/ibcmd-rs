@@ -311,6 +311,13 @@ impl EmptyStageContext {
             )
         } else if self.patch && !self.extension {
             compile_patch_descriptor(kind, path, xml, &self.descriptors)
+        } else if self.fresh_import {
+            ibcmd_metadata_model::metadata_model::compile_fresh_descriptor(
+                kind,
+                path,
+                xml,
+                &self.descriptors,
+            )
         } else {
             compile_descriptor(kind, path, xml, &self.descriptors)
         }

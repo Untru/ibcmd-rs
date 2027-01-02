@@ -880,6 +880,37 @@ pub fn compile_descriptor(
     compile_descriptor_with_layout(kind, xml_path, xml, context, Layout::Normal)
 }
 
+/// Compile a new main configuration for an empty base or CF bootstrap.
+/// The context carries the target writer dialect, even for an older XML tree.
+pub fn compile_fresh_descriptor(
+    kind: &str,
+    xml_path: &Path,
+    xml: &[u8],
+    context: &DescriptorContext,
+) -> Result<Vec<u8>> {
+    use ibcmd_platform::XmlFormat::{self, V2_21, V2_22};
+    use ibcmd_schema::metadata_kind::{ENUM_KIND, REPORT_KIND};
+    use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout as Mode;
+
+    // Native 8.5.1.1621 and 8.5.4.2145 use their own report references
+    // and EnumValue color records even in Version8_3_27 mode.
+    let mode = context.index.compatibility_mode.as_deref();
+    let writer = XmlFormat::from_dialect(&context.version);
+    let layout = match (kind, writer, mode) {
+        (ENUM_KIND | REPORT_KIND, Some(V2_21 | V2_22), Some(Mode::ELEVATED_CONFIGURATION_MODE))
+        | (ENUM_KIND | REPORT_KIND, Some(V2_22), Some(Mode::DISABLED_CONFIGURATION_MODE)) => {
+            Layout::Writer
+        }
+        (REPORT_KIND, Some(V2_22), _)
+            if context.index.compatibility_version() == Some((8, 5, 1)) =>
+        {
+            Layout::Writer
+        }
+        _ => Layout::Normal,
+    };
+    compile_descriptor_with_layout(kind, xml_path, xml, context, layout)
+}
+
 /// Compiles a descriptor for an import over an existing main configuration.
 /// In the 2.20 patch route, the writer uses its own Catalog and Document
 /// record layout even when the configuration runs in an older mode.
