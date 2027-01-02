@@ -499,6 +499,56 @@ fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Resul
 }
 
 #[test]
+fn retry_without_a_tree_reads_the_forms_own_picture_and_preserves_the_module() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let picture = include_bytes!(
+        "../../crates/ibcmd-form-writer/tests/fixtures/v010-forms-parity/Items/InputWithPic/ChoiceButtonPicture.bmp"
+    );
+    fixture.write(
+        "CommonForms/Item/Ext/Form/Items/Editor/ChoiceButtonPicture.bmp",
+        picture,
+    );
+    let original = field_form("2.20", "Object", "xs:string", "");
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        Some(b"stored"),
+        None,
+        None,
+    )?;
+    let storage = "aaaaaaaa-0000-4000-8000-000000000001";
+    let request = field_form("2.20", "Object", "xs:string",
+        "<ChoiceButtonPicture><xr:Abs>ChoiceButtonPicture.bmp</xr:Abs><xr:LoadTransparent>true</xr:LoadTransparent></ChoiceButtonPicture>",
+    ).replace("<AutoCommandBar", &format!("<SettingsStorage>{storage}</SettingsStorage><AutoCommandBar"));
+    fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+    let row = stage_field(&fixture, &stored.blob, None)?;
+    let body = crate::module_blob::parse_form_body_blob(&row)?;
+    assert!(body.layout.contains(storage));
+    assert_eq!(body.module_text, "stored");
+    let assets = ibcmd_form_body::form_body::extract_form_item_assets(&row);
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0].item_name, "Editor");
+    assert_eq!(assets[0].content.as_slice(), picture.as_slice());
+
+    let missing = request.replace(
+        "<ContextMenu",
+        r#"<UserVisible><xr:Common>true</xr:Common>
+        <xr:Value name="Role.Missing">false</xr:Value></UserVisible><ContextMenu"#,
+    );
+    fixture.write("CommonForms/Item/Ext/Form.xml", missing.as_bytes());
+    let forms = FormImports::new(&fixture.0);
+    let updated = stage_field_with_warnings(&fixture, &row, None, Some(&forms))?;
+    let warnings = forms.warnings_for(|_| true).join("\n");
+    assert!(
+        warnings.contains("Missing.xml") && warnings.contains("UserVisible"),
+        "{warnings}"
+    );
+    let assets = ibcmd_form_body::form_body::extract_form_item_assets(&updated);
+    assert_eq!(assets[0].content.as_slice(), picture.as_slice());
+    Ok(())
+}
+
+#[test]
 fn module_only_import_splices_the_active_row_without_repacking() -> Result<()> {
     let fixture = Fixture::new();
     let descriptor = br#"<MetaDataObject version="2.20"><CommonForm uuid="bbbbbbbb-0000-4000-8000-000000000001"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;

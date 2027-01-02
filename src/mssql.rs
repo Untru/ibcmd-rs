@@ -7668,15 +7668,31 @@ fn prepare_form_body_row(
     }
 
     // A single-object import can lack a source tree even for an already
-    // resolved storage UUID. An empty, memory-only resolver supplies no
-    // invented names and cannot read unrelated files from disk.
-    let refusal = if source.is_none() && !has_items && !descriptor_adopted {
-        let empty = MetadataSourceContext::from_container(PathBuf::new(), Default::default());
+    // resolved storage UUID. Limit the retry to this form's sidecars.
+    // An empty resolver would turn a present picture into a missing file.
+    let refusal = if source.is_none() && !descriptor_adopted {
+        let mut files = std::collections::HashMap::new();
+        if has_items {
+            for entry in walkdir::WalkDir::new(&native_items_root)
+                .follow_root_links(false)
+                .min_depth(2)
+                .max_depth(2)
+            {
+                let entry = entry.context("cannot list Form/Items")?;
+                if entry.file_type().is_file() {
+                    let path = entry.into_path();
+                    let bytes = fs::read(&path)
+                        .with_context(|| format!("cannot read {}", path.display()))?;
+                    files.insert(path, std::sync::Arc::new(bytes));
+                }
+            }
+        }
+        let resolver = MetadataSourceContext::from_container(PathBuf::new(), files);
         let previous = crate::mssql_dump::unpack_form_body_module_text(&stored);
         match ibcmd_form_writer::pack_native_form_body_blob_options(
             &form_xml,
             module_text.as_deref().or(previous.as_deref()),
-            Some(&empty),
+            Some(&resolver),
             Some(&native_items_root),
             Some(&stored),
             false,
