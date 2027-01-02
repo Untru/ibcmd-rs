@@ -94,7 +94,7 @@ pub struct StageVerification {
     pub checked_files: usize,
     /// Of them, identical to the byte.
     pub identical_files: usize,
-    /// One entry per form that lost handlers, changed slots or retained a hidden slot.
+    /// Form slot changes and help attachments removed by a partial import.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Rows of the staged state (stored and staged).
@@ -928,7 +928,13 @@ impl FileSink for TreeComparer {
             // The indexed comparison below is for diagnostics. It can erase
             // scalar whitespace or collapse elements in different namespaces.
             if self.partial_inputs.is_some() {
-                if strict_import_content_equal(&relative, bytes, source, &mut warning)
+                let matches = strict_import_content_equal(&relative, bytes, source, &mut warning);
+                // General import can project duplicate handlers with a warning.
+                // A partial edit must carry every requested handler.
+                if let Some(loss) = warning.take() {
+                    return Some(Difference::Changed { leaves: vec![loss] });
+                }
+                if matches
                     || (relative.ends_with("/Ext/Template.xml")
                         && ibcmd_xml::dcs_template_source_equivalent(source, bytes))
                 {
@@ -2755,6 +2761,13 @@ mod tests {
         };
         let source = form("<Action>Old</Action><Action>New</Action>", "");
         let state = form("<Action>New</Action>", "");
+        let (_root, mut partial) = comparer(&[(PATH, &source)], &[]);
+        partial.partial_inputs = Some(HashSet::from([PATH.to_owned()]));
+        produce(&partial, PATH, &state);
+        let refused = partial.finish().unwrap();
+        assert_eq!(refused.differences.len(), 1);
+        assert!(matches!(&refused.differences[0].difference,
+            Difference::Changed { leaves } if leaves.iter().any(|s| s.contains("Old"))));
         let result = check(&source, &state);
         assert!(result.differences.is_empty());
         assert_eq!(result.warnings.len(), 1);
