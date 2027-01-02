@@ -749,6 +749,19 @@ mod tests {
                 .and_then(ibcmd_ir::IrValue::as_xdto_qname),
             Some(("http://www.w3.org/2001/XMLSchema", "string"))
         );
+
+        let xml = xml.replace("xs:string", "ValueType");
+        let profile = ibcmd_format_schema::ProfileId::V8_3_27;
+        let ws = ibcmd_ir::xml_codec::decode_metadata_xml(
+            xml.as_bytes(),
+            ibcmd_format_schema::ObjectKind::WebService,
+            profile,
+            true,
+        )
+        .unwrap();
+        let output = ibcmd_ir::xml_codec::encode_metadata_xml(&ws, profile).unwrap();
+        assert!(output.contains("<XDTOValueType>ValueType</XDTOValueType>"));
+        assert!(output.contains(r#"<XDTOReturningValueType xmlns:d6p1="urn:exchange">d6p1:Features</XDTOReturningValueType>"#));
     }
 
     fn write(root: &Path, relative: &str, body: &str) -> PathBuf {

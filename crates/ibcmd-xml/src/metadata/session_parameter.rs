@@ -454,7 +454,7 @@ fn supported_reference_name(value: &str) -> bool {
         .is_some_and(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
 }
 
-fn parse_string_qualifiers(
+pub(super) fn parse_string_qualifiers(
     element: &XmlElement,
     uris: &ResolvedNamespaces,
 ) -> Result<(u32, String), MetadataDecodeError> {
@@ -468,7 +468,7 @@ fn parse_string_qualifiers(
     Ok((length, allowed.to_owned()))
 }
 
-fn parse_number_qualifiers(
+pub(super) fn parse_number_qualifiers(
     element: &XmlElement,
     uris: &ResolvedNamespaces,
 ) -> Result<(u32, u32, String), MetadataDecodeError> {
@@ -488,7 +488,7 @@ fn parse_number_qualifiers(
     Ok((digits, fraction_digits, allowed.to_owned()))
 }
 
-fn parse_date_qualifiers(
+pub(super) fn parse_date_qualifiers(
     element: &XmlElement,
     uris: &ResolvedNamespaces,
 ) -> Result<String, MetadataDecodeError> {

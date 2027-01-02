@@ -3,6 +3,7 @@
 //! original body remains untouched. Typed root/section readers own the layout.
 
 mod controls;
+pub use controls::source_checkbox_placeholder;
 
 use std::collections::BTreeMap;
 

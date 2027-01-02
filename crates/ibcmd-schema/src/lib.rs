@@ -23,6 +23,7 @@ pub mod external_artifact;
 pub mod external_data_source;
 pub mod external_data_source_children;
 pub mod external_named;
+pub mod form_slots;
 pub mod form_source_defaults;
 pub mod gantt;
 pub mod graphical_scheme;
@@ -19615,6 +19616,7 @@ pub mod metadata_child_storage_facts {
             "CalculationRegister" => Some("3"),
             "ChartOfAccounts" => Some("16"),
             "ChartOfCharacteristicTypes" => Some("17"),
+            "ChartOfCalculationTypes" => Some("4"),
             "BusinessProcess" => Some("9"),
             "Task" => Some("8"),
             "ExchangePlan" => Some("4"),
@@ -19757,6 +19759,7 @@ pub mod metadata_child_storage_facts {
         ExchangePlan,
         ChartOfAccounts,
         ChartOfCharacteristicTypes,
+        ChartOfCalculationTypes,
         AccumulationRegister,
         AccountingRegister,
         CalculationRegister,
@@ -19781,6 +19784,7 @@ pub mod metadata_child_storage_facts {
                 ("ExchangePlan", true) => Self::ExchangePlan,
                 ("ChartOfAccounts", true) => Self::ChartOfAccounts,
                 ("ChartOfCharacteristicTypes", true) => Self::ChartOfCharacteristicTypes,
+                ("ChartOfCalculationTypes", true) => Self::ChartOfCalculationTypes,
                 ("AccumulationRegister", true) => Self::AccumulationRegister,
                 ("AccountingRegister", true) => Self::AccountingRegister,
                 ("CalculationRegister", true) => Self::CalculationRegister,
@@ -19799,6 +19803,8 @@ pub mod metadata_child_storage_facts {
                 Self::ExchangePlan => EXCHANGE_PLAN_STANDARD_FIELDS,
                 Self::ChartOfAccounts => CHART_OF_ACCOUNTS_STANDARD_FIELDS,
                 Self::ChartOfCharacteristicTypes => CHART_OF_CHARACTERISTIC_TYPES_STANDARD_FIELDS,
+                // Only Code is evidenced for this chart's owner table.
+                Self::ChartOfCalculationTypes => &[("Code", -2)],
                 Self::AccumulationRegister => ACCUMULATION_REGISTER_STANDARD_FIELDS,
                 Self::AccountingRegister => ACCOUNTING_REGISTER_STANDARD_FIELDS,
                 Self::CalculationRegister => CALCULATION_REGISTER_STANDARD_FIELDS,
@@ -19833,6 +19839,21 @@ pub mod metadata_child_storage_facts {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn calculation_chart_index_identifies_code_only_on_the_owner() {
+            let kind = "ChartOfCalculationTypes";
+            assert_eq!(additional_indexes_body_suffix(kind), Some("4"));
+            let owner = AdditionalIndexStandardFieldFamily::for_owner(kind);
+            assert_eq!(owner.field_code("Code"), Some(-2));
+            assert_eq!(owner.field_name("-2"), Some("Code"));
+            assert_eq!(owner.field_code("Period"), None);
+            assert_eq!(owner.field_name("-3"), None);
+            assert_eq!(
+                AdditionalIndexStandardFieldFamily::for_table(kind, false).field_name("-2"),
+                Some("Period")
+            );
+        }
 
         #[test]
         fn dynamic_list_implicit_classification_is_exact_and_keeps_unproved_fields_unclassified() {

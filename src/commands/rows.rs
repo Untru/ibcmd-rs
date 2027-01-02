@@ -12,7 +12,8 @@ use flate2::{Compression, write::DeflateEncoder};
 use ibcmd_cf::payload::{PayloadDecodeError, PayloadEncoding, decode_payload};
 use ibcmd_core::limits::{ResourceLimitError, ResourceLimits};
 use ibcmd_form_schema::embedded_spreadsheet::FORM_NAMESPACE;
-use ibcmd_metadata_blob::{pack_form_body_blob_from_form_xml, validate_form_xml_document};
+use ibcmd_form_writer::validate_stored_form_xml_document;
+use ibcmd_metadata_blob::pack_form_body_blob_from_form_xml;
 use ibcmd_xml::{
     AttributeKind, XmlNode, XmlReader,
     source_tree::{SourceEntry, SourcePath, SourceTree, publish_new},
@@ -98,7 +99,7 @@ fn check_form(xml: &[u8], version: &str) -> Result<()> {
             auto_title_seen = true;
         }
     }
-    validate_form_xml_document(xml)
+    validate_stored_form_xml_document(xml)
 }
 
 fn packed_row(dir: &Path, key: &str, filename: &str) -> Result<Vec<u8>> {

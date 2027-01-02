@@ -1882,6 +1882,9 @@ fn write_xml_field(
                 if empty_style == XmlEmptyStyle::SelfClosing {
                     out.push_str(&format!("{indent}<{tag}/>\r\n"));
                 }
+            } else if namespace == "http://v8.1c.ru/8.3/MDClasses" {
+                // Both Designer headers bind this as the default namespace.
+                out.push_str(&format!("{indent}<{tag}>{}</{tag}>\r\n", escape_xml(name)));
             } else if let Some(prefix) = root_prefix(namespace) {
                 out.push_str(&format!(
                     "{indent}<{tag}>{prefix}:{}</{tag}>\r\n",

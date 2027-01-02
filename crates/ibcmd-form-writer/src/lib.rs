@@ -34,6 +34,656 @@ pub mod form {
 use form::load_8_5_1::writes_8_5_layout;
 
 pub mod adopted_form;
+mod measured_slots {
+    //! Fill the formerly constant members of a freshly formatted record. Never
+    //! apply unshifted sample coordinates to an arbitrary stored patch target.
+
+    use super::*;
+    use ibcmd_schema::form_slots::{self, Kind};
+
+    fn requested(item: &FormXmlChildItem) -> BTreeSet<&str> {
+        let mut names = item
+            .scalars
+            .keys()
+            .chain(item.localized.keys())
+            .chain(item.fonts.keys())
+            .chain(item.pictures.keys())
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        for (name, present) in [
+            ("Title", !item.title.is_empty()),
+            ("ToolTip", !item.tooltip.is_empty()),
+            ("Font", item.font.is_some()),
+            ("TitleFont", item.title_font.is_some()),
+            ("WarningOnEdit", !item.warning_on_edit.is_empty()),
+            (form_slots::EDIT_MODE, item.auto_edit_mode == Some(true)),
+        ] {
+            if present {
+                names.insert(name);
+            }
+        }
+        let skipped = !is_form_layout_creatable_nested_item(item);
+        names.retain(|name| form_slots::overlay_property(&item.tag, name, skipped));
+        names
+    }
+
+    fn value(
+        item: &FormXmlChildItem,
+        name: &str,
+        spec: &form_slots::Property,
+        source: Option<&dyn MetadataSource>,
+    ) -> Result<String> {
+        if name == form_slots::EDIT_MODE && item.auto_edit_mode.is_some() {
+            return form_input_field_edit_mode_code(item)
+                .map(str::to_owned)
+                .context("conflicting edit modes");
+        }
+        if item.localized.contains_key(name) {
+            return Ok(native_localized(item, name));
+        }
+        match form_slots::kind(name) {
+            Kind::Localized => Ok(format_form_title_value(&item.warning_on_edit)),
+            Kind::FooterBackColor => native_scalar_color(item, name, source),
+            Kind::Font if item.fonts.contains_key(name) => native_named_font(item, name, source),
+            _ if spec.wire_mappings.is_empty()
+                && item.scalars.contains_key(name)
+                && spec.control_wire.len() == 1 =>
+            {
+                Ok(item.scalars[name].parse::<u32>()?.to_string())
+            }
+            _ => encode(item, name, spec, source)?.context("no measured encoding"),
+        }
+    }
+
+    fn binding(item: &FormXmlChildItem, name: &str, paths: &NativeDataPaths<'_>) -> Result<String> {
+        let target = &item.scalars[name];
+        let mut declared = paths.attributes.iter().filter(|attr| attr.name == *target);
+        let attr = declared.next().context("undeclared attribute")?;
+        anyhow::ensure!(
+            declared.next().is_none() && attr.id.parse::<u32>().is_ok(),
+            "ambiguous attribute binding"
+        );
+        paths
+            .resolve(target)
+            .filter(|raw| raw == &format!("{{1,{{{}}}}}", attr.id))
+            .context("unsupported attribute chain")
+    }
+
+    struct Stored<'a> {
+        text: &'a str,
+        fields: Vec<Range<usize>>,
+        raw: Vec<&'a str>,
+    }
+
+    impl Stored<'_> {
+        fn range(&self, tag: &str, name: &str, path: &[usize]) -> Result<Range<usize>> {
+            let (&index, children) = path.split_first().context("empty slot path")?;
+            let slot = if tag == FormTableSchema::XML_TAG {
+                form_layout_table_raw_slot(
+                    LayoutTarget::Template,
+                    self.text,
+                    &self.fields,
+                    |schema, normalized| {
+                        schema.patch_bag_bounds(normalized)?;
+                        form_slots::record_slot(tag, normalized, index)
+                    },
+                )
+            } else {
+                form_slots::overlay_slot(tag, &self.raw, name, index)
+            }
+            .context("no measured slot")?;
+            let mut range = self.fields[slot].clone();
+            for (depth, &child) in children.iter().enumerate() {
+                let members = scan_braced_fields(self.text, range.start)?;
+                let raw = members
+                    .iter()
+                    .map(|r| self.text[r.clone()].trim())
+                    .collect::<Vec<_>>();
+                if depth == 0
+                    && index == FormFieldSchema::OPTIONS_BASE_SLOT
+                    && form_slots::needs_layout_check(tag)
+                {
+                    anyhow::ensure!(
+                        FormFieldSchema::overlay_options(&self.raw, tag, &raw),
+                        "unknown field options"
+                    );
+                }
+                if name == FormColumnGroupSchema::HEADER_PATH {
+                    FormColumnGroupSchema::header_binding(tag, &self.raw, &raw)
+                        .context("unknown column group options")?;
+                }
+                anyhow::ensure!(
+                    form_slots::valid_service_payload(tag, name, &raw),
+                    "unknown service payload"
+                );
+                if depth > 0 {
+                    anyhow::ensure!(
+                        form_slots::is_multiple_values_tuple(&raw),
+                        "unknown multiple-values tuple"
+                    );
+                }
+                range = members.get(child).context("missing option")?.clone();
+            }
+            Ok(range)
+        }
+
+        fn stage_multiple_values(
+            &self,
+            item: &FormXmlChildItem,
+            paths: &NativeDataPaths<'_>,
+            bindings: &[(&str, &[usize])],
+            edits: &mut Vec<(Range<usize>, String)>,
+        ) -> Result<()> {
+            let &(name, path) = bindings.first().context("missing editor binding")?;
+            let (_, parent_path) = path.split_last().context("missing binding slot")?;
+            // A skipped child can retain a different primary binding. Its
+            // relative column numbers would silently address another owner.
+            let owner = item
+                .data_path
+                .as_deref()
+                .and_then(|path| paths.resolve(path));
+            let primary = self.range(&item.tag, name, &[form_slots::INPUT_DATA_PATH_SLOT])?;
+            anyhow::ensure!(
+                owner.is_some_and(|raw| one_c_values_equal_ignoring_ws(&self.text[primary], &raw)),
+                "multiple-value owner differs from stored field binding"
+            );
+            let settings = native_input_drop_list_settings(item, paths, paths.source)?;
+            let parent = self.range(&item.tag, name, parent_path)?;
+            // Activate the tuple once for all three paths. On an active
+            // editor only replace requested members, retaining its appearance.
+            if one_c_values_equal_ignoring_ws(&self.text[parent.clone()], "{0}") {
+                return self.compare(parent, settings, edits);
+            }
+            let members = scan_braced_fields(&settings, 0)?;
+            for &(name, path) in bindings {
+                let member = path.last().context("missing binding slot")?;
+                let range = members.get(*member).context("missing editor binding")?;
+                let target = self.range(&item.tag, name, path)?;
+                self.compare(target, settings[range.clone()].to_owned(), edits)?;
+            }
+            Ok(())
+        }
+
+        fn implicit_url(&self, paths: &NativeDataPaths<'_>) -> bool {
+            let Some(binding) = form_layout_table_raw_slot(
+                LayoutTarget::Template,
+                self.text,
+                &self.fields,
+                |schema, raw| {
+                    schema.patch_bag_bounds(raw)?;
+                    Some(schema.data_path_slot())
+                },
+            ) else {
+                return false;
+            };
+            // The reader supplies true on a sparse main-table list and
+            // on a list with a stored refresh flag.
+            if form_layout_table_raw_slot(
+                LayoutTarget::Template,
+                self.text,
+                &self.fields,
+                |schema, raw| schema.counted_property_bag_value_slot(raw, TableBagKey::AutoRefresh),
+            )
+            .is_some_and(|i| is_complete_stored_form_property_bag_bool(self.raw[i]))
+            {
+                return true;
+            }
+            paths.attributes.iter().any(|attr| {
+                let dynamic_list = matches!(attr.types.as_slice(), [ty] if ty == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE);
+                dynamic_list && attr.settings.as_ref().is_some_and(|s| s.main_table.is_some())
+                    && one_c_values_equal_ignoring_ws(self.raw[binding], &format!("{{1,{{{}}}}}", attr.id))
+            })
+        }
+
+        fn stage(
+            &self,
+            item: &FormXmlChildItem,
+            name: &str,
+            paths: &NativeDataPaths<'_>,
+            assets: Option<&Path>,
+            edits: &mut Vec<(Range<usize>, String)>,
+        ) -> Result<()> {
+            let tag = &item.tag;
+            let (range, expected) = if let Some(path) = form_slots::binding_path(tag, name) {
+                (self.range(tag, name, path)?, binding(item, name, paths)?)
+            } else {
+                if tag == FormTableSchema::XML_TAG
+                    && item.scalars.get(name).is_some_and(|value| {
+                        let short =
+                            ibcmd_form_schema::FormTableTemplateProperty::matches_layout(&self.raw)
+                                || ibcmd_form_schema::FormTableTemplate73::recognize(&self.raw)
+                                    .is_some();
+                        form_slots::absent_table_default(self.raw[0], short, name, value)
+                    })
+                {
+                    return Ok(());
+                }
+                let spec = form_slots::property(tag, name).context("unknown property")?;
+                if spec.bag_key.is_some() {
+                    let flag = item
+                        .allow_getting_current_row_url
+                        .context("missing URL flag")?;
+                    let Some(range) = form_layout_table_property_bag_value_range(
+                        LayoutTarget::Template,
+                        self.text,
+                        &self.fields,
+                        TableBagKey::AllowGettingCurrentRowUrl,
+                    ) else {
+                        if flag && self.implicit_url(paths) {
+                            return Ok(());
+                        }
+                        anyhow::bail!("missing URL key");
+                    };
+                    anyhow::ensure!(
+                        is_complete_stored_form_property_bag_bool(&self.text[range.clone()]),
+                        "invalid URL flag"
+                    );
+                    (range, format!(r#"{{"B",{}}}"#, u8::from(flag)))
+                } else if let Some(codes) = item
+                    .scalars
+                    .get(name)
+                    .and_then(|xml| spec.wire_mappings.get(xml))
+                    && codes.len() > 1
+                {
+                    anyhow::ensure!(
+                        codes.len() == spec.slot_access.len(),
+                        "incomplete code pair"
+                    );
+                    for (path, code) in spec.slot_access.iter().zip(codes) {
+                        let range = self.range(tag, name, path)?;
+                        self.compare(range, code.clone(), edits)?;
+                    }
+                    return Ok(());
+                } else if item.pictures.contains_key(name) {
+                    let path = form_slots::picture_path(spec).context("unknown picture layout")?;
+                    (
+                        self.range(tag, name, path)?,
+                        native_extra_picture(item, name, paths.source, assets)?,
+                    )
+                } else {
+                    let path = spec.path().context("no single slot")?;
+                    if let [outer, inner, _] = path
+                        && item
+                            .scalars
+                            .get(name)
+                            .is_some_and(|v| !spec.non_default(v) && spec.code(v).is_none())
+                    {
+                        let parent = self.range(tag, name, &[*outer, *inner])?;
+                        if one_c_values_equal_ignoring_ws(&self.text[parent], "{0}") {
+                            return Ok(());
+                        }
+                    }
+                    let range = self.range(tag, name, path)?;
+                    let localized = match form_slots::kind(name) {
+                        Kind::Title => Some(&item.title),
+                        Kind::ToolTip => Some(&item.tooltip),
+                        _ => None,
+                    };
+                    if let Some(values) = localized
+                        && !form_slots::uses_nested_service_text(tag, &self.raw, path)
+                        && parse_1c_localized_strings(&self.text[range.clone()])
+                            .ok()
+                            .as_ref()
+                            == Some(values)
+                    {
+                        return Ok(());
+                    }
+                    (range, value(item, name, spec, paths.source)?)
+                }
+            };
+            self.compare(range, expected, edits)
+        }
+
+        fn compare(
+            &self,
+            range: Range<usize>,
+            expected: String,
+            edits: &mut Vec<(Range<usize>, String)>,
+        ) -> Result<()> {
+            let old = &self.text[range.clone()];
+            if one_c_values_equal_ignoring_ws(old, &expected) {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                (old.trim().starts_with('{') && expected.starts_with('{'))
+                    || (old.trim().parse::<u32>().is_ok() && expected.parse::<u32>().is_ok()),
+                "unexpected stored value"
+            );
+            edits.push((range, expected));
+            Ok(())
+        }
+    }
+
+    /// Work from the final tree, including controls the structural patcher
+    /// cannot create. Locate each requested item once before changing ranges.
+    pub(super) fn fill_template(
+        layout: &mut String,
+        props: &FormXmlBodyProperties,
+        source: Option<&dyn MetadataSource>,
+        assets: Option<&Path>,
+    ) -> Result<()> {
+        let mut pending = BTreeMap::new();
+        let mut todo: Vec<_> = props
+            .child_items
+            .iter()
+            .filter(|item| item.depth == 0)
+            .collect();
+        if let Some(bar) = &props.auto_command_bar {
+            todo.extend(bar.appearance.as_deref());
+            todo.extend(&bar.child_items);
+        }
+        while let Some(item) = todo.pop() {
+            todo.extend(&item.child_items);
+            todo.extend(item.extended_tooltip_item.as_deref());
+            let names = requested(item);
+            if !names.is_empty() {
+                let key = (item.tag.as_str(), item.id.as_str());
+                anyhow::ensure!(
+                    pending.insert(key, (item, names)).is_none(),
+                    "duplicate control {}",
+                    item.name
+                );
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let paths = NativeDataPaths {
+            attributes: &props.attributes,
+            items: &props.child_items,
+            source,
+            form: native_data_path_form(props, &BTreeMap::new()),
+            implicit_label_columns: BTreeSet::new(),
+            anonymous_skeleton_services: false,
+        };
+        let text = layout.as_str();
+        let mut records: BTreeMap<(&str, &str), Stored<'_>> = BTreeMap::new();
+        let by_name: BTreeMap<_, _> = pending
+            .iter()
+            .map(|(&key, (item, _))| ((key.0, item.name.as_str()), key))
+            .collect();
+        let mut stack = vec![0];
+        while let Some(start) = stack.pop() {
+            let fields = scan_braced_fields(text, start)?;
+            stack.extend(
+                fields
+                    .iter()
+                    .filter(|range| text[(*range).clone()].starts_with('{'))
+                    .map(|r| r.start),
+            );
+            let raw = fields
+                .iter()
+                .map(|r| text[r.clone()].trim())
+                .collect::<Vec<_>>();
+            if let Some(identity) = ibcmd_form_body::form_body::stored_control_identity(&raw) {
+                // Match the structural writer when a retained control is
+                // addressed by name and the supplied id has changed.
+                let key = if pending.contains_key(&identity) {
+                    identity
+                } else if let Some(name) =
+                    form_layout_child_item_name(LayoutTarget::Template, text, raw[0], &fields)
+                    && let Some(&key) = by_name.get(&(identity.0, name.as_str()))
+                {
+                    key
+                } else {
+                    continue;
+                };
+                let mut stored = Stored { text, fields, raw };
+                if let Some(prefix) = form_layout_header_skip(text, &stored.fields) {
+                    stored.fields.remove(prefix);
+                    stored.raw.remove(prefix);
+                }
+                anyhow::ensure!(
+                    records.insert(key, stored).is_none(),
+                    "ambiguous stored control {key:?}"
+                );
+            }
+        }
+        let mut edits = Vec::new();
+        for (key, (item, names)) in pending {
+            let record = records.get(&key);
+            let wrapper = record
+                .and_then(|record| record.raw.first().copied())
+                .unwrap_or("missing");
+            let context = |name: &str| {
+                format!(
+                    "cannot patch {}.{name} on {} in layout {wrapper}",
+                    item.tag, item.name
+                )
+            };
+            let mut bindings = Vec::new();
+            for name in names {
+                if let Some(path) = form_slots::binding_path(&item.tag, name)
+                    && matches!(path, [_, _, _])
+                {
+                    bindings.push((name, path));
+                    continue;
+                }
+                record
+                    .with_context(|| context(name))?
+                    .stage(item, name, &paths, assets, &mut edits)
+                    .with_context(|| context(name))?;
+            }
+            if let Some(&(name, _)) = bindings.first() {
+                record
+                    .with_context(|| context(name))?
+                    .stage_multiple_values(item, &paths, &bindings, &mut edits)
+                    .with_context(|| context(name))?;
+            }
+        }
+        edits.sort_by_key(|(range, _)| range.start);
+        let mut limit = layout.len();
+        for (range, replacement) in edits.into_iter().rev() {
+            anyhow::ensure!(range.end <= limit, "overlapping form property slots");
+            limit = range.start;
+            layout.replace_range(range, &replacement);
+        }
+        Ok(())
+    }
+
+    pub(super) fn input_code(item: &FormXmlChildItem, name: &str) -> Result<&'static str> {
+        let value = item.scalars.get(name).map(String::as_str);
+        form_slots::property("InputField", name)
+            .and_then(|spec| spec.code_or_default(value))
+            .ok_or_else(|| anyhow!("unmeasured InputField.{name} value {value:?}"))
+    }
+
+    fn encode(
+        item: &FormXmlChildItem,
+        name: &str,
+        spec: &form_slots::Property,
+        source: Option<&dyn MetadataSource>,
+    ) -> Result<Option<String>> {
+        match form_slots::kind(name) {
+            // The ordinary field writer already passes the whole appearance tuple.
+            Kind::FooterBackColor => return Ok(None),
+            Kind::Title => {
+                return Ok((!item.title.is_empty()).then(|| format_form_title_value(&item.title)));
+            }
+            Kind::ToolTip => {
+                return Ok(
+                    (!item.tooltip.is_empty()).then(|| format_form_title_value(&item.tooltip))
+                );
+            }
+            Kind::HeaderFormat => {
+                return Ok(item
+                    .localized
+                    .contains_key(name)
+                    .then(|| native_localized(item, name)));
+            }
+            Kind::Font if item.font.is_some() => return native_item_font(item, source).map(Some),
+            Kind::TitleFont if item.title_font.is_some() || item.fonts.contains_key(name) => {
+                return native_item_title_font(item, source).map(Some);
+            }
+            _ => {}
+        }
+        let Some(value) = item.scalars.get(name) else {
+            return Ok(None);
+        };
+        if form_slots::kind(name) == Kind::Color {
+            return native_scalar_color(item, name, source).map(Some);
+        }
+        if let Some(code) = spec.code(value) {
+            return Ok(Some(code.to_owned()));
+        }
+        if !spec.non_default(value) {
+            return Ok(None);
+        }
+        if spec.wire_mappings.is_empty()
+            && form_slots::kind(name) == Kind::Number
+            && let Ok(number) = value.parse::<u32>()
+        {
+            return Ok(Some(number.to_string()));
+        }
+        Err(anyhow!("unmeasured {}.{name} value {value}", item.tag))
+    }
+
+    /// Long buttons keep both the coarse and fine codes. Short templates
+    /// have separate, single-code encoders.
+    pub(super) fn patch_button_scalars(
+        wrapper: &str,
+        fields: &[Range<usize>],
+        item: &FormXmlChildItem,
+        replacements: &mut Vec<(Range<usize>, String)>,
+    ) -> Result<bool> {
+        let Some(offset) = form_slots::long_button_offset(&item.tag, wrapper, fields.len()) else {
+            return Ok(false);
+        };
+        for name in [
+            "Type",
+            "LocationInCommandBar",
+            "Representation",
+            "DefaultButton",
+            "DefaultItem",
+            "SkipOnInput",
+            "MinWidth",
+            "PlacementArea",
+            "OnMainServerUnavalableBehavior",
+        ] {
+            let Some(value) = item.scalars.get(name) else {
+                continue;
+            };
+            let invalid = || anyhow!("unmeasured Button.{name} value {value}");
+            let spec = form_slots::property(&item.tag, name).ok_or_else(invalid)?;
+            let codes = match spec.wire_mappings.get(value) {
+                Some(codes) => std::borrow::Cow::Borrowed(codes.as_slice()),
+                None => std::borrow::Cow::Owned(vec![
+                    encode(item, name, spec, None)?.ok_or_else(invalid)?,
+                ]),
+            };
+            if codes.len() != spec.slot_access.len() || spec.bag_key.is_some() {
+                return Err(invalid());
+            }
+            for (path, code) in spec.slot_access.iter().zip(codes.iter()) {
+                let [slot] = path.as_slice() else {
+                    return Err(invalid());
+                };
+                let range = fields.get(*slot + offset).ok_or_else(invalid)?;
+                replacements.push((range.clone(), code.clone()));
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn patch_table_scalars(
+        text: &str,
+        fields: &[Range<usize>],
+        item: &FormXmlChildItem,
+        replacements: &mut Vec<(Range<usize>, String)>,
+    ) -> Result<()> {
+        for name in [
+            "Representation",
+            "CommandBarLocation",
+            "HeightInTableRows",
+            "RowSelectionMode",
+            "EnableStartDrag",
+            "EnableDrag",
+            "SkipOnInput",
+            "RefreshRequest",
+            "MinWidth",
+            "OnMainServerUnavalableBehavior",
+        ] {
+            if !item.scalars.contains_key(name) {
+                continue;
+            }
+            let wrapper = fields.first().map_or("missing", |r| text[r.clone()].trim());
+            let missing = || {
+                anyhow!(
+                    "cannot patch Table.{name} on {} in layout {wrapper}",
+                    item.name
+                )
+            };
+            if form_slots::absent_table_default(wrapper, false, name, &item.scalars[name]) {
+                continue;
+            }
+            let spec = form_slots::property(&item.tag, name).ok_or_else(missing)?;
+            let [index] = spec.path().ok_or_else(missing)? else {
+                return Err(missing());
+            };
+            let slot = form_layout_table_raw_slot(
+                LayoutTarget::Template,
+                text,
+                fields,
+                |_, normalized| form_slots::record_slot(&item.tag, normalized, *index),
+            )
+            .ok_or_else(missing)?;
+            if let Some(value) = encode(item, name, spec, None)? {
+                replacements.push((fields[slot].clone(), value));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn fill(
+        mut record: String,
+        item: &FormXmlChildItem,
+        source: Option<&dyn MetadataSource>,
+    ) -> Result<String> {
+        let mut edits = Vec::new();
+        for &(name, spec) in form_slots::supplements(&item.tag) {
+            if let Some(value) = encode(item, name, spec, source)? {
+                edits.push((name, spec, value));
+            }
+        }
+        if edits.is_empty() {
+            return Ok(record);
+        }
+        let ranges = scan_braced_fields(&record, 0)?;
+        let fields: Vec<_> = ranges
+            .iter()
+            .map(|range| record[range.clone()].trim())
+            .collect();
+        let mut replacements = Vec::with_capacity(edits.len());
+        for (name, spec, value) in edits {
+            let missing = || anyhow!("unmeasured {}.{name} layout", item.tag);
+            let (&first, rest) = spec
+                .path()
+                .and_then(|p| p.split_first())
+                .ok_or_else(missing)?;
+            let slot = form_slots::record_slot(&item.tag, &fields, first).ok_or_else(missing)?;
+            let mut range = ranges[slot].clone();
+            for &index in rest {
+                let children = scan_braced_fields(&record, range.start)?;
+                range = children.get(index).cloned().ok_or_else(missing)?;
+            }
+            replacements.push((range, value));
+        }
+        replacements.sort_unstable_by_key(|(range, _)| range.start);
+        for (range, value) in replacements.into_iter().rev() {
+            record.replace_range(range, &value);
+        }
+        Ok(record)
+    }
+}
+
+#[cfg(test)]
+mod measured_slots_tests;
+#[cfg(test)]
+mod patch_slots_tests;
+#[cfg(test)]
+mod slot_matrix_tests;
+#[cfg(test)]
+mod slot_tests;
 mod source_handler_slots;
 mod stored_table;
 pub use source_handler_slots::{
@@ -242,6 +892,7 @@ struct FormXmlChoiceListItem {
 struct FormXmlAutoCommandBar {
     /// The `DisplayImportance` attribute, the group record's last member.
     display_importance: Option<String>,
+    appearance: Option<Box<FormXmlChildItem>>,
     id: String,
     name: String,
     horizontal_align: Option<FormXmlHorizontalAlign>,
@@ -552,6 +1203,7 @@ pub struct FormXmlChildItem {
     pub row_filter_nil: Option<bool>,
     #[doc(hidden)]
     pub row_picture_data_path: Option<String>,
+    resolved_row_picture: Option<String>,
     update_on_data_change: Option<FormXmlUpdateOnDataChange>,
     user_settings_group: Option<String>,
     allow_getting_current_row_url: Option<bool>,
@@ -811,12 +1463,17 @@ enum FormXmlScalingMode {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum FormXmlAutoTime {
+    Last,
+    First,
+    CurrentOrFirst,
     DontUse,
     CurrentOrLast,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum FormXmlUsePostingMode {
+    RealTime,
+    Ask,
     Regular,
     Auto,
 }
@@ -916,6 +1573,7 @@ enum FormXmlReportFormType {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum FormXmlAutoShowState {
+    Show,
     Auto,
     DontShow,
     ShowOnComposition,
@@ -930,6 +1588,8 @@ enum FormXmlReportResultViewMode {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum FormXmlViewModeApplicationOnSetReportResult {
+    Apply,
+    DontApply,
     Auto,
 }
 
@@ -1206,15 +1866,176 @@ pub fn pack_form_body_blob_from_form_xml_through(
     let inflated = inflate_raw(base_blob).context("failed to inflate base Form body blob")?;
     let plain = String::from_utf8(inflated).context("base Form body blob is not valid UTF-8")?;
     let properties = (!form_xml.is_empty())
-        .then(|| adopted_form::parse_template_form(form_xml))
+        .then(|| adopted_form::parse_template_form_for(form_xml, FormReadMode::Stored))
         .transpose()?;
     pack_form_template(
+        LayoutTarget::Stored,
         plain,
         properties.as_ref(),
         module_text,
         source,
         form_item_assets_root,
     )
+}
+
+/// Only the whole-form writer owns a fresh template. Stored layouts retain
+/// their own range selection and root vocabulary, including sparse XML edits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutTarget {
+    Stored,
+    Template,
+}
+
+impl LayoutTarget {
+    fn is_table(self, wrapper: &str) -> bool {
+        match self {
+            Self::Stored => {
+                ibcmd_format_schema::form::form_wrapper_kind(wrapper)
+                    == Some(ibcmd_format_schema::form::FormWrapperKind::Table)
+            }
+            Self::Template => FormTableSchema::is_table_wrapper(wrapper),
+        }
+    }
+
+    fn admits_root_value(self, key: &str, value: &str) -> bool {
+        use ibcmd_form_schema::FormRootPropertyBagSchema as Bag;
+        if self == Self::Template {
+            return is_measured_stored_root_value(key, value);
+        }
+        match key {
+            Bag::DOCUMENT_AUTO_TIME_KEY => is_complete_measured_root_enum(
+                value,
+                FORM_AUTO_TIME_UUID,
+                &Bag::PATCH_DOCUMENT_AUTO_TIME_VALUES,
+            ),
+            Bag::DOCUMENT_POSTING_MODE_KEY => is_complete_measured_root_enum(
+                value,
+                FORM_USE_POSTING_MODE_UUID,
+                &Bag::PATCH_DOCUMENT_POSTING_MODE_VALUES,
+            ),
+            Bag::REPORT_AUTO_SHOW_STATE_KEY => is_complete_measured_root_enum(
+                value,
+                FORM_CONVERSATIONS_REPRESENTATION_UUID,
+                &Bag::PATCH_REPORT_AUTO_SHOW_STATE_VALUES,
+            ),
+            Bag::REPORT_RESULT_APPLICATION_MODE_KEY => is_complete_measured_root_enum(
+                value,
+                FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+                &Bag::PATCH_REPORT_RESULT_APPLICATION_MODE_VALUES,
+            ),
+            _ => is_measured_stored_root_value(key, value),
+        }
+    }
+}
+
+// The parser keeps nested items in the flat list too. Direct children of
+// the root command bar belong to its separate list.
+fn period_width_requests(properties: &FormXmlBodyProperties) -> Vec<(&FormXmlChildItem, &str)> {
+    use ibcmd_form_schema::FormPeriodFieldSchema as Period;
+
+    let bar_items = properties
+        .auto_command_bar
+        .iter()
+        .flat_map(|bar| &bar.child_items);
+    properties
+        .child_items
+        .iter()
+        .chain(bar_items)
+        .filter(|item| Period::is_item_tag(&item.tag))
+        .filter_map(|item| {
+            let value = item.scalars.get(FormFieldSchema::MIN_WIDTH_XML_TAG)?;
+            Some((item, value.as_str()))
+        })
+        .collect()
+}
+
+// Resolve both keys used by the structural patcher. If the id and name
+// select different records, neither is safe to edit.
+fn period_width_cells<'a>(
+    text: &'a str,
+    requests: &[(&FormXmlChildItem, &str)],
+) -> Result<Vec<(&'a str, Range<usize>)>> {
+    use ibcmd_form_schema::FormPeriodFieldSchema as Period;
+
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cells = vec![None; requests.len()];
+    let mut stack = vec![0];
+    while let Some(start) = stack.pop() {
+        let fields = scan_braced_fields(text, start)?;
+        stack.extend(fields.iter().filter_map(|range| {
+            let rest = text[range.clone()].strip_prefix('{')?;
+            (!rest.starts_with('#')).then_some(range.start)
+        }));
+        let raw = fields
+            .iter()
+            .map(|r| text[r.clone()].trim())
+            .collect::<Vec<_>>();
+        let Some(slot) = Period::options_slot_for_record(&raw) else {
+            continue;
+        };
+        anyhow::ensure!(
+            Period::record_header_is_measured(&raw),
+            "unknown field header"
+        );
+        let (_, id) = ibcmd_form_body::form_body::stored_control_identity(&raw)
+            .context("missing field identity")?;
+        let name = form_layout_child_item_name(LayoutTarget::Stored, text, raw[0], &fields)
+            .context("missing field name")?;
+        let mut matches = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, (item, _))| item.id == id || item.name == name);
+        let Some((index, (item, _))) = matches.next() else {
+            continue;
+        };
+        anyhow::ensure!(
+            matches.next().is_none() && cells[index].is_none(),
+            "ambiguous stored field {}",
+            item.name
+        );
+        let bag = fields.get(slot).context("missing field options")?;
+        anyhow::ensure!(
+            scan_1c_braced_value_range(text, bag.start) == Some(bag.clone()),
+            "invalid field options"
+        );
+        let ranges = scan_braced_fields(text, bag.start)?;
+        let options = ranges
+            .iter()
+            .map(|r| text[r.clone()].trim())
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            Period::options_are_measured(&options),
+            "unknown field options"
+        );
+        cells[index] = Some((id, ranges[Period::MIN_WIDTH].clone()));
+    }
+    cells
+        .into_iter()
+        .zip(requests)
+        .map(|(cell, (item, _))| {
+            cell.with_context(|| format!("missing stored field {}", item.name))
+        })
+        .collect()
+}
+
+fn patch_period_min_width(
+    layout: &mut String,
+    requests: &[(&FormXmlChildItem, &str)],
+    cells: Vec<Range<usize>>,
+) -> Result<()> {
+    let mut edits = Vec::new();
+    for (range, (_, value)) in cells.into_iter().zip(requests) {
+        if layout[range.clone()].parse::<u32>()? != value.parse::<u32>()? {
+            edits.push((range, *value));
+        }
+    }
+    edits.sort_unstable_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, value) in edits {
+        layout.replace_range(range, value);
+    }
+    Ok(())
 }
 
 // Rebuilding a section can change its line wrapping. A member with the
@@ -1227,6 +2048,7 @@ fn replace_changed_form_member(text: &mut String, range: Range<usize>, value: &s
 }
 
 fn pack_form_template(
+    target: LayoutTarget,
     mut plain: String,
     properties: Option<&FormXmlBodyProperties>,
     module_text: Option<&[u8]>,
@@ -1238,9 +2060,22 @@ fn pack_form_template(
         // The legacy path modifies the stored layout directly. An unmeasured
         // value must not become writable merely because the native writer
         // returned a refusal. Raw older layouts keep their measured path.
-        let container = FormBodyContainer::parse(&plain)?;
-        let layout = plain[container.layout_range].trim();
-        if let Some(defaults) = RootPatchDefaults::read_known_layout(layout)? {
+        let widths = if target == LayoutTarget::Stored {
+            period_width_requests(properties)
+        } else {
+            Vec::new()
+        };
+        let container = match FormBodyContainer::parse(&plain) {
+            Err(error) if !widths.is_empty() => {
+                return Err(error.context("cannot patch PeriodField.MinWidth"));
+            }
+            result => result?,
+        };
+        let original = plain[container.layout_range.clone()].trim();
+        // Resolve before insertion or removal can hide a missing or duplicate field.
+        let width_cells =
+            period_width_cells(original, &widths).context("cannot patch PeriodField.MinWidth")?;
+        if let Some(defaults) = RootPatchDefaults::read_layout(original, target)? {
             let declared = form_main_attribute_class(properties);
             let class = effective_form_attribute_class(properties, &declared);
             if !class.is_empty() || properties.attributes_present {
@@ -1290,12 +2125,12 @@ fn pack_form_template(
             || properties.child_items_present
             || !properties.child_items.is_empty()
         {
-            let container = FormBodyContainer::parse(&plain)?;
-            let mut layout = plain[container.layout_range.clone()].trim().to_string();
+            let mut layout = original.to_string();
             patch_form_layout_properties(&mut layout, properties)
                 .context("failed to patch Form layout properties")?;
             if let Some(auto_command_bar) = &properties.auto_command_bar {
                 let _ = patch_form_layout_auto_command_bar(
+                    target,
                     &mut layout,
                     auto_command_bar,
                     &properties.commands,
@@ -1313,6 +2148,7 @@ fn pack_form_template(
             )
             .context("failed to patch Form layout events")?;
             warning = patch_form_layout_child_items(
+                target,
                 &mut layout,
                 properties,
                 &plain,
@@ -1320,6 +2156,30 @@ fn pack_form_template(
                 source,
             )
             .context("failed to patch Form layout child items")?;
+            if target == LayoutTarget::Template {
+                measured_slots::fill_template(
+                    &mut layout,
+                    properties,
+                    source,
+                    form_item_assets_root,
+                )?;
+            } else if !widths.is_empty() {
+                // Structural edits can move byte ranges. Follow the same stored ids.
+                let cells = if layout == original {
+                    width_cells
+                } else {
+                    let updated = period_width_cells(&layout, &widths)
+                        .context("cannot patch PeriodField.MinWidth")?;
+                    anyhow::ensure!(
+                        width_cells.iter().zip(&updated).all(|(a, b)| a.0 == b.0),
+                        "PeriodField.MinWidth target changed"
+                    );
+                    updated
+                };
+                let ranges = cells.into_iter().map(|(_, range)| range).collect();
+                patch_period_min_width(&mut layout, &widths, ranges)
+                    .context("cannot patch PeriodField.MinWidth")?;
+            }
             replace_changed_form_member(&mut plain, container.layout_range, &layout);
         }
         if properties.commands_present {
@@ -2386,7 +3246,7 @@ fn native_context_menu(
         && let Some(record) =
             ibcmd_form_native::format_anonymous_empty_context_menu(&menu.id, &menu.name)
     {
-        return Ok(record);
+        return measured_slots::fill(record, menu, source);
     }
     let mut children = Vec::new();
     for child in &menu.child_items {
@@ -2401,12 +3261,13 @@ fn native_context_menu(
             items_root,
         )?);
     }
-    Ok(ibcmd_form_native::format_field_context_menu(
+    let record = ibcmd_form_native::format_field_context_menu(
         &menu.id,
         &menu.name,
         menu.autofill,
         &children,
-    ))
+    );
+    measured_slots::fill(record, menu, source)
 }
 
 /// One child item, as the `(kind uuid, record)` pair its parent files it under.
@@ -2517,7 +3378,7 @@ fn format_native_child_item(
             shortcut: &native_item_shortcut(item)?,
         })
         .ok_or_else(|| anyhow!("<{}> names something the writer cannot place", item.tag))?;
-        return Ok((kind_uuid, record));
+        return Ok((kind_uuid, measured_slots::fill(record, item, source)?));
     }
 
     if item.tag == "Table" {
@@ -2676,6 +3537,7 @@ fn format_native_child_item(
         let title_font = native_named_font(item, "TitleFont", source)?;
         let title_back_color = native_scalar_color(item, "TitleBackColor", source)?;
         let footer_text_color = native_scalar_color(item, "FooterTextColor", source)?;
+        let footer_back_color = native_scalar_color(item, "FooterBackColor", source)?;
         let footer_font = native_named_font(item, "FooterFont", source)?;
         let shortcut = match item.scalars.get("Shortcut") {
             Some(text) => native::format_item_shortcut(&item.tag, text).ok_or_else(|| {
@@ -2719,7 +3581,7 @@ fn format_native_child_item(
                 &title_font,
                 &title_back_color,
                 &footer_text_color,
-                "{3,4,{0}}",
+                &footer_back_color,
                 &footer_font,
                 &field_command_set,
             ],
@@ -2759,7 +3621,7 @@ fn format_native_child_item(
             ..native::NativeFieldItem::default()
         })
         .ok_or_else(|| anyhow!("<{}> names something the writer cannot place", item.tag))?;
-        return Ok((kind_uuid, record));
+        return Ok((kind_uuid, measured_slots::fill(record, item, source)?));
     }
 
     if item.tag == "Button" {
@@ -2820,7 +3682,7 @@ fn format_native_child_item(
                 .group_vertical_align
                 .map(native_vertical_align_spelling),
             // `<Type>` is the kind of button -- member 4 coarsely and member
-            // 47 finely. It lands in the typed `item_type`, whose own arm
+            // 46 finely. It lands in the typed `item_type`, whose own arm
             // comes before the catch-all that fills the scalar bag, so the bag
             // never held it and every button was written with the command-bar
             // code: 11 750 ERP УХ and 803 BSP records, in 4 209 and 245 forms.
@@ -2864,7 +3726,7 @@ fn format_native_child_item(
             command_uniqueness: native_scalar_flag(item, "CommandUniqueness", true),
         })
         .ok_or_else(|| anyhow!("<Button> names something the writer cannot place"))?;
-        return Ok((kind_uuid, record));
+        return Ok((kind_uuid, measured_slots::fill(record, item, source)?));
     }
 
     if matches!(item.tag.as_str(), "LabelDecoration" | "PictureDecoration") {
@@ -2929,7 +3791,7 @@ fn format_native_child_item(
             shortcut: &native_item_shortcut(item)?,
         })
         .ok_or_else(|| anyhow!("<{}> names something the writer cannot place", item.tag))?;
-        return Ok((kind_uuid, record));
+        return Ok((kind_uuid, measured_slots::fill(record, item, source)?));
     }
 
     // The three table additions are also spelled as children of an ordinary
@@ -2989,24 +3851,18 @@ const fn native_title_location(location: FormXmlTitleLocation) -> &'static str {
 /// Both members were read by the partition test over all 12 506 root bars of
 /// the corpus: `<HorizontalAlign>` maps absent to 0, `Center` to 1, `Right` to
 /// 2 and `Auto` to 3, and `<Autofill>` writes 0 when the bar turns it off and
-/// 1 when it says nothing. `Left` is never stored, so it is refused.
+/// 1 when it says nothing. `Left` is the measured control.
 fn native_command_bar_payload(
     horizontal_align: Option<FormXmlHorizontalAlign>,
     autofill: Option<bool>,
-) -> Result<String> {
+) -> String {
     let align = match horizontal_align {
-        None => "0",
+        Some(FormXmlHorizontalAlign::Left) | None => "0",
         Some(FormXmlHorizontalAlign::Center) => "1",
         Some(FormXmlHorizontalAlign::Right) => "2",
         Some(FormXmlHorizontalAlign::Auto) => "3",
-        Some(FormXmlHorizontalAlign::Left) => {
-            return Err(anyhow!("a command bar aligned Left is not measured"));
-        }
     };
-    Ok(format!(
-        "{{0,{align},{}}}",
-        u8::from(autofill != Some(false))
-    ))
+    format!("{{0,{align},{}}}", u8::from(autofill != Some(false)))
 }
 
 /// The `{55,…}` record of a `<Table>`.
@@ -3034,6 +3890,42 @@ fn format_native_table(
         items_root,
         false,
     )
+}
+
+fn native_row_picture_path(
+    item: &FormXmlChildItem,
+    data_paths: &NativeDataPaths<'_>,
+) -> Result<String> {
+    // Store the path relative to the table binding.
+    Ok(match item.row_picture_data_path.as_deref() {
+        None => "{0}".to_string(),
+        Some(path) => {
+            let resolved = data_paths.resolve(path).ok_or_else(|| {
+                anyhow!(
+                    "a table's <RowPictureDataPath> names {path}, which the writer cannot place"
+                )
+            })?;
+            let segments = scan_braced_fields(&resolved, 0)?;
+            // A reference column can leave several trailing segments.
+            let table_segments = data_paths
+                .resolve(item.data_path.as_deref().unwrap_or(""))
+                .and_then(|own| scan_braced_fields(&own, 0).ok())
+                .map_or(0, |own| own.len().saturating_sub(1));
+            let first = segments.len().saturating_sub(1).min(1 + table_segments);
+            let keep = &segments[first.max(1)..];
+            let keep = if keep.len() > 1 {
+                keep
+            } else {
+                &segments[segments.len() - 1..]
+            };
+            let joined = keep
+                .iter()
+                .map(|range| resolved[range.clone()].trim())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{},{joined}}}", keep.len())
+        }
+    })
 }
 
 /// `format_native_table`, and the table a `<GanttChartField>` nests: that
@@ -3096,7 +3988,7 @@ fn format_native_table_record(
     };
     let command_bar = match command_bar {
         Some(bar) => {
-            let payload = native_command_bar_payload(bar.horizontal_align, bar.autofill)?;
+            let payload = native_command_bar_payload(bar.horizontal_align, bar.autofill);
             // Member 22 of the group record is the child count, and 3 457 of
             // the 11 489 table command bars carry children. This was the one
             // of the three `NativeGroupItem` call sites that did not pass
@@ -3114,7 +4006,7 @@ fn format_native_table_record(
                     items_root,
                 )?);
             }
-            native::format_group_item(&native::NativeGroupItem {
+            let record = native::format_group_item(&native::NativeGroupItem {
                 id: &bar.id,
                 kind: 9,
                 name: &bar.name,
@@ -3122,7 +4014,8 @@ fn format_native_table_record(
                 children: &bar_children,
                 ..native::NativeGroupItem::default()
             })
-            .ok_or_else(|| anyhow!("a table's command bar names something unplaceable"))?
+            .ok_or_else(|| anyhow!("a table's command bar names something unplaceable"))?;
+            measured_slots::fill(record, bar, source)?
         }
         None => return Err(missing_service("a table with no command bar")),
     };
@@ -3198,45 +4091,7 @@ fn format_native_table_record(
         native::native_display_importance(item.display_importance.as_deref()).ok_or_else(|| {
             anyhow!("a table names a DisplayImportance the writer has not measured")
         })?;
-    // `<RowPictureDataPath>` keeps **one** segment, whatever the path's
-    // length: `Список.Active` stores `{1,{3}}` and `Список.DefaultPicture`
-    // stores `{1,{10000000}}`, the ordinary data-path token for the last
-    // segment and nothing before it. 5 143 tables of both corpora spell one
-    // and every stored record has a single segment; the 6 330 that do not
-    // store `{0}`.
-    let row_picture_data_path = match item.row_picture_data_path.as_deref() {
-        None => "{0}".to_string(),
-        Some(path) => {
-            let resolved = data_paths.resolve(path).ok_or_else(|| {
-                anyhow!(
-                    "a table's <RowPictureDataPath> names {path}, which the writer cannot place"
-                )
-            })?;
-            let segments = scan_braced_fields(&resolved, 0)?;
-            // The segments past the table's own binding: a path reaching
-            // through a reference column keeps all of them (`{2,{0,<column>},{-7}}`
-            // for `Объект.Обращения.Обращение.DeletionMark` in dmh
-            // `Documents/ВыгрузкаВССТУ`), while one reaching into the row
-            // keeps its single trailing segment.
-            let table_segments = data_paths
-                .resolve(item.data_path.as_deref().unwrap_or(""))
-                .and_then(|own| scan_braced_fields(&own, 0).ok())
-                .map_or(0, |own| own.len().saturating_sub(1));
-            let first = segments.len().saturating_sub(1).min(1 + table_segments);
-            let keep = &segments[first.max(1)..];
-            let keep = if keep.len() > 1 {
-                keep
-            } else {
-                &segments[segments.len() - 1..]
-            };
-            let joined = keep
-                .iter()
-                .map(|range| resolved[range.clone()].trim())
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("{{{},{joined}}}", keep.len())
-        }
-    };
+    let row_picture_data_path = native_row_picture_path(item, data_paths)?;
     let head = native::format_table_head(&native::NativeTableHead {
         row_picture_data_path: &row_picture_data_path,
         id: &item.id,
@@ -3385,7 +4240,7 @@ fn format_native_table_record(
     })
     .ok_or_else(|| anyhow!("<Table> names a spelling the tail writer cannot place"))?;
 
-    let mut bag = native_table_property_bag(item, items, source)?;
+    let mut bag = native_table_property_bag(item, items, data_paths.attributes)?;
     if nested_in_gantt_chart {
         bag.retain(|(key, value)| !(*key == "19" && value == "{\"S\",\"\"}"));
     }
@@ -3427,7 +4282,7 @@ fn format_native_table_record(
         command_set.push_str(uuid);
     }
     command_set.push('}');
-    Ok(native::format_table_record(
+    let record = native::format_table_record(
         &head,
         &bag.iter()
             .map(|(key, value)| (*key, value.clone()))
@@ -3438,7 +4293,8 @@ fn format_native_table_record(
         &command_bar,
         &column_records,
         &tail,
-    ))
+    );
+    measured_slots::fill(record, item, source)
 }
 
 /// Whether a command of this form keeps a single `<Action>` slot.
@@ -3550,6 +4406,10 @@ impl RootPatchDefaults {
     }
 
     fn read_known_layout(layout: &str) -> Result<Option<Self>> {
+        Self::read_layout(layout, LayoutTarget::Template)
+    }
+
+    fn read_layout(layout: &str, target: LayoutTarget) -> Result<Option<Self>> {
         let fields = scan_braced_fields(layout, 0)?;
         let at = |index: usize| fields.get(index).map(|range| layout[range.clone()].trim());
         let discriminator = fields.first().map(|range| layout[range.clone()].trim());
@@ -3563,13 +4423,14 @@ impl RootPatchDefaults {
             // Older root revisions have their own measured patch path.
             return Ok(None);
         }
-        let defaults = Self::read_admitted_values(&fields, at).ok_or(
+        let defaults = Self::read_admitted_values(target, &fields, at).ok_or(
             StoredFormRootAdmissionError("cannot read stored Form root defaults"),
         )?;
         Ok(Some(defaults))
     }
 
     fn read_admitted_values<'a>(
+        target: LayoutTarget,
         fields: &[Range<usize>],
         at: impl Fn(usize) -> Option<&'a str>,
     ) -> Option<Self> {
@@ -3590,7 +4451,7 @@ impl RootPatchDefaults {
         if !FormRootPropertyBagSchema::admits_stored_patch_keys(&keys)
             || values
                 .iter()
-                .any(|(key, value)| !is_measured_stored_root_value(key, value))
+                .any(|(key, value)| !target.admits_root_value(key, value))
         {
             return None;
         }
@@ -3782,14 +4643,10 @@ fn native_root_property_bag(
             }
         }
         "cfg:DocumentObject" => {
-            let auto_time = match properties.auto_time {
-                Some(FormXmlAutoTime::DontUse) => "0",
-                Some(FormXmlAutoTime::CurrentOrLast) | None => "3",
-            };
-            let posting = match properties.use_posting_mode {
-                Some(FormXmlUsePostingMode::Regular) => "0",
-                Some(FormXmlUsePostingMode::Auto) | None => "3",
-            };
+            let auto_time = properties.auto_time.map_or("3", form_auto_time_code);
+            let posting = properties
+                .use_posting_mode
+                .map_or("3", form_use_posting_mode_code);
             bag.push((
                 "2",
                 format!("{{\"#\",adeb08a0-415c-11d6-b9d1-0050bae0a95d,{auto_time}}}"),
@@ -4185,7 +5042,7 @@ fn native_table_addition(
         ),
     };
 
-    native::format_table_addition(&native::NativeTableAddition {
+    let record = native::format_table_addition(&native::NativeTableAddition {
         id: &item.id,
         kind,
         name: &item.name,
@@ -4228,6 +5085,15 @@ fn native_table_addition(
             item.tooltip_representation,
             item.scalars.get("GroupHorizontalAlign")
         )
+    })?;
+    measured_slots::fill(record, item, source)
+}
+
+fn form_slots_for_table_bag(item: &FormXmlChildItem) -> impl Iterator<Item = String> + '_ {
+    item.scalars.keys().filter_map(move |name| {
+        ibcmd_schema::form_slots::property(&item.tag, name)?
+            .bag_key
+            .map(|key| key.to_string())
     })
 }
 
@@ -4241,9 +5107,19 @@ fn native_table_addition(
 fn native_table_property_bag(
     item: &FormXmlChildItem,
     items: &BTreeMap<String, NativeItemTarget>,
-    source: Option<&dyn MetadataSource>,
+    attributes: &[FormXmlAttribute],
 ) -> Result<Vec<(&'static str, String)>> {
-    let _ = source;
+    // A path alone can refer to an inherited list. Only one concrete local
+    // declaration can establish that the isolated-key contrasts apply.
+    let plain_attribute = item.data_path.as_deref().is_some_and(|path| {
+        let mut matches = attributes.iter().filter(|attr| attr.name == path.trim());
+        let Some(attr) = matches.next() else {
+            return false;
+        };
+        matches.next().is_none()
+            && attr.type_sets.is_empty()
+            && ibcmd_schema::form_slots::plain_table_attribute(&attr.types)
+    });
     let scalar = |name: &str| item.scalars.get(name).map(String::as_str);
     let flag = |name: &str, default: bool| {
         format!(
@@ -4256,9 +5132,10 @@ fn native_table_property_bag(
     // bound to a list the base configuration's form declares, which the
     // extension's Form.xml does not (the export prints them for dynamic
     // lists alone).
-    let dynamic_list = items
+    let bound_to_list = items
         .get(&item.name)
-        .is_some_and(|target| target.dynamic_list)
+        .is_some_and(|target| target.dynamic_list);
+    let dynamic_list = bound_to_list
         || item.auto_refresh_period.is_some()
         || ["AutoRefresh", "UpdateOnDataChange"]
             .iter()
@@ -4340,6 +5217,20 @@ fn native_table_property_bag(
             bag.push(("16", format!("{{\"N\",{group}}}")));
         }
         bag.push(("20", flag("AllowGettingCurrentRowURL", true)));
+        // Outside a dynamic list the platform also writes isolated keys
+        // 5, 6 and 14. Do not synthesize the other dynamic-list settings.
+        if !bound_to_list
+            && plain_attribute
+            && item.period.is_none()
+            && item.top_level_parent_nil.is_none()
+            && item.row_filter_nil.is_none()
+            && item.user_settings_group.is_none()
+        {
+            let mut explicit = form_slots_for_table_bag(item);
+            if let (Some(key), None) = (explicit.next(), explicit.next()) {
+                bag.retain(|(id, _)| *id == key);
+            }
+        }
     } else {
         // Key 3 `<ViewMode>` and key 4
         // `<SettingsNamedItemDetailedRepresentation>`, absent keys when the
@@ -4364,13 +5255,31 @@ fn native_table_property_bag(
         if let Some(value) = scalar("ChoiceFoldersAndItems") {
             bag.push(("8", choice_folders_entry(value)?));
         }
+        if scalar("RestoreCurrentRow").is_some() {
+            bag.push(("9", flag("RestoreCurrentRow", false)));
+        }
+        if scalar("ShowRoot").is_some() {
+            bag.push(("11", flag("ShowRoot", true)));
+        }
         if scalar("AllowRootChoice").is_some() {
             bag.push(("12", flag("AllowRootChoice", false)));
         }
         if item.row_filter_nil == Some(true) {
             bag.push(("13", "{\"U\"}".to_string()));
         }
-        bag.push(("19", "{\"S\",\"\"}".to_string()));
+        if item.allow_getting_current_row_url.is_some() {
+            if !plain_attribute || !bag.is_empty() || item.row_picture_data_path.is_some() {
+                return Err(anyhow!(
+                    "unsupported Table.AllowGettingCurrentRowURL binding or mixed bag"
+                ));
+            }
+            bag.push((
+                TableBagKey::AllowGettingCurrentRowUrl.key(),
+                flag("AllowGettingCurrentRowURL", true),
+            ));
+        } else {
+            bag.push(("19", "{\"S\",\"\"}".to_string()));
+        }
     }
     Ok(bag)
 }
@@ -4512,7 +5421,31 @@ fn native_container_payload(
             let header_picture = native_extra_picture(item, "HeaderPicture", source, items_root)?;
             let title_back_color = native_item_color(item.title_back_color.as_deref(), source)
                 .ok_or_else(|| anyhow!("a column group names a colour it cannot place"))?;
+            let key = ibcmd_form_schema::FormColumnGroupSchema::HEADER_PATH;
+            let header_data_path = if let Some(path) = item.scalars.get(key) {
+                let mut attributes = data_paths
+                    .attributes
+                    .iter()
+                    .filter(|attr| attr.name == *path);
+                let attr = attributes
+                    .next()
+                    .ok_or_else(|| anyhow!("unresolved ColumnGroup.{key}"))?;
+                if attributes.next().is_some()
+                    || !item.child_items.is_empty()
+                    || item.user_visible.is_some()
+                    || attr.id.parse::<u32>().is_err()
+                {
+                    return Err(anyhow!("unsupported ColumnGroup.{key} layout or binding"));
+                }
+                data_paths
+                    .resolve(path)
+                    .filter(|v| v == &format!("{{1,{{{}}}}}", attr.id))
+                    .ok_or_else(|| anyhow!("unsupported ColumnGroup.{key} chain"))?
+            } else {
+                "{0}".to_string()
+            };
             native::format_column_group_payload(&native::NativeColumnGroupPayload {
+                header_data_path: &header_data_path,
                 group: item.group.map(native_group_spelling),
                 show_title: item.show_title.unwrap_or(true),
                 show_in_header: item.show_in_header.unwrap_or(false),
@@ -4552,10 +5485,12 @@ fn native_container_payload(
             })
             .ok_or_else(|| anyhow!("<Page> names a spelling the writer cannot place"))
         }
-        "ContextMenu" => Ok("{1,1}".to_string()),
-        _ if ibcmd_form_schema::FormNestedAutoCommandBarSchema::is_item_tag(&item.tag) => {
-            native_command_bar_payload(item.horizontal_align, item.autofill)
+        tag if tag == ibcmd_form_schema::FormControlKind::ContextMenu.xml_tag() => {
+            Ok(native::context_menu_payload(item.autofill).to_owned())
         }
+        _ if ibcmd_form_schema::FormNestedAutoCommandBarSchema::is_item_tag(&item.tag) => Ok(
+            native_command_bar_payload(item.horizontal_align, item.autofill),
+        ),
         _ => Err(anyhow!("<{}> has no payload writer yet", item.tag)),
     }
 }
@@ -4809,40 +5744,18 @@ fn native_choice_list(
     Ok(ibcmd_form_native::format_native_choice_list(&values))
 }
 
-/// Payload members 55 to 60 of an input field, measured over both corpora:
-/// `<AutoShowClearButtonMode>` and `<AutoShowOpenButtonMode>` (`Always` 1,
-/// `FilledOnly` 2), `<AutoCorrectionOnTextInput>` and
-/// `<SpellCheckingOnTextInput>` (`Use` 1, `DontUse` 2), a constant 0, and
-/// `<SpecialTextInputMode>` (codes shared with the reader); 0 when
-/// absent. Another spelling is refused.
+/// The eight scalars straddle the optional multiple-values tuple.
 fn native_text_input_tail(item: &FormXmlChildItem) -> Result<[&'static str; 8]> {
-    let code = |name: &str, table: &[(&str, &'static str)]| -> Result<&'static str> {
-        match item.scalars.get(name).map(String::as_str) {
-            None => Ok("0"),
-            Some(value) => table
-                .iter()
-                .find_map(|(spelling, code)| (*spelling == value).then_some(*code))
-                .ok_or_else(|| anyhow!("<{name}>{value} is not measured")),
-        }
-    };
-    let show = [("Always", "1"), ("FilledOnly", "2")];
-    let usage = [("Use", "1"), ("DontUse", "2")];
+    let code = |name| measured_slots::input_code(item, name);
     Ok([
-        code("AutoShowClearButtonMode", &show)?,
-        code("AutoShowOpenButtonMode", &show)?,
-        code("AutoCorrectionOnTextInput", &usage)?,
-        code("SpellCheckingOnTextInput", &usage)?,
-        // Slot 59 `<AutoCapitalizationOnTextInput>` (Sentences 3) and slot 61
-        // `<OnScreenKeyboardReturnKeyText>` (Done 7): the exporter's
-        // InputFieldSlot table in form_schema.rs.
-        code("AutoCapitalizationOnTextInput", &[("Sentences", "3")])?,
-        code(
-            "SpecialTextInputMode",
-            ibcmd_form_schema::FormInputFieldExtendedOptionSlot::SPECIAL_TEXT_INPUT_MODES,
-        )?,
-        code("OnScreenKeyboardReturnKeyText", &[("Done", "7")])?,
-        // Slot 63 `<AutofillHint>` (FullName 1), behind the slot 62 sub-tuple.
-        code("AutofillHint", &[("FullName", "1"), ("PhoneNumber", "17")])?,
+        code("AutoShowClearButtonMode")?,
+        code("AutoShowOpenButtonMode")?,
+        code("AutoCorrectionOnTextInput")?,
+        code("SpellCheckingOnTextInput")?,
+        code("AutoCapitalizationOnTextInput")?,
+        code("SpecialTextInputMode")?,
+        code("OnScreenKeyboardReturnKeyText")?,
+        code("AutofillHint")?,
     ])
 }
 
@@ -5413,8 +6326,6 @@ fn native_field_payload(
                 || item.max_height.is_some()
                 || item.auto_max_width.is_some()
                 || item.auto_max_height.is_some()
-                || item.horizontal_stretch == Some(false)
-                || item.vertical_stretch == Some(false)
             {
                 return Err(anyhow!(
                     "the planner field names a property whose slot is not measured"
@@ -5774,7 +6685,7 @@ fn native_field_payload(
                 drag = u8::from(item.enable_drag.unwrap_or(false)),
                 current = u8::from(native_scalar_flag(item, "ShowCurrentDate", true)),
                 font = native_item_font(item, source)?,
-                color = native_scalar_color(item, "TextColor", source)?,
+                color = native_scalar_color(item, "BorderColor", source)?,
                 months_panel = u8::from(native_scalar_flag(item, "ShowMonthsPanel", false)),
                 across = item
                     .scalars
@@ -6907,19 +7818,75 @@ fn native_extra_picture(
     )
 }
 
-/// Slot 62 of an input payload, see `format_input_drop_list_settings`. A
-/// multiple-value path names a column of a value-table attribute and stores
-/// that column's own id alone.
+/// A bare column id must resolve back to the supplied member on this owner.
+/// The general path walker also knows aggregate and type properties, which
+/// are not item columns of the multiple-value editor.
+fn editor_column_matches(paths: &NativeDataPaths<'_>, owner: &str, member: &str, id: &str) -> bool {
+    use ibcmd_format_schema::form_commands::{
+        FORM_VALUE_LIST_TYPE_UUID, form_value_type_property_name,
+    };
+
+    let Some(attr) = paths.attributes.iter().find(|attr| attr.name == owner) else {
+        return false;
+    };
+    if paths
+        .attributes
+        .iter()
+        .filter(|other| other.name == owner || other.id == attr.id)
+        .count()
+        != 1
+    {
+        return false;
+    }
+    if attr
+        .types
+        .iter()
+        .any(|ty| builtin_v8_type_id(ty) == Some(FORM_VALUE_LIST_TYPE_UUID))
+    {
+        return attr.types.len() == 1
+            && attr.type_sets.is_empty()
+            && attr.columns.is_empty()
+            && id.parse::<i64>().is_ok_and(|index| {
+                form_value_type_property_name(FORM_VALUE_LIST_TYPE_UUID, &[index]) == Some(member)
+            });
+    }
+    let mut columns = attr
+        .columns
+        .iter()
+        .filter(|c| c.name == member || c.id == id);
+    columns
+        .next()
+        .is_some_and(|c| c.name == member && c.id == id)
+        && columns.next().is_none()
+}
+
+/// The three editor bindings store only the segment relative to the field.
 fn native_input_drop_list_settings(
     item: &FormXmlChildItem,
     data_paths: &NativeDataPaths<'_>,
     source: Option<&dyn MetadataSource>,
 ) -> Result<String> {
-    let check = native_scalar_tristate(item, "ShowCheckBoxesInDropList")?;
+    let check = match item
+        .scalars
+        .get("ShowCheckBoxesInDropList")
+        .map(String::as_str)
+    {
+        Some("auto") | None => None,
+        _ => native_scalar_tristate(item, "ShowCheckBoxesInDropList")?,
+    };
     let column = |name: &str| -> Result<Option<String>> {
         let Some(path) = item.scalars.get(name).map(|value| value.trim()) else {
             return Ok(None);
         };
+        let owner = item
+            .data_path
+            .as_deref()
+            .context("missing editor DataPath")?;
+        let member = path
+            .strip_prefix(owner)
+            .and_then(|tail| tail.strip_prefix('.'))
+            .filter(|member| !member.is_empty() && !member.contains('.'))
+            .ok_or_else(|| anyhow!("{name} must name a member of {owner}"))?;
         let resolved = data_paths
             .resolve(path)
             .ok_or_else(|| anyhow!("<{name}> names {path}, which the writer cannot place"))?;
@@ -6940,10 +7907,6 @@ fn native_input_drop_list_settings(
         // Ответственный`; the exporter reads it back the same way).
         if let Some(last) = ranges.last().map(|range| resolved[range.clone()].trim())
             && ranges.len() > 3
-            && item.data_path.as_deref().is_some_and(|own| {
-                path.strip_prefix(own)
-                    .is_some_and(|rest| rest.starts_with('.'))
-            })
             && scan_braced_fields(last, 0)
                 .ok()
                 .is_some_and(|inner| inner.len() == 2 && last[inner[1].clone()].trim().len() == 36)
@@ -6955,10 +7918,17 @@ fn native_input_drop_list_settings(
                 "<{name}> names {path}, which is not an attribute column"
             ));
         }
-        Ok(Some(format!(
-            "{{1,{}}}",
-            resolved[ranges[2].clone()].trim()
-        )))
+        let last = resolved[ranges[2].clone()].trim();
+        let segment = scan_braced_fields(last, 0)?;
+        if let [id] = segment.as_slice() {
+            let id = last[id.clone()].trim();
+            anyhow::ensure!(
+                canonical_root_id(id).is_some()
+                    && editor_column_matches(data_paths, owner, member, id),
+                "unresolved or ambiguous {name} column {path}"
+            );
+        }
+        Ok(Some(format!("{{1,{last}}}")))
     };
     let value_path = column("MultipleValueDataPath")?;
     let picture_path = column("MultipleValuePictureDataPath")?;
@@ -6968,7 +7938,14 @@ fn native_input_drop_list_settings(
         item,
         FormFieldSchema::ALLOW_MULTIPLE_VALUES_DUPLICATES_XML_TAG,
     )?;
-    let hyperlink = native_scalar_flag(item, "MultipleValuesHyperlink", false);
+    let hyperlink = match item
+        .scalars
+        .get("MultipleValuesHyperlink")
+        .map(String::as_str)
+    {
+        Some("auto") | None => None,
+        _ => native_scalar_tristate(item, "MultipleValuesHyperlink")?,
+    };
     let font = match item.fonts.get("MultipleValuesFont") {
         Some(attributes) => native_font_of(item, Some(attributes), source)?,
         None => "{7,3,0,1,100}".to_string(),
@@ -6978,9 +7955,18 @@ fn native_input_drop_list_settings(
         && value_path.is_none()
         && picture_path.is_none()
         && present_path.is_none()
-        && allow_empty.is_none()
+        && allow_empty != Some(true)
         && allow_duplicates != Some(true)
-        && !hyperlink
+        && hyperlink.is_none()
+        && !item.scalars.contains_key("MultipleValuesTextColor")
+        && !["MultipleValuePictureSize", "MultipleValuePictureShape"]
+            .iter()
+            .any(|key| {
+                item.scalars.get(*key).is_some_and(|value| {
+                    ibcmd_schema::form_slots::property(&item.tag, key)
+                        .is_some_and(|spec| spec.non_default(value))
+                })
+            })
         && !item.fonts.contains_key("MultipleValuesFont")
         && !item.scalars.contains_key("MultipleValuesBackColor")
     {
@@ -7319,14 +8305,23 @@ fn format_native_form_body_with_bindings(
         }),
         width: properties.width.as_deref(),
         height: properties.height.as_deref(),
-        enter_key_behavior: properties.enter_key_behavior.map(|_| "DefaultButton"),
-        save_data_in_settings: properties.save_data_in_settings.map(|_| "UseList"),
-        auto_save_data_in_settings: properties.auto_save_data_in_settings.map(|_| "Use"),
+        enter_key_behavior: properties
+            .enter_key_behavior
+            .is_some()
+            .then_some("DefaultButton"),
+        save_data_in_settings: properties
+            .save_data_in_settings
+            .is_some()
+            .then_some("UseList"),
+        auto_save_data_in_settings: properties
+            .auto_save_data_in_settings
+            .is_some()
+            .then_some("Use"),
         settings_storage: settings_storage.as_deref(),
         auto_title: properties.auto_title.unwrap_or(true),
         read_only: properties.read_only.unwrap_or(false),
         title: &title,
-        group: properties.group.map(|_| "Vertical"),
+        group: properties.group.map(native_group_spelling),
         child_items_width: properties
             .root_scalars
             .get("ChildItemsWidth")
@@ -7487,22 +8482,27 @@ fn format_native_form_body_with_bindings(
     }
     let command_bar = match &properties.auto_command_bar {
         Some(bar) => {
-            let payload = native_command_bar_payload(bar.horizontal_align, bar.autofill)?;
-            ibcmd_form_native::format_group_item(&ibcmd_form_native::NativeGroupItem {
-                id: &bar.id,
-                kind: 9,
-                name: &bar.name,
-                children: &bar_children,
-                payload: &payload,
-                display_importance: ibcmd_form_native::native_display_importance(
-                    bar.display_importance.as_deref(),
-                )
-                .ok_or_else(|| {
-                    anyhow!("the auto command bar names an unmeasured DisplayImportance")
-                })?,
-                ..ibcmd_form_native::NativeGroupItem::default()
-            })
-            .ok_or_else(|| anyhow!("the auto command bar names something unplaceable"))?
+            let payload = native_command_bar_payload(bar.horizontal_align, bar.autofill);
+            let record =
+                ibcmd_form_native::format_group_item(&ibcmd_form_native::NativeGroupItem {
+                    id: &bar.id,
+                    kind: 9,
+                    name: &bar.name,
+                    children: &bar_children,
+                    payload: &payload,
+                    display_importance: ibcmd_form_native::native_display_importance(
+                        bar.display_importance.as_deref(),
+                    )
+                    .ok_or_else(|| {
+                        anyhow!("the auto command bar names an unmeasured DisplayImportance")
+                    })?,
+                    ..ibcmd_form_native::NativeGroupItem::default()
+                })
+                .ok_or_else(|| anyhow!("the auto command bar names something unplaceable"))?;
+            match &bar.appearance {
+                Some(item) => measured_slots::fill(record, item, source)?,
+                None => record,
+            }
         }
         None => return Err(missing_service("a form with no auto command bar")),
     };
@@ -7539,7 +8539,7 @@ fn format_native_form_body_with_bindings(
         children_align: properties
             .root_scalars
             .get("ChildrenAlign")
-            .map(String::as_str),
+            .map(|v| ibcmd_schema::form_slots::canonical("Form", "ChildrenAlign", v)),
         group: properties.group.map(|group| match group {
             FormXmlGroup::Vertical => "Vertical",
             FormXmlGroup::Horizontal => "Horizontal",
@@ -7959,7 +8959,11 @@ fn compile_native_form_body_8_3_inner(
     defaults: RootPatchDefaults,
 ) -> Result<String> {
     validate_form_xml_document(form_xml)?;
-    let properties = parse_writable_form(form_xml)?;
+    let properties = if inherited_form.is_some() {
+        parse_writable_form(form_xml)?
+    } else {
+        parse_form_properties(form_xml, FormReadMode::Create)?
+    };
     let module = match module_text {
         Some(text) => std::str::from_utf8(text)
             .context("Form module text is not valid UTF-8")?
@@ -8457,13 +9461,44 @@ fn pack_compact_form(
     }
 
     let template = format_form_base_free_template(&properties)?;
-    let packed = pack_form_template(template, Some(&properties), module_text, source, None)?;
+    let packed = pack_form_template(
+        LayoutTarget::Template,
+        template,
+        Some(&properties),
+        module_text,
+        source,
+        None,
+    )?;
     validate_base_free_form_output(&packed.blob, &properties)?;
     Ok(packed)
 }
 
 #[doc(hidden)]
 pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
+    use ibcmd_form_schema::FormPeriodFieldSchema as Period;
+    validate_form_document_with(
+        xml,
+        Period::supports_xml_property,
+        Period::xml_scalar_is_measured,
+    )
+}
+
+/// Validate an XML edit before applying it to a packed row.
+#[doc(hidden)]
+pub fn validate_stored_form_xml_document(xml: &[u8]) -> Result<()> {
+    use ibcmd_form_schema::FormPeriodFieldSchema as Period;
+    validate_form_document_with(
+        xml,
+        Period::supports_stored_xml_property,
+        Period::stored_xml_scalar_is_measured,
+    )
+}
+
+fn validate_form_document_with(
+    xml: &[u8],
+    supports_period_property: fn(&str) -> bool,
+    period_scalar_is_measured: fn(&str, &str) -> bool,
+) -> Result<()> {
     let mut reader = quick_xml::NsReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut root_seen = false;
@@ -8488,9 +9523,7 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
                     ));
                 }
 
-                if period_depth == Some(depth)
-                    && !ibcmd_form_schema::FormPeriodFieldSchema::supports_xml_property(&local)
-                {
+                if period_depth == Some(depth) && !supports_period_property(&local) {
                     return Err(anyhow!("PeriodField property <{local}> is not measured"));
                 }
                 if period_depth == Some(depth)
@@ -8556,9 +9589,7 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
                             "PeriodField scalar <{local}> shape is not measured"
                         ));
                     }
-                    if !ibcmd_form_schema::FormPeriodFieldSchema::xml_scalar_is_measured(
-                        &local, &value,
-                    ) {
+                    if !period_scalar_is_measured(&local, &value) {
                         return Err(anyhow!(
                             "PeriodField scalar <{local}> value or shape is not measured"
                         ));
@@ -8592,9 +9623,7 @@ pub fn validate_form_xml_document(xml: &[u8]) -> Result<()> {
                 if local == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG {
                     return Err(anyhow!("empty PeriodField is not measured"));
                 }
-                if period_depth == Some(depth)
-                    && !ibcmd_form_schema::FormPeriodFieldSchema::supports_xml_property(&local)
-                {
+                if period_depth == Some(depth) && !supports_period_property(&local) {
                     return Err(anyhow!("PeriodField property <{local}> is not measured"));
                 }
                 if period_depth == Some(depth)
@@ -9142,14 +10171,54 @@ fn is_form_item_picture_asset_content(bytes: &[u8]) -> bool {
 
 #[doc(hidden)]
 pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyProperties> {
-    parse_form_properties(xml, false)
+    parse_form_properties(xml, FormReadMode::Inspect)
 }
 
 fn parse_writable_form(xml: &[u8]) -> Result<FormXmlBodyProperties> {
-    parse_form_properties(xml, true)
+    parse_form_properties(xml, FormReadMode::PreserveExplicit)
 }
 
-fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyProperties> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormReadMode {
+    /// Preserve the stored writer's vocabulary, even for explicit defaults.
+    Stored,
+    Inspect,
+    PreserveExplicit,
+    Create,
+}
+
+impl FormReadMode {
+    fn scalar_is_valid(self, tag: &str, name: &str, text: &str) -> Option<bool> {
+        if self == Self::Stored {
+            use ibcmd_form_schema::FormPeriodFieldSchema as Period;
+            if Period::is_item_tag(tag) && name == FormFieldSchema::MIN_WIDTH_XML_TAG {
+                return Some(Period::stored_xml_scalar_is_measured(name, text));
+            }
+            FormFieldSchema::validate_patch_scalar_property_value(tag, name, text)
+        } else {
+            FormFieldSchema::validate_measured_scalar_property_value(tag, name, text)
+        }
+    }
+
+    fn rejects_empty_scalar(self, tag: &str, name: &str) -> bool {
+        if self == Self::Stored {
+            self.scalar_is_valid(tag, name, "") == Some(false)
+        } else {
+            FormFieldSchema::rejects_empty_measured_scalar_property(tag, name)
+        }
+    }
+
+    fn localized_sections(self) -> &'static [&'static str] {
+        if self == Self::Stored {
+            PATCH_LOCALIZED_SECTIONS
+        } else {
+            CHILD_LOCALIZED_SECTIONS
+        }
+    }
+}
+
+fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyProperties> {
+    let writing = !matches!(mode, FormReadMode::Inspect);
     // The typed DCS reading serves the dynamic lists' settings; the form-wide
     // conditional appearance is transcribed and does not need it. A form
     // whose DCS children do not read is refused only when a dynamic list
@@ -9263,6 +10332,17 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
             }
             other => other,
         };
+        if mode != FormReadMode::Stored
+            && path_ends_with(&path, &["Form", "AutoCommandBar"])
+            && let Ok(Event::Start(tag) | Event::Empty(tag)) = &event
+            && ibcmd_form_schema::FormNestedAutoCommandBarSchema::is_property(
+                tag.local_name().as_ref(),
+            )
+            && let Some(bar) = properties.auto_command_bar.as_mut()
+            && let Some(item) = bar.appearance.take()
+        {
+            current_child_items.push(*item);
+        }
         if writing && let Ok(Event::Start(tag) | Event::Empty(tag)) = &event {
             let name = tag.local_name();
             let local = std::str::from_utf8(name.as_ref())?;
@@ -9280,7 +10360,16 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     }
                 }
             }
+            if mode == FormReadMode::Stored
+                && local == FormFieldSchema::MIN_WIDTH_XML_TAG
+                && let Some(owner) = owner
+                && ibcmd_form_schema::FormPeriodFieldSchema::is_item_tag(&owner.tag)
+                && owner.scalars.contains_key(local)
+            {
+                anyhow::bail!("duplicate PeriodField.MinWidth");
+            }
             if let Some(owner) = owner
+                && mode != FormReadMode::Stored
                 && FormFieldSchema::has_unmapped_xml_property(&owner.tag, local)
             {
                 anyhow::bail!(
@@ -9290,7 +10379,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
             }
             if let Some(owner) = owner
                 && let Ok(Event::Empty(_)) = &event
-                && FormFieldSchema::rejects_empty_measured_scalar_property(&owner.tag, local)
+                && mode.rejects_empty_scalar(&owner.tag, local)
             {
                 anyhow::bail!(
                     "{} property <{local}> has an empty or unsupported value",
@@ -9558,6 +10647,14 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                 }
                 if local == "AutoCommandBar" && path_ends_with(&path, &["Form"]) {
                     properties.auto_command_bar = parse_form_auto_command_bar_xml(&event)?;
+                    // Use the child property collectors on the bar itself.
+                    // Pop it before its ChildItems so their depth and
+                    // ownership are identical to a bar with no properties.
+                    if mode != FormReadMode::Stored
+                        && let Some(bar) = properties.auto_command_bar.as_mut()
+                    {
+                        bar.appearance = parse_form_child_item_xml(&local, &event)?.map(Box::new);
+                    }
                 }
                 // The three nested constructs: a mobile command bar item, a
                 // choice-list item and an attribute's `<Save>`. Each opens
@@ -9750,17 +10847,22 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         item.depth = current_child_items.len();
                         current_child_items.push(item);
                     }
-                } else if local == "item"
+                } else if local == ibcmd_form_schema::FORM_LOCALIZED_ITEM
                     && (path_ends_with_for_child_title(&path, &current_child_items)
                         || path_ends_with_for_child_tooltip(&path, &current_child_items)
                         || path_ends_with_for_child_collapsed_title(&path, &current_child_items)
-                        || path_ends_with_for_child_warning_on_edit(&path, &current_child_items)
-                        || child_localized_section(&path, &current_child_items, &[]).is_some())
+                        || path_ends_with_for_child_warning_on_edit(
+                            mode,
+                            &path,
+                            &current_child_items,
+                        )
+                        || child_localized_section(mode, &path, &current_child_items, &[])
+                            .is_some())
                 {
                     current_child_localized_section =
                         path.last().map(|value| value.to_string()).filter(|value| {
-                            matches!(value.as_str(), "Title" | "ToolTip" | "WarningOnEdit")
-                                || CHILD_LOCALIZED_SECTIONS.contains(&value.as_str())
+                            ibcmd_form_schema::is_form_child_localized_property(value)
+                                || mode.localized_sections().contains(&value.as_str())
                         });
                     current_child_title_lang = None;
                     current_child_title_content = None;
@@ -10587,14 +11689,15 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     || path_ends_with_for_child_title_content(&path, &current_child_items)
                     || path_ends_with_for_child_tooltip_lang(&path, &current_child_items)
                     || path_ends_with_for_child_tooltip_content(&path, &current_child_items)
-                    || child_localized_section(&path, &current_child_items, &["item", "lang"])
+                    || child_localized_section(mode, &path, &current_child_items, &["item", "lang"])
                         .is_some()
-                    || child_localized_section(&path, &current_child_items, &["item", "content"])
+                    || child_localized_section(mode, &path, &current_child_items, &["item", "content"])
                         .is_some()
-                    || path_ends_with_for_child_tooltip_representation(&path, &current_child_items)
-                    || path_ends_with_for_child_warning_on_edit_lang(&path, &current_child_items)
-                    || path_ends_with_for_child_warning_on_edit_content(&path, &current_child_items)
+                    || path_ends_with_for_child_tooltip_representation(mode, &path, &current_child_items)
+                    || path_ends_with_for_child_warning_on_edit_lang(mode, &path, &current_child_items)
+                    || path_ends_with_for_child_warning_on_edit_content(mode, &path, &current_child_items)
                     || path_ends_with_for_child_warning_on_edit_representation(
+                        mode,
                         &path,
                         &current_child_items,
                     )
@@ -11136,14 +12239,15 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     || path_ends_with_for_child_title_content(&path, &current_child_items)
                     || path_ends_with_for_child_tooltip_lang(&path, &current_child_items)
                     || path_ends_with_for_child_tooltip_content(&path, &current_child_items)
-                    || child_localized_section(&path, &current_child_items, &["item", "lang"])
+                    || child_localized_section(mode, &path, &current_child_items, &["item", "lang"])
                         .is_some()
-                    || child_localized_section(&path, &current_child_items, &["item", "content"])
+                    || child_localized_section(mode, &path, &current_child_items, &["item", "content"])
                         .is_some()
-                    || path_ends_with_for_child_tooltip_representation(&path, &current_child_items)
-                    || path_ends_with_for_child_warning_on_edit_lang(&path, &current_child_items)
-                    || path_ends_with_for_child_warning_on_edit_content(&path, &current_child_items)
+                    || path_ends_with_for_child_tooltip_representation(mode, &path, &current_child_items)
+                    || path_ends_with_for_child_warning_on_edit_lang(mode, &path, &current_child_items)
+                    || path_ends_with_for_child_warning_on_edit_content(mode, &path, &current_child_items)
                     || path_ends_with_for_child_warning_on_edit_representation(
+                        mode,
                         &path,
                         &current_child_items,
                     )
@@ -11292,7 +12396,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
-                if form_localized_text_path_allows_entity_ref(&path, &current_child_items)
+                if form_localized_text_path_allows_entity_ref(mode, &path, &current_child_items)
                     || path_ends_with_for_child_row_picture_data_path(&path, &current_child_items)
                     || path_ends_with_for_usual_group_title_text_color(&path, &current_child_items)
                     || path_ends_with(
@@ -11322,11 +12426,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     && let Some(owner) = current_child_items.last()
                     && path.len() >= 2
                     && path[path.len() - 2] == owner.tag
-                    && FormFieldSchema::validate_measured_scalar_property_value(
-                        &owner.tag,
-                        &local,
-                        &child_text,
-                    ) == Some(false)
+                    && mode.scalar_is_valid(&owner.tag, &local, &child_text) == Some(false)
                 {
                     anyhow::bail!(
                         "{} property <{local}> has an empty or unsupported value",
@@ -11341,6 +12441,24 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                 // have its text twice.
                 if text_value.trim().is_empty() && !child_text.trim().is_empty() {
                     text_value.push_str(&child_text);
+                }
+                // An explicit default in a new record has the same storage as
+                // omission. Typed parsers often accept only non-default values.
+                // Patches and inherited records must retain explicit resets.
+                if matches!(mode, FormReadMode::Create)
+                    && let [.., owner, _] = path.as_slice()
+                    && (path.len() == 2
+                        || current_child_items
+                            .last()
+                            .is_some_and(|item| item.tag == *owner))
+                    && ibcmd_schema::form_slots::property(owner, &local)
+                        .is_some_and(|spec| !spec.non_default(text_value.trim()))
+                {
+                    let _ = path.pop();
+                    text_value.clear();
+                    child_text.clear();
+                    buffer.clear();
+                    continue;
                 }
                 // Every scalar child of an item reaches the bag, whether or
                 // not an arm below also reads it into a typed field. The bag
@@ -11928,11 +13046,12 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                             Some(parse_form_scaling_mode_xml(text_value.trim())?);
                     }
                     "AutoTime" if path_ends_with(&path, &["Form", "AutoTime"]) => {
-                        properties.auto_time = Some(parse_form_auto_time_xml(text_value.trim())?);
+                        properties.auto_time =
+                            Some(parse_form_auto_time_xml(mode, text_value.trim())?);
                     }
                     "UsePostingMode" if path_ends_with(&path, &["Form", "UsePostingMode"]) => {
                         properties.use_posting_mode =
-                            Some(parse_form_use_posting_mode_xml(text_value.trim())?);
+                            Some(parse_form_use_posting_mode_xml(mode, text_value.trim())?);
                     }
                     "RepostOnWrite" if path_ends_with(&path, &["Form", "RepostOnWrite"]) => {
                         properties.repost_on_write =
@@ -12049,7 +13168,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     }
                     "AutoShowState" if path_ends_with(&path, &["Form", "AutoShowState"]) => {
                         properties.auto_show_state =
-                            Some(parse_form_auto_show_state_xml(text_value.trim())?);
+                            Some(parse_form_auto_show_state_xml(mode, text_value.trim())?);
                     }
                     "ReportResultViewMode"
                         if path_ends_with(&path, &["Form", "ReportResultViewMode"]) =>
@@ -12065,6 +13184,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     {
                         properties.view_mode_application_on_set_report_result =
                             Some(parse_form_view_mode_application_on_set_report_result_xml(
+                                mode,
                                 text_value.trim(),
                             )?);
                     }
@@ -12941,10 +14061,12 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                                 &current_child_items,
                             )
                             || path_ends_with_for_child_warning_on_edit_lang(
+                                mode,
                                 &path,
                                 &current_child_items,
                             )
                             || child_localized_section(
+                                mode,
                                 &path,
                                 &current_child_items,
                                 &["item", "lang"],
@@ -12960,10 +14082,12 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                                 &current_child_items,
                             )
                             || path_ends_with_for_child_warning_on_edit_content(
+                                mode,
                                 &path,
                                 &current_child_items,
                             )
                             || child_localized_section(
+                                mode,
                                 &path,
                                 &current_child_items,
                                 &["item", "content"],
@@ -12979,11 +14103,17 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                                 &current_child_items,
                             )
                             || path_ends_with_for_child_warning_on_edit_item(
+                                mode,
                                 &path,
                                 &current_child_items,
                             )
-                            || child_localized_section(&path, &current_child_items, &["item"])
-                                .is_some() =>
+                            || child_localized_section(
+                                mode,
+                                &path,
+                                &current_child_items,
+                                &["item"],
+                            )
+                            .is_some() =>
                     {
                         if let (Some(item), Some(lang), Some(content)) = (
                             current_child_items.last_mut(),
@@ -12997,7 +14127,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                                 Some("CollapsedRepresentationTitle") => {
                                     item.collapsed_representation_title.push(value);
                                 }
-                                Some(section) if CHILD_LOCALIZED_SECTIONS.contains(&section) => {
+                                Some(section) if mode.localized_sections().contains(&section) => {
                                     item.localized
                                         .entry(section.to_string())
                                         .or_default()
@@ -13056,8 +14186,10 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         ) =>
                     {
                         if let Some(item) = current_child_items.last_mut() {
-                            item.representation =
-                                Some(parse_form_group_representation_xml(text_value.trim())?);
+                            item.representation = Some(parse_form_group_representation_xml(
+                                mode,
+                                text_value.trim(),
+                            )?);
                         }
                     }
                     "Representation"
@@ -13089,8 +14221,14 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         ) =>
                     {
                         if let Some(item) = current_child_items.last_mut() {
-                            item.button_representation =
-                                Some(parse_form_button_representation_xml(text_value.trim())?);
+                            let value = text_value.trim();
+                            if mode == FormReadMode::Stored
+                                || ibcmd_schema::form_slots::property(&item.tag, &local)
+                                    .is_none_or(|spec| spec.non_default(value))
+                            {
+                                item.button_representation =
+                                    Some(parse_form_button_representation_xml(value)?);
+                            }
                         }
                     }
                     "HeightInTableRows"
@@ -13481,9 +14619,14 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         ) =>
                     {
                         if let Some(item) = current_child_items.last_mut() {
-                            item.location_in_command_bar = Some(
-                                parse_form_button_location_in_command_bar_xml(text_value.trim())?,
-                            );
+                            let value = text_value.trim();
+                            if mode == FormReadMode::Stored
+                                || ibcmd_schema::form_slots::property(&item.tag, &local)
+                                    .is_none_or(|spec| spec.non_default(value))
+                            {
+                                item.location_in_command_bar =
+                                    Some(parse_form_button_location_in_command_bar_xml(value)?);
+                            }
                         }
                     }
                     "TitleLocation"
@@ -13496,6 +14639,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     }
                     "ToolTipRepresentation"
                         if path_ends_with_for_child_tooltip_representation(
+                            mode,
                             &path,
                             &current_child_items,
                         ) =>
@@ -13514,6 +14658,7 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                     }
                     "WarningOnEditRepresentation"
                         if path_ends_with_for_child_warning_on_edit_representation(
+                            mode,
                             &path,
                             &current_child_items,
                         ) =>
@@ -13521,6 +14666,10 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         if let Some(item) = current_child_items.last_mut() {
                             item.warning_on_edit_representation = Some(
                                 FormWarningOnEditRepresentation::from_xml_value(text_value.trim())
+                                    .filter(|variant| {
+                                        mode != FormReadMode::Stored
+                                            || *variant != FormWarningOnEditRepresentation::Auto
+                                    })
                                     .ok_or_else(|| {
                                         anyhow!(
                                             "unsupported Form WarningOnEditRepresentation: {}",
@@ -13955,7 +15104,17 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
                         if !text_value.trim().is_empty()
                             && let Some(item) = current_child_items.last_mut()
                         {
-                            item.children_align = Some(text_value.trim().to_string());
+                            let value = text_value.trim();
+                            let align = if mode == FormReadMode::Stored {
+                                value
+                            } else {
+                                ibcmd_schema::form_slots::canonical(
+                                    &item.tag,
+                                    "ChildrenAlign",
+                                    value,
+                                )
+                            };
+                            item.children_align = Some(align.to_string());
                         }
                     }
                     "CurrentRowUse"
@@ -14434,6 +15593,13 @@ fn parse_form_properties(xml: &[u8], writing: bool) -> Result<FormXmlBodyPropert
             Ok(_) => {}
             Err(error) => return Err(error.into()),
         }
+        if mode != FormReadMode::Stored
+            && path_ends_with(&path, &["Form", "AutoCommandBar"])
+            && let Some(bar) = properties.auto_command_bar.as_mut()
+            && bar.appearance.is_none()
+        {
+            bar.appearance = current_child_items.pop().map(Box::new);
+        }
         buffer.clear();
     }
 
@@ -14453,6 +15619,7 @@ fn parse_form_auto_command_bar_xml(
         return Ok(None);
     };
     Ok(Some(FormXmlAutoCommandBar {
+        appearance: None,
         display_importance: xml_attribute_value(event, "DisplayImportance")?,
         id,
         name,
@@ -14590,6 +15757,7 @@ fn parse_form_child_item_xml(
         restore_current_row: None,
         row_filter_nil: None,
         row_picture_data_path: None,
+        resolved_row_picture: None,
         update_on_data_change: None,
         user_settings_group: None,
         allow_getting_current_row_url: None,
@@ -14815,25 +15983,33 @@ fn path_ends_with_for_child_tooltip(path: &[String], items: &[FormXmlChildItem])
 }
 
 fn path_ends_with_for_child_tooltip_representation(
+    mode: FormReadMode,
     path: &[String],
     items: &[FormXmlChildItem],
 ) -> bool {
     let Some(item) = items.last() else {
         return false;
     };
-    (item.tag == "Column" || form_tooltip_representation_supports_xml_tag(&item.tag))
+    let measured = mode != FormReadMode::Stored
+        && ibcmd_schema::form_slots::property(&item.tag, "ToolTipRepresentation").is_some();
+    (item.tag == ibcmd_form_schema::FormColumnGroupSchema::COLUMN_TAG
+        || form_tooltip_representation_supports_xml_tag(&item.tag)
+        || measured)
         && path_ends_with(path, &[item.tag.as_str(), "ToolTipRepresentation"])
 }
 
-fn form_child_item_supports_warning_on_edit(tag: &str) -> bool {
-    tag == "Column" || FormFieldSchema::supports_item_tag(tag)
+fn form_child_item_supports_warning_on_edit(mode: FormReadMode, tag: &str) -> bool {
+    tag == ibcmd_form_schema::FormColumnGroupSchema::COLUMN_TAG
+        || FormFieldSchema::supports_item_tag(tag)
+        || (mode != FormReadMode::Stored
+            && ibcmd_schema::form_slots::property(tag, "WarningOnEdit").is_some())
 }
 
 /// The localized-string properties of a child item the `<v8:item>` reader
 /// collects beside its title, tooltip and warning -- every other element of
 /// both corpora whose content is `<v8:item>` blocks, bar the choice-list
 /// presentations, which have a reader of their own.
-const CHILD_LOCALIZED_SECTIONS: &[&str] = &[
+const PATCH_LOCALIZED_SECTIONS: &[&str] = &[
     "CollapsedRepresentationTitle",
     "EditFormat",
     "FooterText",
@@ -14842,15 +16018,26 @@ const CHILD_LOCALIZED_SECTIONS: &[&str] = &[
     "NonselectedPictureText",
 ];
 
+const CHILD_LOCALIZED_SECTIONS: &[&str] = &[
+    "CollapsedRepresentationTitle",
+    "EditFormat",
+    "FooterText",
+    "HeaderFormat",
+    "Format",
+    "InputHint",
+    "NonselectedPictureText",
+];
+
 /// Which of [`CHILD_LOCALIZED_SECTIONS`] the path is inside, `rest` being
 /// what follows the section's own element.
 fn child_localized_section(
+    mode: FormReadMode,
     path: &[String],
     items: &[FormXmlChildItem],
     rest: &[&str],
 ) -> Option<&'static str> {
     let item = items.last()?;
-    CHILD_LOCALIZED_SECTIONS.iter().copied().find(|section| {
+    mode.localized_sections().iter().copied().find(|section| {
         let mut tail = vec![item.tag.as_str(), *section];
         tail.extend_from_slice(rest);
         path_ends_with(path, &tail)
@@ -14864,11 +16051,15 @@ fn path_ends_with_for_child_collapsed_title(path: &[String], items: &[FormXmlChi
     path_ends_with(path, &[item.tag.as_str(), "CollapsedRepresentationTitle"])
 }
 
-fn path_ends_with_for_child_warning_on_edit(path: &[String], items: &[FormXmlChildItem]) -> bool {
+fn path_ends_with_for_child_warning_on_edit(
+    mode: FormReadMode,
+    path: &[String],
+    items: &[FormXmlChildItem],
+) -> bool {
     let Some(item) = items.last() else {
         return false;
     };
-    form_child_item_supports_warning_on_edit(&item.tag)
+    form_child_item_supports_warning_on_edit(mode, &item.tag)
         && path_ends_with(path, &[item.tag.as_str(), "WarningOnEdit"])
 }
 
@@ -15306,13 +16497,14 @@ fn path_ends_with_for_child_tooltip_item(path: &[String], items: &[FormXmlChildI
 }
 
 fn path_ends_with_for_child_warning_on_edit_item(
+    mode: FormReadMode,
     path: &[String],
     items: &[FormXmlChildItem],
 ) -> bool {
     let Some(item) = items.last() else {
         return false;
     };
-    form_child_item_supports_warning_on_edit(&item.tag)
+    form_child_item_supports_warning_on_edit(mode, &item.tag)
         && path_ends_with(path, &[item.tag.as_str(), "WarningOnEdit", "item"])
 }
 
@@ -15345,24 +16537,26 @@ fn path_ends_with_for_child_tooltip_content(path: &[String], items: &[FormXmlChi
 }
 
 fn path_ends_with_for_child_warning_on_edit_lang(
+    mode: FormReadMode,
     path: &[String],
     items: &[FormXmlChildItem],
 ) -> bool {
     let Some(item) = items.last() else {
         return false;
     };
-    form_child_item_supports_warning_on_edit(&item.tag)
+    form_child_item_supports_warning_on_edit(mode, &item.tag)
         && path_ends_with(path, &[item.tag.as_str(), "WarningOnEdit", "item", "lang"])
 }
 
 fn path_ends_with_for_child_warning_on_edit_content(
+    mode: FormReadMode,
     path: &[String],
     items: &[FormXmlChildItem],
 ) -> bool {
     let Some(item) = items.last() else {
         return false;
     };
-    form_child_item_supports_warning_on_edit(&item.tag)
+    form_child_item_supports_warning_on_edit(mode, &item.tag)
         && path_ends_with(
             path,
             &[item.tag.as_str(), "WarningOnEdit", "item", "content"],
@@ -15370,6 +16564,7 @@ fn path_ends_with_for_child_warning_on_edit_content(
 }
 
 fn form_localized_text_path_allows_entity_ref(
+    mode: FormReadMode,
     path: &[String],
     child_items: &[FormXmlChildItem],
 ) -> bool {
@@ -15395,10 +16590,10 @@ fn form_localized_text_path_allows_entity_ref(
         || path_ends_with_for_child_title_content(path, child_items)
         || path_ends_with_for_child_tooltip_lang(path, child_items)
         || path_ends_with_for_child_tooltip_content(path, child_items)
-        || child_localized_section(path, child_items, &["item", "lang"]).is_some()
-        || child_localized_section(path, child_items, &["item", "content"]).is_some()
-        || path_ends_with_for_child_warning_on_edit_lang(path, child_items)
-        || path_ends_with_for_child_warning_on_edit_content(path, child_items)
+        || child_localized_section(mode, path, child_items, &["item", "lang"]).is_some()
+        || child_localized_section(mode, path, child_items, &["item", "content"]).is_some()
+        || path_ends_with_for_child_warning_on_edit_lang(mode, path, child_items)
+        || path_ends_with_for_child_warning_on_edit_content(mode, path, child_items)
 }
 
 /// One command interface panel, `{0,<count>,<item>...}`.
@@ -15747,13 +16942,14 @@ fn path_ends_with_for_child_title_location(path: &[String], items: &[FormXmlChil
 }
 
 fn path_ends_with_for_child_warning_on_edit_representation(
+    mode: FormReadMode,
     path: &[String],
     items: &[FormXmlChildItem],
 ) -> bool {
     let Some(item) = items.last() else {
         return false;
     };
-    form_child_item_supports_warning_on_edit(&item.tag)
+    form_child_item_supports_warning_on_edit(mode, &item.tag)
         && path_ends_with(path, &[item.tag.as_str(), "WarningOnEditRepresentation"])
 }
 
@@ -16420,20 +17616,44 @@ fn parse_form_scaling_mode_xml(value: &str) -> Result<FormXmlScalingMode> {
     }
 }
 
-fn parse_form_auto_time_xml(value: &str) -> Result<FormXmlAutoTime> {
-    match value {
-        "DontUse" => Ok(FormXmlAutoTime::DontUse),
-        "CurrentOrLast" => Ok(FormXmlAutoTime::CurrentOrLast),
-        other => Err(anyhow!("unsupported Form AutoTime: {other}")),
-    }
+fn parse_form_auto_time_xml(mode: FormReadMode, value: &str) -> Result<FormXmlAutoTime> {
+    use ibcmd_form_schema::FormRootPropertyBagSchema as Bag;
+    let codes: &[(&str, &str)] = if mode == FormReadMode::Stored {
+        &Bag::PATCH_DOCUMENT_AUTO_TIME_VALUES
+    } else {
+        &Bag::DOCUMENT_AUTO_TIME_VALUES
+    };
+    [
+        FormXmlAutoTime::Last,
+        FormXmlAutoTime::First,
+        FormXmlAutoTime::CurrentOrFirst,
+        FormXmlAutoTime::DontUse,
+        FormXmlAutoTime::CurrentOrLast,
+    ]
+    .into_iter()
+    .find(|&variant| codes.contains(&(value, form_auto_time_code(variant))))
+    .ok_or_else(|| anyhow!("unsupported Form AutoTime: {value}"))
 }
 
-fn parse_form_use_posting_mode_xml(value: &str) -> Result<FormXmlUsePostingMode> {
-    match value {
-        "Regular" => Ok(FormXmlUsePostingMode::Regular),
-        "Auto" => Ok(FormXmlUsePostingMode::Auto),
-        other => Err(anyhow!("unsupported Form UsePostingMode: {other}")),
-    }
+fn parse_form_use_posting_mode_xml(
+    mode: FormReadMode,
+    value: &str,
+) -> Result<FormXmlUsePostingMode> {
+    use ibcmd_form_schema::FormRootPropertyBagSchema as Bag;
+    let codes: &[(&str, &str)] = if mode == FormReadMode::Stored {
+        &Bag::PATCH_DOCUMENT_POSTING_MODE_VALUES
+    } else {
+        &Bag::DOCUMENT_POSTING_MODE_VALUES
+    };
+    [
+        FormXmlUsePostingMode::RealTime,
+        FormXmlUsePostingMode::Ask,
+        FormXmlUsePostingMode::Regular,
+        FormXmlUsePostingMode::Auto,
+    ]
+    .into_iter()
+    .find(|&variant| codes.contains(&(value, form_use_posting_mode_code(variant))))
+    .ok_or_else(|| anyhow!("unsupported Form UsePostingMode: {value}"))
 }
 
 fn parse_form_update_on_data_change_xml(value: &str) -> Result<FormXmlUpdateOnDataChange> {
@@ -16525,7 +17745,15 @@ fn parse_form_group_behavior_xml(value: &str) -> Result<FormXmlGroupBehavior> {
     }
 }
 
-fn parse_form_group_representation_xml(value: &str) -> Result<FormXmlGroupRepresentation> {
+fn parse_form_group_representation_xml(
+    mode: FormReadMode,
+    value: &str,
+) -> Result<FormXmlGroupRepresentation> {
+    let value = if mode == FormReadMode::Stored {
+        value
+    } else {
+        ibcmd_schema::form_slots::canonical("UsualGroup", "Representation", value)
+    };
     match value {
         "None" => Ok(FormXmlGroupRepresentation::None),
         "StrongSeparation" => Ok(FormXmlGroupRepresentation::StrongSeparation),
@@ -16630,13 +17858,22 @@ fn parse_form_report_form_type_xml(value: &str) -> Result<FormXmlReportFormType>
     }
 }
 
-fn parse_form_auto_show_state_xml(value: &str) -> Result<FormXmlAutoShowState> {
-    match value {
-        "Auto" => Ok(FormXmlAutoShowState::Auto),
-        "DontShow" => Ok(FormXmlAutoShowState::DontShow),
-        "ShowOnComposition" => Ok(FormXmlAutoShowState::ShowOnComposition),
-        other => Err(anyhow!("unsupported Form AutoShowState: {other}")),
-    }
+fn parse_form_auto_show_state_xml(mode: FormReadMode, value: &str) -> Result<FormXmlAutoShowState> {
+    use ibcmd_form_schema::FormRootPropertyBagSchema as Bag;
+    let codes: &[(&str, &str)] = if mode == FormReadMode::Stored {
+        &Bag::PATCH_REPORT_AUTO_SHOW_STATE_VALUES
+    } else {
+        &Bag::REPORT_AUTO_SHOW_STATE_VALUES
+    };
+    [
+        FormXmlAutoShowState::Show,
+        FormXmlAutoShowState::Auto,
+        FormXmlAutoShowState::DontShow,
+        FormXmlAutoShowState::ShowOnComposition,
+    ]
+    .into_iter()
+    .find(|&variant| codes.contains(&(value, form_auto_show_state_code(variant))))
+    .ok_or_else(|| anyhow!("unsupported Form AutoShowState: {value}"))
 }
 
 fn parse_form_report_result_view_mode_xml(value: &str) -> Result<FormXmlReportResultViewMode> {
@@ -16649,14 +17886,28 @@ fn parse_form_report_result_view_mode_xml(value: &str) -> Result<FormXmlReportRe
 }
 
 fn parse_form_view_mode_application_on_set_report_result_xml(
+    mode: FormReadMode,
     value: &str,
 ) -> Result<FormXmlViewModeApplicationOnSetReportResult> {
-    match value {
-        "Auto" => Ok(FormXmlViewModeApplicationOnSetReportResult::Auto),
-        other => Err(anyhow!(
-            "unsupported Form ViewModeApplicationOnSetReportResult: {other}"
-        )),
-    }
+    use ibcmd_form_schema::FormRootPropertyBagSchema as Bag;
+    let codes: &[(&str, &str)] = if mode == FormReadMode::Stored {
+        &Bag::PATCH_REPORT_RESULT_APPLICATION_MODE_VALUES
+    } else {
+        &Bag::REPORT_RESULT_APPLICATION_MODE_VALUES
+    };
+    [
+        FormXmlViewModeApplicationOnSetReportResult::Apply,
+        FormXmlViewModeApplicationOnSetReportResult::DontApply,
+        FormXmlViewModeApplicationOnSetReportResult::Auto,
+    ]
+    .into_iter()
+    .find(|&variant| {
+        codes.contains(&(
+            value,
+            form_view_mode_application_on_set_report_result_code(variant),
+        ))
+    })
+    .ok_or_else(|| anyhow!("unsupported Form ViewModeApplicationOnSetReportResult: {value}"))
 }
 
 fn parse_form_horizontal_align_xml(value: &str) -> Result<FormXmlHorizontalAlign> {
@@ -17023,7 +18274,7 @@ fn replace_form_property_bag_enum(
         return Ok(());
     }
     anyhow::ensure!(
-        is_measured_stored_root_value(property_key, &layout[range.clone()]),
+        LayoutTarget::Stored.admits_root_value(property_key, &layout[range.clone()]),
         StoredFormRootAdmissionError("stored root enum is not a complete measured value")
     );
     layout.replace_range(range, &format!(r##"{{"#",{uuid},{code}}}"##));
@@ -17281,7 +18532,12 @@ pub fn form_layout_child_items_tail_start(layout: &str, fields: &[Range<usize>])
                     .and_then(|range| scan_braced_fields(layout, range.start).ok())
                     .and_then(|item_fields| {
                         let wrapper = item_fields.first()?;
-                        form_layout_child_item_tag(&layout[wrapper.clone()], layout, &item_fields)
+                        form_layout_child_item_tag(
+                            LayoutTarget::Stored,
+                            &layout[wrapper.clone()],
+                            layout,
+                            &item_fields,
+                        )
                     })
                     .is_none()
             {
@@ -17739,6 +18995,9 @@ fn form_use_for_folders_and_items_code(value: FormXmlUseForFoldersAndItems) -> &
 
 fn form_auto_time_code(value: FormXmlAutoTime) -> &'static str {
     match value {
+        FormXmlAutoTime::Last => "1",
+        FormXmlAutoTime::First => "2",
+        FormXmlAutoTime::CurrentOrFirst => "4",
         FormXmlAutoTime::DontUse => "0",
         FormXmlAutoTime::CurrentOrLast => "3",
     }
@@ -17746,6 +19005,8 @@ fn form_auto_time_code(value: FormXmlAutoTime) -> &'static str {
 
 fn form_use_posting_mode_code(value: FormXmlUsePostingMode) -> &'static str {
     match value {
+        FormXmlUsePostingMode::RealTime => "1",
+        FormXmlUsePostingMode::Ask => "2",
         FormXmlUsePostingMode::Regular => "0",
         FormXmlUsePostingMode::Auto => "3",
     }
@@ -17905,6 +19166,7 @@ fn form_report_form_type_code(value: FormXmlReportFormType) -> &'static str {
 
 fn form_auto_show_state_code(value: FormXmlAutoShowState) -> &'static str {
     match value {
+        FormXmlAutoShowState::Show => "2",
         FormXmlAutoShowState::Auto => "0",
         FormXmlAutoShowState::DontShow => "1",
         FormXmlAutoShowState::ShowOnComposition => "3",
@@ -17923,11 +19185,14 @@ fn form_view_mode_application_on_set_report_result_code(
     value: FormXmlViewModeApplicationOnSetReportResult,
 ) -> &'static str {
     match value {
+        FormXmlViewModeApplicationOnSetReportResult::Apply => "1",
+        FormXmlViewModeApplicationOnSetReportResult::DontApply => "2",
         FormXmlViewModeApplicationOnSetReportResult::Auto => "0",
     }
 }
 
 fn patch_form_layout_auto_command_bar(
+    target: LayoutTarget,
     text: &mut String,
     command_bar: &FormXmlAutoCommandBar,
     commands: &[FormXmlCommand],
@@ -17961,7 +19226,7 @@ fn patch_form_layout_auto_command_bar(
             text.replace_range(range, &replacement);
         }
         if command_bar.child_items_present {
-            retain_form_layout_direct_child_items(text, &command_bar.child_items)?;
+            retain_form_layout_direct_child_items(target, text, &command_bar.child_items)?;
         }
         for child in &command_bar.child_items {
             if !is_form_layout_creatable_nested_item(child)
@@ -17970,6 +19235,7 @@ fn patch_form_layout_auto_command_bar(
                 continue;
             }
             let _ = patch_or_append_form_layout_direct_child_item(
+                target,
                 text,
                 child,
                 commands,
@@ -17989,6 +19255,7 @@ fn patch_form_layout_auto_command_bar(
         }
         let mut nested = text[range.clone()].to_string();
         if patch_form_layout_auto_command_bar(
+            target,
             &mut nested,
             command_bar,
             commands,
@@ -18221,25 +19488,33 @@ fn compare_document_sizes(
             let Some(slot) = FormFieldSchema::document_options_slot(&raw, &item.tag) else {
                 continue;
             };
-            if !form_layout_child_item_identity_matches(text, &fields, wrapper, item)
-                || FormFieldSchema::compact_document_size(&raw, "Width").is_some()
+            if !form_layout_child_item_identity_matches(
+                LayoutTarget::Stored,
+                text,
+                &fields,
+                wrapper,
+                item,
+            ) || FormFieldSchema::compact_document_size_slots(&raw).is_some()
             {
                 continue;
             }
-            let dimensions = fields
+            let options = fields
                 .get(slot)
                 .filter(|r| scan_1c_braced_value_range(text, r.start).as_ref() == Some(*r))
                 .and_then(|r| scan_braced_fields(text, r.start).ok())
                 .and_then(|cells| {
                     let options = cells.iter().map(|r| text[r.clone()].trim()).collect();
-                    FormFieldSchema::document_dimensions(&raw, &item.tag, options)
+                    FormFieldSchema::document_options(&raw, &item.tag, options)
                 });
-            let [width, height] = dimensions.unwrap_or_default();
-            for (property, value, stored) in [
-                ("Width", &item.width, width),
-                ("Height", &item.height, height),
-            ] {
+            for (property, value) in [("Width", &item.width), ("Height", &item.height)] {
                 let Some(value) = value else { continue };
+                let stored = options.as_ref().and_then(|options| {
+                    let spec = ibcmd_schema::form_slots::property(&item.tag, property)?;
+                    let &[FormFieldSchema::OPTIONS_BASE_SLOT, index] = spec.path()? else {
+                        return None;
+                    };
+                    options.get(index)?.parse::<u32>().ok()
+                });
                 let Some(stored) = stored else {
                     bindings.warn(item, property);
                     continue;
@@ -18257,31 +19532,67 @@ fn compare_document_sizes(
 }
 
 fn patch_form_layout_child_items(
+    target: LayoutTarget,
     layout: &mut String,
     properties: &FormXmlBodyProperties,
     plain: &str,
     command_uuids: &BTreeMap<String, String>,
     source: Option<&dyn MetadataSource>,
 ) -> Result<Option<String>> {
-    let items = &properties.child_items;
-    let commands = &properties.commands;
     let attributes = &properties.attributes;
-    if properties.child_items_present {
-        retain_form_layout_top_level_child_items(layout, items)?;
+    let commands = &properties.commands;
+    fn needs_binding(items: &[FormXmlChildItem]) -> bool {
+        items
+            .iter()
+            .any(|item| item.row_picture_data_path.is_some() || needs_binding(&item.child_items))
     }
-    let table_ids_by_name = form_layout_table_ids_by_name(layout)?;
-    let table_column_ids_by_name = form_layout_table_column_ids_by_name(layout)?;
+    let mut items = std::borrow::Cow::Borrowed(properties.child_items.as_slice());
+    // A short template needs only the literal path. If resolving the maps
+    // fails, the full record still refuses an unresolved fixed binding.
+    if target == LayoutTarget::Template
+        && needs_binding(&items)
+        && let Ok(lists) = native_dynamic_list_field_maps(None, properties, source)
+    {
+        let paths = NativeDataPaths {
+            attributes,
+            items: &properties.child_items,
+            source,
+            form: native_data_path_form(properties, &lists),
+            implicit_label_columns: BTreeSet::new(),
+            anonymous_skeleton_services: false,
+        };
+        fn bind(items: &mut [FormXmlChildItem], paths: &NativeDataPaths<'_>) {
+            for item in items {
+                if item.row_picture_data_path.is_some() {
+                    // A short template uses the literal path instead. An
+                    // unresolved binding is rejected only for a fixed slot.
+                    item.resolved_row_picture = native_row_picture_path(item, paths).ok();
+                }
+                bind(&mut item.child_items, paths);
+            }
+        }
+        bind(items.to_mut(), &paths);
+    }
+    let items: &[FormXmlChildItem] = items.as_ref();
+    if properties.child_items_present {
+        retain_form_layout_top_level_child_items(target, layout, items)?;
+    }
+    let table_ids_by_name = form_layout_table_ids_by_name(target, layout)?;
+    let table_column_ids_by_name = form_layout_table_column_ids_by_name(target, layout)?;
     let attribute_ids_by_name = form_attribute_ids_by_name(attributes);
     let item_ids_by_name = form_xml_child_item_ids_by_name(items);
-    let mut bindings =
-        stored_table::Bindings::new(plain, properties, source, &attribute_ids_by_name);
-    compare_document_sizes(layout, items, &mut bindings)?;
-    patch_form_layout_tables(layout, items, &item_ids_by_name, &mut bindings)?;
+    let mut bindings = (target == LayoutTarget::Stored)
+        .then(|| stored_table::Bindings::new(plain, properties, source, &attribute_ids_by_name));
+    if let Some(bindings) = &mut bindings {
+        compare_document_sizes(layout, items, bindings)?;
+    }
+    patch_form_layout_tables(target, layout, items, &item_ids_by_name, bindings.as_mut())?;
     for item in items {
         if item.depth != 0 {
             continue;
         }
         let patched = patch_form_layout_child_item(
+            target,
             layout,
             item,
             commands,
@@ -18306,14 +19617,15 @@ fn patch_form_layout_child_items(
             .with_context(|| format!("failed to append Form layout child item {}", item.name))?;
         }
     }
-    Ok(bindings.summary())
+    Ok(bindings.and_then(stored_table::Bindings::summary))
 }
 
 fn patch_form_layout_tables(
+    target: LayoutTarget,
     layout: &mut String,
     items: &[FormXmlChildItem],
     item_ids_by_name: &BTreeMap<String, String>,
-    bindings: &mut stored_table::Bindings<'_>,
+    mut bindings: Option<&mut stored_table::Bindings<'_>>,
 ) -> Result<()> {
     // The parser includes nested controls in this flat list as well as in
     // their parents. Visit each stored table once.
@@ -18323,11 +19635,22 @@ fn patch_form_layout_tables(
                 .user_settings_group
                 .as_ref()
                 .and_then(|name| item_ids_by_name.get(name));
+            if target == LayoutTarget::Template && group_id.is_none() {
+                continue;
+            }
             let head_requested = item.table_command_bar_location.is_some()
                 || item.scalars.contains_key(FormTableSchema::CHANGE_ROW_ORDER);
-            let found =
-                patch_form_layout_table(layout, item, group_id.map(String::as_str), bindings)
-                    .with_context(|| format!("failed to patch Table {}", item.name))?;
+            let found = patch_form_layout_table(
+                target,
+                layout,
+                item,
+                group_id.map(String::as_str),
+                bindings.as_deref_mut(),
+            )
+            .with_context(|| format!("failed to patch Table {}", item.name))?;
+            if target == LayoutTarget::Template {
+                continue;
+            }
             if !found
                 && let Some(value) = item.table_representation.as_deref()
                 && form_table_representation_code(value).is_none()
@@ -18369,38 +19692,49 @@ fn collect_form_xml_child_item_ids_by_name(
 }
 
 fn patch_form_layout_table(
+    target: LayoutTarget,
     text: &mut String,
     item: &FormXmlChildItem,
     group_id: Option<&str>,
-    bindings: &mut stored_table::Bindings<'_>,
+    mut bindings: Option<&mut stored_table::Bindings<'_>>,
 ) -> Result<bool> {
     let fields = scan_braced_fields(text, 0)?;
-    if form_layout_child_item_matches(text, &fields, item) {
+    if form_layout_child_item_matches(target, text, &fields, item) {
         let wrapper = fields
             .first()
             .map(|range| text[range.clone()].trim())
             .context("missing Table revision")?;
-        if FormTableSchema::is_short_record(wrapper, fields.len()) {
-            if item.table_command_bar_location.is_some()
-                || item.scalars.contains_key(FormTableSchema::CHANGE_ROW_ORDER)
-            {
-                anyhow::bail!("unsupported Table CommandBarLocation or ChangeRowOrder layout");
+        let short = FormTableSchema::is_short_record(wrapper, fields.len());
+        if target == LayoutTarget::Stored && !short {
+            let bindings = bindings.context("missing stored Table bindings")?;
+            let edits = stored_table::edits(item, wrapper, text, &fields, bindings, group_id)?;
+            for (range, value) in edits.into_iter().rev() {
+                text.replace_range(range, &value);
             }
-            if FormTableSchema::compact_representation_slot(wrapper, fields.len()).is_none() {
-                // Short revision 55 fragments establish only the bag aliases.
-                for (present, name) in [
-                    (item.table_representation.is_some(), "Representation"),
-                    (item.row_selection_mode.is_some(), "RowSelectionMode"),
-                    (item.enable_start_drag.is_some(), "EnableStartDrag"),
-                    (item.enable_drag.is_some(), "EnableDrag"),
-                    (item.skip_on_input.is_some(), "SkipOnInput"),
-                    (item.file_drag_mode.is_some(), "FileDragMode"),
-                ] {
-                    anyhow::ensure!(!present, "unsupported Table {name} layout");
+        } else {
+            if target == LayoutTarget::Stored {
+                if item.table_command_bar_location.is_some()
+                    || item.scalars.contains_key(FormTableSchema::CHANGE_ROW_ORDER)
+                {
+                    anyhow::bail!("unsupported Table CommandBarLocation or ChangeRowOrder layout");
+                }
+                if FormTableSchema::compact_representation_slot(wrapper, fields.len()).is_none() {
+                    // Short revision 55 fragments establish only the bag aliases.
+                    for (present, name) in [
+                        (item.table_representation.is_some(), "Representation"),
+                        (item.row_selection_mode.is_some(), "RowSelectionMode"),
+                        (item.enable_start_drag.is_some(), "EnableStartDrag"),
+                        (item.enable_drag.is_some(), "EnableDrag"),
+                        (item.skip_on_input.is_some(), "SkipOnInput"),
+                        (item.file_drag_mode.is_some(), "FileDragMode"),
+                    ] {
+                        anyhow::ensure!(!present, "unsupported Table {name} layout");
+                    }
                 }
             }
             if let Some(group_id) = group_id
                 && let Some(range) = form_layout_table_property_bag_value_range(
+                    target,
                     text,
                     &fields,
                     TableBagKey::UserSettingsGroup,
@@ -18408,11 +19742,6 @@ fn patch_form_layout_table(
                 && is_form_property_bag_number_value(&text[range.clone()])
             {
                 replace_changed_form_member(text, range, &format!(r#"{{"N",{group_id}}}"#));
-            }
-        } else {
-            let edits = stored_table::edits(item, wrapper, text, &fields, bindings, group_id)?;
-            for (range, value) in edits.into_iter().rev() {
-                text.replace_range(range, &value);
             }
         }
         return Ok(true);
@@ -18423,7 +19752,7 @@ fn patch_form_layout_table(
             continue;
         }
         let mut nested = text[range.clone()].to_string();
-        if patch_form_layout_table(&mut nested, item, group_id, bindings)? {
+        if patch_form_layout_table(target, &mut nested, item, group_id, bindings.as_deref_mut())? {
             text.replace_range(range, &nested);
             return Ok(true);
         }
@@ -18432,6 +19761,7 @@ fn patch_form_layout_table(
 }
 
 fn retain_form_layout_top_level_child_items(
+    target: LayoutTarget,
     text: &mut String,
     items: &[FormXmlChildItem],
 ) -> Result<()> {
@@ -18460,6 +19790,7 @@ fn retain_form_layout_top_level_child_items(
             .first()
             .and_then(|range| {
                 form_layout_child_item_tag(
+                    target,
                     item_text[range.clone()].trim(),
                     &item_text,
                     &item_fields,
@@ -18469,7 +19800,7 @@ fn retain_form_layout_top_level_child_items(
         let keep = !is_known_item
             || top_level_items
                 .iter()
-                .any(|item| form_layout_child_item_matches(&item_text, &item_fields, item));
+                .any(|item| form_layout_child_item_matches(target, &item_text, &item_fields, item));
         if keep {
             retained.push((uuid, item_text));
         } else {
@@ -18502,6 +19833,7 @@ fn retain_form_layout_top_level_child_items(
     reason = "takes the record's parts one by one; bundling them changes the signature and every caller"
 )]
 fn patch_form_layout_child_item(
+    target: LayoutTarget,
     text: &mut String,
     item: &FormXmlChildItem,
     commands: &[FormXmlCommand],
@@ -18512,8 +19844,9 @@ fn patch_form_layout_child_item(
     source: Option<&dyn MetadataSource>,
 ) -> Result<bool> {
     let fields = scan_braced_fields(text, 0)?;
-    if form_layout_child_item_matches(text, &fields, item) {
+    if form_layout_child_item_matches(target, text, &fields, item) {
         patch_form_layout_child_item_entry(
+            target,
             text,
             &fields,
             item,
@@ -18534,6 +19867,7 @@ fn patch_form_layout_child_item(
         }
         let mut nested = text[range.clone()].to_string();
         if patch_form_layout_child_item(
+            target,
             &mut nested,
             item,
             commands,
@@ -19025,7 +20359,8 @@ fn form_input_field_needs_extended_layout(item: &FormXmlChildItem) -> bool {
 }
 
 fn form_input_field_has_extended_options(item: &FormXmlChildItem) -> bool {
-    item.auto_max_width == Some(false)
+    item.auto_cell_height.is_some()
+        || item.auto_max_width == Some(false)
         || item.width.is_some()
         || item.height.is_some()
         || item.max_width.is_some()
@@ -19037,7 +20372,6 @@ fn form_input_field_has_extended_options(item: &FormXmlChildItem) -> bool {
         || item.multi_line.is_some()
         || item.wrap.is_some()
         || item.text_edit.is_some()
-        || item.auto_cell_height.is_some()
         || item.drop_list_button.is_some()
         || item.clear_button.is_some()
         || item.open_button.is_some()
@@ -19089,8 +20423,14 @@ fn format_form_layout_new_extended_input_field_item(
         skip_on_input
     );
     if form_input_field_has_extended_options(item) {
-        for _ in 25..39 {
-            text.push_str(",0");
+        for slot in ibcmd_form_schema::FormFieldTopLevelSlot::EXTENDED_HEADER {
+            if slot == ibcmd_form_schema::FormFieldTopLevelSlot::AutoCellHeight.index(0)
+                && item.auto_cell_height == Some(true)
+            {
+                text.push_str(",1");
+            } else {
+                text.push_str(",0");
+            }
         }
         text.push(',');
         text.push_str(&format_form_layout_new_input_field_extended_options(item));
@@ -19154,10 +20494,6 @@ fn format_form_layout_new_input_field_extended_options(item: &FormXmlChildItem) 
     if let Some(quick_choice) = item.quick_choice {
         fields[InputFieldSlot::QuickChoice.index()] =
             if quick_choice { "1" } else { "0" }.to_string();
-    }
-    if let Some(auto_cell_height) = item.auto_cell_height {
-        fields[InputFieldSlot::AutoCellHeight.index()] =
-            if auto_cell_height { "1" } else { "0" }.to_string();
     }
     if let Some(mark_required_complete) = item.mark_required_complete {
         fields[InputFieldSlot::AutoMarkIncomplete.index()] =
@@ -20018,6 +21354,7 @@ fn format_form_new_button_command_reference(
 }
 
 fn form_layout_child_item_matches(
+    target: LayoutTarget,
     text: &str,
     fields: &[Range<usize>],
     item: &FormXmlChildItem,
@@ -20025,11 +21362,12 @@ fn form_layout_child_item_matches(
     let Some(wrapper) = fields.first().map(|range| text[range.clone()].trim()) else {
         return false;
     };
-    form_layout_child_item_tag(wrapper, text, fields) == Some(item.tag.as_str())
-        && form_layout_child_item_identity_matches(text, fields, wrapper, item)
+    form_layout_child_item_tag(target, wrapper, text, fields) == Some(item.tag.as_str())
+        && form_layout_child_item_identity_matches(target, text, fields, wrapper, item)
 }
 
 fn form_layout_child_item_identity_matches(
+    target: LayoutTarget,
     text: &str,
     fields: &[Range<usize>],
     wrapper: &str,
@@ -20043,7 +21381,7 @@ fn form_layout_child_item_identity_matches(
                 .first()
                 .map(|range| text[range.clone()].trim().to_string())
         });
-    let existing_name = form_layout_child_item_name(text, wrapper, fields);
+    let existing_name = form_layout_child_item_name(target, text, wrapper, fields);
     existing_id.as_deref() == Some(item.id.as_str())
         || existing_name.as_deref() == Some(item.name.as_str())
 }
@@ -20222,6 +21560,9 @@ fn form_layout_field_fixing_in_table_range(
     item_tag: &str,
 ) -> Option<Range<usize>> {
     let schema = form_layout_field_schema(text, fields, item_tag)?;
+    if item_tag == ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG {
+        return None;
+    }
     let range = fields.get(schema.fixing_in_table_slot()?)?.clone();
     matches!(text[range.clone()].trim(), "0" | "1" | "2").then_some(range)
 }
@@ -20286,6 +21627,245 @@ fn parse_form_layout_conditional_user_visible_common(value: &str) -> Option<bool
     }
 }
 
+fn patch_table_measured_properties(
+    text: &str,
+    fields: &[Range<usize>],
+    item: &FormXmlChildItem,
+    replacements: &mut Vec<(Range<usize>, String)>,
+) -> Result<bool> {
+    use ibcmd_form_schema::FormTableTemplateProperty as Template;
+    let raw = fields
+        .iter()
+        .map(|r| text[r.clone()].trim())
+        .collect::<Vec<_>>();
+    if form_layout_table_raw_slot(
+        LayoutTarget::Template,
+        text,
+        fields,
+        |schema, normalized| {
+            schema.patch_bag_bounds(normalized)?;
+            Some(schema.default_item_slot())
+        },
+    )
+    .is_none()
+    {
+        use ibcmd_form_schema::FormTableTemplate73;
+        let layout = raw.first().copied().unwrap_or("missing");
+        let unsupported = |name: &str| {
+            anyhow!(
+                "cannot patch Table.{name} on {} in layout {layout} ({} members)",
+                item.name,
+                raw.len()
+            )
+        };
+        let template = FormTableTemplate73::recognize(&raw);
+        if template.is_none() && !Template::matches_layout(&raw) {
+            return Err(unsupported(
+                item.scalars.keys().next().map_or("record", String::as_str),
+            ));
+        }
+        for name in [
+            "RefreshRequest",
+            "MinWidth",
+            "OnMainServerUnavalableBehavior",
+        ] {
+            if let Some(value) = item.scalars.get(name)
+                && !ibcmd_schema::form_slots::absent_table_default(layout, true, name, value)
+            {
+                return Err(unsupported(name));
+            }
+        }
+        if let Some(kind) = template {
+            for (name, value) in &item.scalars {
+                if !kind.supports(name, value)
+                    || ibcmd_schema::form_slots::property(&item.tag, name)
+                        .is_some_and(|spec| spec.bag_key.is_some())
+                {
+                    return Err(unsupported(name));
+                }
+            }
+            return Ok(false);
+        }
+        for (property, value) in [
+            (
+                Template::UseAlternationRowColor,
+                item.use_alternation_row_color,
+            ),
+            (Template::DefaultItem, item.default_item),
+            (Template::RestoreCurrentRow, item.restore_current_row),
+        ] {
+            if let Some(value) = value {
+                let slot = property
+                    .slot(&raw)
+                    .filter(|&slot| is_complete_stored_form_property_bag_bool(raw[slot]))
+                    .ok_or_else(|| unsupported(property.xml_name()))?;
+                replacements.push((
+                    fields[slot].clone(),
+                    format!(r#"{{"B",{}}}"#, u8::from(value)),
+                ));
+            }
+        }
+        if let Some(path) = &item.row_picture_data_path {
+            let slot = Template::RowPictureDataPath
+                .slot(&raw)
+                .filter(|&slot| is_form_property_bag_string_value(raw[slot]))
+                .ok_or_else(|| unsupported(Template::RowPictureDataPath.xml_name()))?;
+            replacements.push((
+                fields[slot].clone(),
+                format!(r#"{{"S",{}}}"#, format_1c_string(path)),
+            ));
+        }
+        return Ok(false);
+    }
+    measured_slots::patch_table_scalars(text, fields, item, replacements)?;
+    use ibcmd_form_schema::FormTableXmlProperty as P;
+    for (property, code) in [
+        (
+            P::CurrentRowUse,
+            item.table_current_row_use
+                .map(FormTableCurrentRowUse::raw_code),
+        ),
+        (
+            P::HorizontalScrollBar,
+            item.table_horizontal_scroll_bar
+                .map(FormTableHorizontalScrollBar::raw_code),
+        ),
+        (
+            P::MultipleChoice,
+            item.table_multiple_choice
+                .map(|v| if v { "1" } else { "0" }),
+        ),
+        (
+            P::SearchOnInput,
+            item.table_search_on_input
+                .map(FormTableSearchOnInput::raw_code),
+        ),
+        (
+            P::InitialListView,
+            item.table_initial_list_view
+                .map(FormTableInitialListView::raw_code),
+        ),
+        (
+            P::InitialTreeView,
+            item.initial_tree_view
+                .as_deref()
+                .and_then(form_table_initial_tree_view_code),
+        ),
+        (
+            P::FileDragMode,
+            item.file_drag_mode
+                .as_deref()
+                .and_then(|v| FormTableSchema.file_drag_mode_raw_code(v)),
+        ),
+    ] {
+        if let Some(code) = code {
+            let index = form_layout_table_raw_slot(
+                LayoutTarget::Template,
+                text,
+                fields,
+                |schema, normalized| schema.overlay_slot(normalized, property),
+            )
+            .with_context(|| format!("cannot patch Table.{property:?} on {}", item.name))?;
+            replacements.push((fields[index].clone(), code.to_owned()));
+        }
+    }
+    // Both flags precede the counted bag. Its keys 9 and 11 are
+    // RestoreCurrentRow and ShowRoot, even when both are booleans.
+    if let Some(value) = item.default_item
+        && let Some(index) =
+            form_layout_table_raw_slot(LayoutTarget::Template, text, fields, |schema, _| {
+                Some(schema.default_item_slot())
+            })
+    {
+        replacements.push((fields[index].clone(), u8::from(value).to_string()));
+    }
+    if let Some(value) = item.use_alternation_row_color
+        && let Some(index) =
+            form_layout_table_raw_slot(LayoutTarget::Template, text, fields, |schema, _| {
+                Some(schema.use_alternation_row_color_slot())
+            })
+    {
+        replacements.push((fields[index].clone(), u8::from(value).to_string()));
+    }
+    if let Some(value) = item.restore_current_row {
+        let key = TableBagKey::RestoreCurrentRow;
+        let entry = format!(r#"{{"B",{}}}"#, u8::from(value));
+        let invalid = || {
+            anyhow!(
+                "invalid Table.RestoreCurrentRow on {} in layout {}",
+                item.name,
+                raw[0]
+            )
+        };
+        if let Some(slot) = form_layout_table_raw_slot(
+            LayoutTarget::Template,
+            text,
+            fields,
+            |schema, normalized| {
+                schema.patch_bag_bounds(normalized)?;
+                schema.counted_property_bag_value_slot(normalized, key)
+            },
+        ) {
+            if !is_complete_stored_form_property_bag_bool(raw[slot]) {
+                return Err(invalid());
+            }
+            replacements.push((fields[slot].clone(), entry));
+        } else {
+            let slot = form_layout_table_raw_slot(
+                LayoutTarget::Template,
+                text,
+                fields,
+                |schema, normalized| schema.missing_property_insertion_slot(normalized, key),
+            )
+            .ok_or_else(invalid)?;
+            let count =
+                form_layout_table_raw_slot(LayoutTarget::Template, text, fields, |schema, _| {
+                    Some(schema.counted_property_bag_pair_count_slot())
+                })
+                .ok_or_else(invalid)?;
+            let new_count = raw[count]
+                .parse::<usize>()?
+                .checked_add(1)
+                .ok_or_else(invalid)?;
+            let pos = fields[slot].start;
+            replacements.push((fields[count].clone(), new_count.to_string()));
+            replacements.push((pos..pos, format!("{},{entry},", key.key())));
+        }
+    }
+    if let Some(path) = &item.row_picture_data_path
+        && let Some(slot) =
+            form_layout_table_raw_slot(LayoutTarget::Template, text, fields, |schema, _| {
+                Some(schema.row_picture_data_path_slot())
+            })
+    {
+        let string_slot = form_layout_table_raw_slot(
+            LayoutTarget::Template,
+            text,
+            fields,
+            |schema, normalized| {
+                schema.counted_property_bag_value_slot(normalized, TableBagKey::PicturePathString)
+            },
+        );
+        if FormTableSchema::empty_picture_binding(raw[slot])
+            && let Some(entry) = string_slot
+            && is_form_property_bag_string_value(raw[entry])
+            && FormTableSchema::populated_picture_string(&compact_1c_value(raw[entry]))
+        {
+            replacements.push((
+                fields[entry].clone(),
+                format!(r#"{{"S",{}}}"#, format_1c_string(path)),
+            ));
+        } else {
+            let binding = item
+                .resolved_row_picture
+                .as_ref()
+                .ok_or_else(|| anyhow!("unresolved Table.RowPictureDataPath {path}"))?;
+            replacements.push((fields[slot].clone(), binding.clone()));
+        }
+    }
+    Ok(true)
+}
+
 fn normalize_table_fields(
     mut raw_fields: Vec<&str>,
 ) -> Option<(Vec<&str>, Option<FormConditionalTableSchema>)> {
@@ -20311,30 +21891,41 @@ fn normalize_table_fields(
 }
 
 fn form_layout_table_raw_slot(
+    target: LayoutTarget,
     text: &str,
     fields: &[Range<usize>],
     resolve_slot: impl FnOnce(FormTableSchema, &[&str]) -> Option<usize>,
 ) -> Option<usize> {
-    let layout = stored_table::layout(text, fields)?;
-    let normalized_slot = resolve_slot(FormTableSchema, &layout.values)?;
-    let raw_slot = layout
-        .prefix
+    let (values, prefix) = match target {
+        LayoutTarget::Stored => {
+            let layout = stored_table::layout(text, fields)?;
+            (layout.values, layout.prefix)
+        }
+        LayoutTarget::Template => {
+            let mut raw = fields.iter().map(|r| text[r.clone()].trim()).collect();
+            FormTableSchema::normalize_patch_revision(&mut raw);
+            normalize_table_fields(raw)?
+        }
+    };
+    let normalized_slot = resolve_slot(FormTableSchema, &values)?;
+    let raw_slot = prefix
         .map(|conditional| conditional.raw_slot_for_normalized(normalized_slot))
         .unwrap_or(normalized_slot);
     (raw_slot < fields.len()).then_some(raw_slot)
 }
 
 fn form_layout_child_item_tooltip_representation_range(
+    target: LayoutTarget,
     text: &str,
     fields: &[Range<usize>],
     item_tag: &str,
 ) -> Option<Range<usize>> {
     let wrapper = fields.first().map(|range| text[range.clone()].trim())?;
     let slot = if item_tag == "Table" {
-        if wrapper != FormTableSchema::REVISION {
+        if target == LayoutTarget::Stored && wrapper != FormTableSchema::REVISION {
             return None;
         }
-        form_layout_table_raw_slot(text, fields, |schema, normalized_fields| {
+        form_layout_table_raw_slot(target, text, fields, |schema, normalized_fields| {
             schema.tooltip_representation_slot(normalized_fields)
         })?
     } else {
@@ -20397,6 +21988,7 @@ fn form_layout_picture_decoration_hyperlink_range(
     reason = "takes the record's parts one by one; bundling them changes the signature and every caller"
 )]
 fn patch_form_layout_child_item_entry(
+    target: LayoutTarget,
     text: &mut String,
     fields: &[Range<usize>],
     item: &FormXmlChildItem,
@@ -20410,23 +22002,34 @@ fn patch_form_layout_child_item_entry(
     let Some(wrapper) = fields.first().map(|range| text[range.clone()].trim()) else {
         return Ok(());
     };
+    // Retain original byte ranges while addressing the common header.
+    // Child traversal rescans the stored text.
+    let normalized = if target == LayoutTarget::Template {
+        form_layout_header_skip(text, fields).map(|prefix| {
+            let mut normalized = fields.to_vec();
+            normalized.remove(prefix);
+            normalized
+        })
+    } else {
+        None
+    };
+    let fields = normalized.as_deref().unwrap_or(fields);
     let mut replacements = Vec::<(Range<usize>, String)>::new();
-    if item.tag == FormTableSchema::XML_TAG
-        && FormTableSchema::is_revision_54(wrapper, fields.len())
-    {
+    let stored_table = target == LayoutTarget::Stored && item.tag == FormTableSchema::XML_TAG;
+    if stored_table && FormTableSchema::is_revision_54(wrapper, fields.len()) {
         // Its normalized slots were compared in patch_form_layout_table.
         return Ok(());
     }
     let short_table = FormTableSchema::is_short_record(wrapper, fields.len());
-    let full_table = wrapper == FormTableSchema::REVISION && !short_table;
-    if let Some(name_range) = form_layout_child_item_name_range(text, wrapper, fields)
+    let stored_full = stored_table && FormTableSchema::has_full_record_size(wrapper, fields.len());
+    if let Some(name_range) = form_layout_child_item_name_range(target, text, wrapper, fields)
         && parse_1c_quoted_string(&text[name_range.clone()]).is_ok()
     {
         replacements.push((name_range, format_1c_string(&item.name)));
     }
-    if !full_table
+    if !stored_full
         && !item.title.is_empty()
-        && let Some(title_range) = form_layout_child_item_title_range(text, wrapper, fields)
+        && let Some(title_range) = form_layout_child_item_title_range(target, text, wrapper, fields)
         && let Some(replacement) =
             form_localized_replacement(&text[title_range.clone()], &item.title)
     {
@@ -20440,8 +22043,12 @@ fn patch_form_layout_child_item_entry(
         replacements.push((tooltip_range, replacement));
     }
     if let Some(representation) = item.tooltip_representation
-        && let Some(range) =
-            form_layout_child_item_tooltip_representation_range(text, fields, item.tag.as_str())
+        && let Some(range) = form_layout_child_item_tooltip_representation_range(
+            target,
+            text,
+            fields,
+            item.tag.as_str(),
+        )
     {
         replacements.push((range, representation.raw_code().to_string()));
     }
@@ -20462,7 +22069,8 @@ fn patch_form_layout_child_item_entry(
     {
         replacements.push((range, group_vertical_align.raw_code().to_string()));
     }
-    if item.tag != "ColumnGroup"
+    if target == LayoutTarget::Stored
+        && item.tag != FormColumnGroupSchema::XML_TAG
         && let Some(fixing_in_table) = item.fixing_in_table
     {
         let range = form_layout_field_fixing_in_table_range(text, fields, item.tag.as_str())
@@ -20499,12 +22107,16 @@ fn patch_form_layout_child_item_entry(
     {
         replacements.push((style_range, style.raw_code().to_string()));
     }
-    if let Some(cell_hyperlink) = item.cell_hyperlink
+    if (target == LayoutTarget::Template
+        || item.tag != ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG)
+        && let Some(cell_hyperlink) = item.cell_hyperlink
         && let Some(range) = form_layout_field_cell_hyperlink_range(text, fields, item.tag.as_str())
     {
         replacements.push((range, if cell_hyperlink { "1" } else { "0" }.to_string()));
     }
-    if let Some(show_in_footer) = item.show_in_footer
+    if (target == LayoutTarget::Template
+        || item.tag != ibcmd_form_schema::FormPeriodFieldSchema::XML_TAG)
+        && let Some(show_in_footer) = item.show_in_footer
         && let Some(range) = form_layout_field_show_in_footer_range(text, fields, item.tag.as_str())
     {
         replacements.push((range, if show_in_footer { "1" } else { "0" }.to_string()));
@@ -20516,7 +22128,8 @@ fn patch_form_layout_child_item_entry(
         replacements.push((range, if hyperlink { "1" } else { "0" }.to_string()));
     }
     if let Some(extended_tooltip) = &item.extended_tooltip
-        && let Some(tooltip_range) = form_layout_child_item_extended_tooltip_range(text, fields)?
+        && let Some(tooltip_range) =
+            form_layout_child_item_extended_tooltip_range(target, text, fields)?
         && let Some(tooltip) = patch_form_layout_child_item_extended_tooltip(
             &text[tooltip_range.clone()],
             extended_tooltip,
@@ -20576,29 +22189,44 @@ fn patch_form_layout_child_item_entry(
             replacements.push((range.clone(), code.to_owned()));
         }
     }
-    if item.tag == FormTableSchema::XML_TAG && short_table {
-        if let Some(data_path) = &item.data_path
-            && let Some(data_path_range) = fields.get(11)
-            && text[data_path_range.clone()].trim_start().starts_with('{')
-            && let Some(data_path_ref) = form_attribute_data_path_replacement(
-                &text[data_path_range.clone()],
-                data_path,
-                attribute_ids_by_name,
-            )
-            && !one_c_values_equal_ignoring_ws(&text[data_path_range.clone()], &data_path_ref)
-        {
-            replacements.push((data_path_range.clone(), data_path_ref));
-        }
-        if let Some(height) = &item.height_in_table_rows
-            && let Some(height_range) = fields.get(21)
-        {
-            replacements.push((height_range.clone(), height.to_string()));
-        }
-    }
     if item.tag == FormTableSchema::XML_TAG {
+        let full_template = target == LayoutTarget::Template
+            && patch_table_measured_properties(text, fields, item, &mut replacements)?;
+        if target == LayoutTarget::Template || short_table {
+            let binding = if target == LayoutTarget::Template {
+                form_layout_table_raw_slot(target, text, fields, |schema, _| {
+                    Some(schema.data_path_slot())
+                })
+                .unwrap_or_else(|| FormTableSchema.data_path_slot())
+            } else {
+                FormTableSchema.data_path_slot()
+            };
+            if let Some(data_path) = &item.data_path
+                && let Some(data_path_range) = fields.get(binding)
+                && text[data_path_range.clone()].trim_start().starts_with('{')
+                && let Some(data_path_ref) = form_attribute_data_path_replacement(
+                    &text[data_path_range.clone()],
+                    data_path,
+                    attribute_ids_by_name,
+                )
+                && !one_c_values_equal_ignoring_ws(&text[data_path_range.clone()], &data_path_ref)
+            {
+                replacements.push((data_path_range.clone(), data_path_ref));
+            }
+            if !full_template
+                && let Some(height) = &item.height_in_table_rows
+                && let Some(height_range) = fields.get(21)
+            {
+                replacements.push((height_range.clone(), height.to_string()));
+            }
+        }
         if let Some(auto_refresh) = item.auto_refresh
-            && let Some(auto_refresh_range) =
-                form_layout_table_property_bag_value_range(text, fields, TableBagKey::AutoRefresh)
+            && let Some(auto_refresh_range) = form_layout_table_property_bag_value_range(
+                target,
+                text,
+                fields,
+                TableBagKey::AutoRefresh,
+            )
             && is_form_property_bag_bool_value(&text[auto_refresh_range.clone()])
         {
             replacements.push((
@@ -20613,6 +22241,7 @@ fn patch_form_layout_child_item_entry(
         }
         if let Some(auto_refresh_period) = &item.auto_refresh_period
             && let Some(period_range) = form_layout_table_property_bag_value_range(
+                target,
                 text,
                 fields,
                 TableBagKey::AutoRefreshPeriod,
@@ -20625,50 +22254,38 @@ fn patch_form_layout_child_item_entry(
             ));
         }
         if let Some(period) = &item.period
-            && let Some(period_range) =
-                form_layout_table_property_bag_value_range(text, fields, TableBagKey::Period)
+            && let Some(period_range) = form_layout_table_property_bag_value_range(
+                target,
+                text,
+                fields,
+                TableBagKey::Period,
+            )
             && is_form_table_period_value(&text[period_range.clone()])
             && let Some(replacement) = format_form_table_period_value(period)
         {
             replacements.push((period_range.clone(), replacement));
         }
-        if short_table
-            && let Some(use_alternation_row_color) = item.use_alternation_row_color
-            && let Some(alternation_range) = form_layout_table_property_bag_value_range(
-                text,
-                fields,
-                TableBagKey::UseAlternationRowColor,
-            )
-            && is_form_property_bag_bool_value(&text[alternation_range.clone()])
-        {
-            replacements.push((
-                alternation_range.clone(),
-                if use_alternation_row_color {
-                    r#"{"B",1}"#
-                } else {
-                    r#"{"B",0}"#
+        if stored_table && short_table {
+            use ibcmd_form_schema::FormTableTemplateProperty as Short;
+            for (key, value) in [
+                (
+                    Short::UseAlternationRowColor,
+                    item.use_alternation_row_color,
+                ),
+                (Short::DefaultItem, item.default_item),
+                (Short::RestoreCurrentRow, item.restore_current_row),
+            ] {
+                if let Some(value) = value
+                    && let Some(range) = stored_table_value_range(text, fields, key.key())
+                    && is_complete_stored_form_property_bag_bool(&text[range.clone()])
+                {
+                    replacements.push((range, format!(r#"{{"B",{}}}"#, u8::from(value))));
                 }
-                .to_string(),
-            ));
-        }
-        if short_table
-            && let Some(default_item) = item.default_item
-            && let Some(default_item_range) =
-                form_layout_table_property_bag_value_range(text, fields, TableBagKey::DefaultItem)
-            && is_form_property_bag_bool_value(&text[default_item_range.clone()])
-        {
-            replacements.push((
-                default_item_range.clone(),
-                if default_item {
-                    r#"{"B",1}"#
-                } else {
-                    r#"{"B",0}"#
-                }
-                .to_string(),
-            ));
+            }
         }
         if let Some(choice) = item.choice_folders_and_items {
             let range = form_layout_table_property_bag_value_range(
+                target,
                 text,
                 fields,
                 TableBagKey::ChoiceFoldersAndItems,
@@ -20686,44 +22303,31 @@ fn patch_form_layout_child_item_entry(
             } else {
                 // Missing full-record keys were compared with the bound list.
                 anyhow::ensure!(
-                    !short_table && range.is_none(),
+                    stored_table && !short_table && range.is_none(),
                     "cannot patch Form Table {} ChoiceFoldersAndItems without an existing strict property-bag value",
                     item.name
                 );
             }
         }
-        if short_table
-            && let Some(restore_current_row) = item.restore_current_row
-            && let Some(restore_range) = form_layout_table_property_bag_value_range(
+        if item.row_filter_nil == Some(true)
+            && let Some(row_filter_range) = form_layout_table_property_bag_value_range(
+                target,
                 text,
                 fields,
-                TableBagKey::RestoreCurrentRow,
+                TableBagKey::RowFilter,
             )
-            && is_form_property_bag_bool_value(&text[restore_range.clone()])
-        {
-            replacements.push((
-                restore_range.clone(),
-                if restore_current_row {
-                    r#"{"B",1}"#
-                } else {
-                    r#"{"B",0}"#
-                }
-                .to_string(),
-            ));
-        }
-        if item.row_filter_nil == Some(true)
-            && let Some(row_filter_range) =
-                form_layout_table_property_bag_value_range(text, fields, TableBagKey::RowFilter)
             && is_form_property_bag_undefined_value(&text[row_filter_range.clone()])
         {
             replacements.push((row_filter_range.clone(), r#"{"U"}"#.to_string()));
         }
-        if short_table
+        if stored_table
+            && short_table
             && let Some(row_picture_data_path) = &item.row_picture_data_path
             && let Some(row_picture_range) = form_layout_table_property_bag_value_range(
+                target,
                 text,
                 fields,
-                TableBagKey::RowPictureDataPath,
+                TableBagKey::PicturePathString,
             )
             && is_form_property_bag_string_value(&text[row_picture_range.clone()])
         {
@@ -20734,6 +22338,7 @@ fn patch_form_layout_child_item_entry(
         }
         if let Some(update_on_data_change) = item.update_on_data_change
             && let Some(update_range) = form_layout_table_property_bag_value_range(
+                target,
                 text,
                 fields,
                 TableBagKey::UpdateOnDataChange,
@@ -20749,8 +22354,10 @@ fn patch_form_layout_child_item_entry(
                 ),
             ));
         }
-        if let Some(allow_getting_current_row_url) = item.allow_getting_current_row_url
+        if target == LayoutTarget::Stored
+            && let Some(allow_getting_current_row_url) = item.allow_getting_current_row_url
             && let Some(url_range) = form_layout_table_property_bag_value_range(
+                target,
                 text,
                 fields,
                 TableBagKey::AllowGettingCurrentRowUrl,
@@ -20768,12 +22375,18 @@ fn patch_form_layout_child_item_entry(
             ));
         }
     }
-    if item.tag == "Button"
-        && let Some(item_type) = &item.item_type
-    {
+    use ibcmd_form_schema::FormButtonCommonSchema as Button;
+    let filled_button = target == LayoutTarget::Template
+        && measured_slots::patch_button_scalars(wrapper, fields, item, &mut replacements)?;
+    let range_button = !filled_button && Button::is_item_tag(&item.tag);
+    // Keep the single-code writes of stored buttons. Only a measured
+    // prefixed button shifts these positions by one member.
+    let offset = ibcmd_schema::form_slots::long_button_offset(&item.tag, wrapper, fields.len())
+        .unwrap_or_default();
+    if range_button && let Some(item_type) = &item.item_type {
         if form_layout_button_is_extended(fields) {
             if let Some(type_code) = form_extended_button_type_code(item_type)
-                && let Some(type_range) = fields.get(4)
+                && let Some(type_range) = fields.get(Button::COARSE_TYPE_SLOT + offset)
             {
                 replacements.push((type_range.clone(), type_code.to_string()));
             }
@@ -20783,73 +22396,71 @@ fn patch_form_layout_child_item_entry(
             replacements.push((type_range.clone(), type_code.to_string()));
         }
     }
-    if item.tag == "Button"
+    if range_button
         && let Some(representation) = item.button_representation
-        && let Some(representation_range) = fields.get(10)
+        && let Some(representation_range) = fields.get(Button::REPRESENTATION_SLOT + offset)
     {
         replacements.push((
             representation_range.clone(),
             form_button_representation_code(representation).to_string(),
         ));
     }
-    if item.tag == "Button"
+    if range_button
         && let Some(default_button) = item.default_button
-        && let Some(default_range) = fields.get(11)
+        && let Some(default_range) = fields.get(Button::DEFAULT_BUTTON_SLOT + offset)
     {
         replacements.push((
             default_range.clone(),
             if default_button { "1" } else { "0" }.to_string(),
         ));
     }
-    if matches!(item.tag.as_str(), "InputField" | "TextDocumentField")
+    if target == LayoutTarget::Stored
+        && FormFieldSchema::supports_patch_read_only(&item.tag)
         && let Some(read_only) = item.read_only
         && form_layout_input_field_is_extended(fields)
-        && let Some(read_only_range) = fields.get(14)
+        && let Some(read_only_range) = fields.get(FormFieldSchema::PATCH_READ_ONLY_SLOT)
     {
         replacements.push((
             read_only_range.clone(),
             if read_only { "1" } else { "0" }.to_string(),
         ));
     }
-    if item.tag == "InputField"
+    if target == LayoutTarget::Stored
+        && FormFieldSchema::is_input_field(&item.tag)
         && let Some(skip_on_input) = item.skip_on_input
         && form_layout_input_field_is_extended(fields)
-        && let Some(skip_on_input_range) = fields.get(15)
+        && let Some(skip_on_input_range) = fields.get(FormFieldSchema::PATCH_SKIP_ON_INPUT_SLOT)
     {
         replacements.push((
             skip_on_input_range.clone(),
             if skip_on_input { "1" } else { "0" }.to_string(),
         ));
     }
-    if item.tag == "Button"
-        && let Some(skip_on_input) = item.skip_on_input
-        && form_layout_button_is_extended(fields)
-        && let Some(skip_on_input_range) = fields.get(29)
-    {
-        replacements.push((
-            skip_on_input_range.clone(),
-            if skip_on_input { "1" } else { "0" }.to_string(),
-        ));
-    }
-    if item.tag == "Button"
-        && let Some(location) = item.location_in_command_bar
-        && form_layout_button_is_extended(fields)
-        && let Some(location_range) = fields.get(49)
-    {
-        replacements.push((
-            location_range.clone(),
-            form_button_location_in_command_bar_code(location).to_string(),
-        ));
-    }
-    if item.tag == "Button"
-        && let Some(show_title) = item.show_title
-        && form_layout_button_is_extended(fields)
-        && let Some(show_title_range) = fields.get(7)
-    {
-        replacements.push((
-            show_title_range.clone(),
-            if show_title { "1" } else { "0" }.to_string(),
-        ));
+    if range_button && form_layout_button_is_extended(fields) {
+        if let Some(skip_on_input) = item.skip_on_input
+            && let Some(skip_on_input_range) = fields.get(Button::SKIP_ON_INPUT_SLOT + offset)
+        {
+            replacements.push((
+                skip_on_input_range.clone(),
+                if skip_on_input { "1" } else { "0" }.to_string(),
+            ));
+        }
+        if let Some(location) = item.location_in_command_bar
+            && let Some(location_range) = fields.get(Button::FINE_LOCATION_SLOT + offset)
+        {
+            replacements.push((
+                location_range.clone(),
+                form_button_location_in_command_bar_code(location).to_string(),
+            ));
+        }
+        if let Some(show_title) = item.show_title
+            && let Some(show_title_range) = fields.get(7)
+        {
+            replacements.push((
+                show_title_range.clone(),
+                if show_title { "1" } else { "0" }.to_string(),
+            ));
+        }
     }
     if item.tag == "InputField"
         && let Some(title_location) = item.title_location
@@ -20869,10 +22480,11 @@ fn patch_form_layout_child_item_entry(
             form_input_field_title_location_code(title_location).to_string(),
         ));
     }
-    if item.tag == "InputField"
+    if target == LayoutTarget::Stored
+        && FormFieldSchema::is_input_field(&item.tag)
         && form_layout_input_field_is_extended(fields)
         && let Some(edit_mode) = form_input_field_edit_mode_code(item)
-        && let Some(edit_mode_range) = fields.get(26)
+        && let Some(edit_mode_range) = fields.get(FormFieldSchema::PATCH_EDIT_MODE_SLOT)
     {
         replacements.push((edit_mode_range.clone(), edit_mode.to_string()));
     }
@@ -20880,7 +22492,8 @@ fn patch_form_layout_child_item_entry(
         && form_layout_input_field_is_extended(fields)
         && let Some(auto_cell_height) = item.auto_cell_height
     {
-        let index = 28 + form_layout_input_field_top_level_offset(text, fields);
+        let index = ibcmd_form_schema::FormFieldTopLevelSlot::AutoCellHeight
+            .index(form_layout_input_field_top_level_offset(text, fields));
         if let Some(auto_cell_height_range) = fields.get(index) {
             replacements.push((
                 auto_cell_height_range.clone(),
@@ -20896,6 +22509,15 @@ fn patch_form_layout_child_item_entry(
     {
         let index = 20 + form_layout_input_field_top_level_offset(text, fields);
         if let Some(show_in_header_range) = fields.get(index) {
+            if target == LayoutTarget::Template {
+                anyhow::ensure!(
+                    ibcmd_1c_text::parse_1c_bool_flag(text[show_in_header_range.clone()].trim())
+                        .is_some(),
+                    "cannot patch {}.ShowInHeader on {} in layout {wrapper}",
+                    item.tag,
+                    item.name
+                );
+            }
             replacements.push((
                 show_in_header_range.clone(),
                 if show_in_header { "1" } else { "0" }.to_string(),
@@ -20937,18 +22559,26 @@ fn patch_form_layout_child_item_entry(
     {
         replacements.push((height_range.clone(), height.to_string()));
     }
-    if (item.width.is_some() || item.height.is_some())
-        && FormFieldSchema::has_document_dimensions(&item.tag)
+    if item.tag == FormFieldSchema::TEXT_DOCUMENT_XML_TAG
+        && (item.width.is_some() || item.height.is_some())
     {
-        let raw = fields
-            .iter()
-            .map(|r| text[r.clone()].trim())
-            .collect::<Vec<_>>();
-        for (name, size) in [("Width", &item.width), ("Height", &item.height)] {
-            if let Some(size) = size
-                && let Some(slot) = FormFieldSchema::compact_document_size(&raw, name)
-            {
-                replacements.push((fields[slot].clone(), size.clone()));
+        let slots = match target {
+            LayoutTarget::Template => Some(FormFieldSchema::TEXT_DOCUMENT_TEMPLATE_SIZE_SLOTS),
+            LayoutTarget::Stored => {
+                let raw = fields
+                    .iter()
+                    .map(|r| text[r.clone()].trim())
+                    .collect::<Vec<_>>();
+                FormFieldSchema::compact_document_size_slots(&raw)
+            }
+        };
+        if let Some(slots) = slots {
+            for (slot, size) in slots.into_iter().zip([&item.width, &item.height]) {
+                if let Some(size) = size
+                    && let Some(range) = fields.get(slot)
+                {
+                    replacements.push((range.clone(), size.clone()));
+                }
             }
         }
     }
@@ -21150,6 +22780,7 @@ fn patch_form_layout_child_item_entry(
     patch_form_layout_events(text, &item.events, false, &item.tag, "")
         .with_context(|| format!("failed to patch Form layout events for {}", item.name))?;
     patch_form_layout_direct_child_items(
+        target,
         text,
         item,
         commands,
@@ -21166,6 +22797,7 @@ fn patch_form_layout_child_item_entry(
         )
     })?;
     patch_form_layout_single_child_items(
+        target,
         text,
         item,
         commands,
@@ -21715,26 +23347,35 @@ struct FormLayoutDirectChildItemsSpan {
 }
 
 fn form_layout_direct_child_items_span(
+    target: LayoutTarget,
     text: &str,
     fields: &[Range<usize>],
 ) -> Option<FormLayoutDirectChildItemsSpan> {
     let wrapper = fields.first().map(|range| text[range.clone()].trim())?;
-    let item_type = fields.get(5).map(|range| text[range.clone()].trim());
-    let (count_index, first_uuid_index) = if (wrapper == "22"
-        && form_layout_usual_group_extended_options_range(text, fields).is_some())
-        || (wrapper == "22"
-            && item_type == Some("9")
-            && form_layout_direct_child_items_span_at(text, fields, 21, 22).is_some())
-        || (wrapper == "22"
-            && matches!(item_type, Some("3" | "4"))
-            && form_layout_direct_child_items_span_at(text, fields, 21, 22).is_some())
-    {
-        (21, 22)
-    } else if matches!(wrapper, "22" | "73") {
-        (10, 11)
-    } else {
-        return None;
+    let extended = match target {
+        LayoutTarget::Stored => {
+            let kind = fields
+                .get(ibcmd_form_schema::FormConditionalGroupSchema::DISCRIMINATOR_SLOT)
+                .map(|range| text[range.clone()].trim());
+            ibcmd_form_schema::stored_group_child_pairs(
+                wrapper,
+                kind,
+                || form_layout_usual_group_extended_options_range(text, fields).is_some(),
+                |count, first| {
+                    form_layout_direct_child_items_span_at(text, fields, count, first).is_some()
+                },
+            )
+        }
+        LayoutTarget::Template => {
+            let raw: Vec<_> = fields
+                .iter()
+                .map(|range| text[range.clone()].trim())
+                .collect();
+            ibcmd_form_schema::group_child_pairs(wrapper, &raw)
+        }
     };
+    let (count_index, first_uuid_index) =
+        extended.or_else(|| ibcmd_form_schema::short_child_pairs(wrapper))?;
     form_layout_direct_child_items_span_at(text, fields, count_index, first_uuid_index)
 }
 
@@ -21746,7 +23387,7 @@ fn form_layout_direct_child_items_span_at(
 ) -> Option<FormLayoutDirectChildItemsSpan> {
     let count_range = fields.get(count_index)?.clone();
     let count = text[count_range.clone()].trim().parse::<usize>().ok()?;
-    if fields.len() < first_uuid_index + count * 2 {
+    if fields.len() < first_uuid_index.checked_add(count.checked_mul(2)?)? {
         return None;
     }
     for index in 0..count {
@@ -21771,6 +23412,7 @@ fn form_layout_direct_child_items_span_at(
     reason = "takes the record's parts one by one; bundling them changes the signature and every caller"
 )]
 fn patch_form_layout_direct_child_items(
+    target: LayoutTarget,
     text: &mut String,
     item: &FormXmlChildItem,
     commands: &[FormXmlCommand],
@@ -21781,7 +23423,7 @@ fn patch_form_layout_direct_child_items(
     source: Option<&dyn MetadataSource>,
 ) -> Result<()> {
     if item.child_items_present {
-        retain_form_layout_direct_child_items(text, &item.child_items)?;
+        retain_form_layout_direct_child_items(target, text, &item.child_items)?;
     }
     for child in &item.child_items {
         if !is_form_layout_creatable_nested_item(child)
@@ -21790,6 +23432,7 @@ fn patch_form_layout_direct_child_items(
             continue;
         }
         let _ = patch_or_append_form_layout_direct_child_item(
+            target,
             text,
             child,
             commands,
@@ -21814,6 +23457,7 @@ fn patch_form_layout_direct_child_items(
     reason = "takes the record's parts one by one; bundling them changes the signature and every caller"
 )]
 fn patch_form_layout_single_child_items(
+    target: LayoutTarget,
     text: &mut String,
     item: &FormXmlChildItem,
     commands: &[FormXmlCommand],
@@ -21853,7 +23497,7 @@ fn patch_form_layout_single_child_items(
     {
         let child_fields = scan_braced_fields(text, item_range.start)?;
         let child_tag = child_fields.first().and_then(|range| {
-            form_layout_child_item_tag(text[range.clone()].trim(), text, &child_fields)
+            form_layout_child_item_tag(target, text[range.clone()].trim(), text, &child_fields)
         });
         if !child_tag.is_some_and(form_text_document_context_menu_child_is_valid) {
             return Err(anyhow!(
@@ -21862,13 +23506,14 @@ fn patch_form_layout_single_child_items(
         }
     }
     if item.child_items_present {
-        retain_form_layout_single_child_items(text, &item.child_items)?;
+        retain_form_layout_single_child_items(target, text, &item.child_items)?;
     }
     for child in &item.child_items {
         if !form_text_document_context_menu_child_is_valid(&child.tag) {
             continue;
         }
         let patched = patch_or_append_form_layout_single_child_item(
+            target,
             text,
             child,
             commands,
@@ -21917,6 +23562,7 @@ fn form_layout_single_child_item_slot(
 }
 
 fn retain_form_layout_single_child_items(
+    target: LayoutTarget,
     text: &mut String,
     children: &[FormXmlChildItem],
 ) -> Result<()> {
@@ -21930,13 +23576,18 @@ fn retain_form_layout_single_child_items(
     let is_known_item = item_fields
         .first()
         .and_then(|range| {
-            form_layout_child_item_tag(item_text[range.clone()].trim(), &item_text, &item_fields)
+            form_layout_child_item_tag(
+                target,
+                item_text[range.clone()].trim(),
+                &item_text,
+                &item_fields,
+            )
         })
         .is_some();
     let keep = !is_known_item
         || children
             .iter()
-            .any(|child| form_layout_child_item_matches(&item_text, &item_fields, child));
+            .any(|child| form_layout_child_item_matches(target, &item_text, &item_fields, child));
     if keep {
         return Ok(());
     }
@@ -21955,6 +23606,7 @@ fn retain_form_layout_single_child_items(
     reason = "takes the record's parts one by one; bundling them changes the signature and every caller"
 )]
 fn patch_or_append_form_layout_single_child_item(
+    target: LayoutTarget,
     text: &mut String,
     child: &FormXmlChildItem,
     commands: &[FormXmlCommand],
@@ -21970,12 +23622,13 @@ fn patch_or_append_form_layout_single_child_item(
     };
     if let Some(item_range) = item_range {
         let child_fields = scan_braced_fields(text, item_range.start)?;
-        if !form_layout_child_item_matches(text, &child_fields, child) {
+        if !form_layout_child_item_matches(target, text, &child_fields, child) {
             return Ok(false);
         }
         let mut nested = text[item_range.clone()].to_string();
         let nested_fields = scan_braced_fields(&nested, 0)?;
         patch_form_layout_child_item_entry(
+            target,
             &mut nested,
             &nested_fields,
             child,
@@ -22020,6 +23673,7 @@ fn patch_or_append_form_layout_single_child_item(
 }
 
 fn retain_form_layout_direct_child_items(
+    target: LayoutTarget,
     text: &mut String,
     children: &[FormXmlChildItem],
 ) -> Result<()> {
@@ -22030,7 +23684,7 @@ fn retain_form_layout_direct_child_items(
     ) {
         return Ok(());
     }
-    let Some(span) = form_layout_direct_child_items_span(text, &fields) else {
+    let Some(span) = form_layout_direct_child_items_span(target, text, &fields) else {
         return Ok(());
     };
 
@@ -22056,6 +23710,7 @@ fn retain_form_layout_direct_child_items(
             .first()
             .and_then(|range| {
                 form_layout_child_item_tag(
+                    target,
                     item_text[range.clone()].trim(),
                     &item_text,
                     &item_fields,
@@ -22063,9 +23718,9 @@ fn retain_form_layout_direct_child_items(
             })
             .is_some();
         let keep = !is_known_item
-            || children
-                .iter()
-                .any(|child| form_layout_child_item_matches(&item_text, &item_fields, child));
+            || children.iter().any(|child| {
+                form_layout_child_item_matches(target, &item_text, &item_fields, child)
+            });
         if keep {
             retained.push((uuid, item_text));
         } else {
@@ -22098,6 +23753,7 @@ fn retain_form_layout_direct_child_items(
     reason = "takes the record's parts one by one; bundling them changes the signature and every caller"
 )]
 fn patch_or_append_form_layout_direct_child_item(
+    target: LayoutTarget,
     text: &mut String,
     child: &FormXmlChildItem,
     commands: &[FormXmlCommand],
@@ -22114,7 +23770,7 @@ fn patch_or_append_form_layout_direct_child_item(
     ) {
         return Ok(false);
     }
-    let Some(span) = form_layout_direct_child_items_span(text, &fields) else {
+    let Some(span) = form_layout_direct_child_items_span(target, text, &fields) else {
         return Ok(false);
     };
 
@@ -22124,12 +23780,13 @@ fn patch_or_append_form_layout_direct_child_item(
             return Ok(false);
         };
         let child_fields = scan_braced_fields(text, item_range.start)?;
-        if !form_layout_child_item_matches(text, &child_fields, child) {
+        if !form_layout_child_item_matches(target, text, &child_fields, child) {
             continue;
         }
         let mut nested = text[item_range.clone()].to_string();
         let nested_fields = scan_braced_fields(&nested, 0)?;
         patch_form_layout_child_item_entry(
+            target,
             &mut nested,
             &nested_fields,
             child,
@@ -22290,34 +23947,39 @@ fn form_search_addition_default_type_code(tag: &str) -> &'static str {
     }
 }
 
-fn form_layout_table_ids_by_name(layout: &str) -> Result<BTreeMap<String, String>> {
+fn form_layout_table_ids_by_name(
+    target: LayoutTarget,
+    layout: &str,
+) -> Result<BTreeMap<String, String>> {
     let mut tables = BTreeMap::new();
-    collect_form_layout_table_ids_by_name(layout, &mut tables)?;
+    collect_form_layout_table_ids_by_name(target, layout, &mut tables)?;
     Ok(tables)
 }
 
 fn form_layout_table_column_ids_by_name(
+    target: LayoutTarget,
     layout: &str,
 ) -> Result<BTreeMap<(String, String), String>> {
     let mut columns = BTreeMap::new();
-    collect_form_layout_table_column_ids_by_name(layout, &mut columns)?;
+    collect_form_layout_table_column_ids_by_name(target, layout, &mut columns)?;
     Ok(columns)
 }
 
 fn collect_form_layout_table_ids_by_name(
+    target: LayoutTarget,
     text: &str,
     tables: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let fields = scan_braced_fields(text, 0)?;
     let wrapper = fields.first().map(|range| text[range.clone()].trim());
-    if matches!(wrapper, Some("73" | "55"))
+    if wrapper.is_some_and(|wrapper| target.is_table(wrapper))
         && let Some(identity_range) = fields.get(1)
         && let Ok(identity) = scan_braced_fields(text, identity_range.start)
         && let Some(id) = identity
             .first()
             .map(|range| text[range.clone()].trim().to_string())
         && let Some(name) =
-            wrapper.and_then(|wrapper| form_layout_child_item_name(text, wrapper, &fields))
+            wrapper.and_then(|wrapper| form_layout_child_item_name(target, text, wrapper, &fields))
     {
         tables.insert(name, id);
     }
@@ -22326,50 +23988,51 @@ fn collect_form_layout_table_ids_by_name(
         if !text[range.clone()].trim_start().starts_with('{') {
             continue;
         }
-        collect_form_layout_table_ids_by_name(&text[range], tables)?;
+        collect_form_layout_table_ids_by_name(target, &text[range], tables)?;
     }
     Ok(())
 }
 
 fn collect_form_layout_table_column_ids_by_name(
+    target: LayoutTarget,
     text: &str,
     columns: &mut BTreeMap<(String, String), String>,
 ) -> Result<()> {
     let fields = scan_braced_fields(text, 0)?;
     let wrapper = fields.first().map(|range| text[range.clone()].trim());
-    if matches!(wrapper, Some("73" | "55"))
+    if wrapper.is_some_and(|wrapper| target.is_table(wrapper))
         && let Some(table_name) =
-            wrapper.and_then(|wrapper| form_layout_child_item_name(text, wrapper, &fields))
+            wrapper.and_then(|wrapper| form_layout_child_item_name(target, text, wrapper, &fields))
     {
-        collect_form_layout_table_column_ids_for_table(text, &table_name, columns)?;
+        collect_form_layout_table_column_ids_for_table(target, text, &table_name, columns)?;
     }
 
     for range in fields {
         if !text[range.clone()].trim_start().starts_with('{') {
             continue;
         }
-        collect_form_layout_table_column_ids_by_name(&text[range], columns)?;
+        collect_form_layout_table_column_ids_by_name(target, &text[range], columns)?;
     }
     Ok(())
 }
 
 fn collect_form_layout_table_column_ids_for_table(
+    target: LayoutTarget,
     text: &str,
     table_name: &str,
     columns: &mut BTreeMap<(String, String), String>,
 ) -> Result<()> {
     let fields = scan_braced_fields(text, 0)?;
     let wrapper = fields.first().map(|range| text[range.clone()].trim());
-    if matches!(
-        wrapper.and_then(|wrapper| form_layout_child_item_tag(wrapper, text, &fields)),
-        Some("InputField" | "LabelField")
-    ) && let Some(wrapper) = wrapper
+    if let Some(wrapper) = wrapper
+        && form_layout_child_item_tag(target, wrapper, text, &fields)
+            .is_some_and(FormFieldSchema::is_patch_column)
         && let Some(identity_range) = fields.get(1)
         && let Ok(identity) = scan_braced_fields(text, identity_range.start)
         && let Some(id) = identity
             .first()
             .map(|range| text[range.clone()].trim().to_string())
-        && let Some(name) = form_layout_child_item_name(text, wrapper, &fields)
+        && let Some(name) = form_layout_child_item_name(target, text, wrapper, &fields)
     {
         columns.insert((table_name.to_string(), name), id);
     }
@@ -22378,7 +24041,7 @@ fn collect_form_layout_table_column_ids_for_table(
         if !text[range.clone()].trim_start().starts_with('{') {
             continue;
         }
-        collect_form_layout_table_column_ids_for_table(&text[range], table_name, columns)?;
+        collect_form_layout_table_column_ids_for_table(target, &text[range], table_name, columns)?;
     }
     Ok(())
 }
@@ -22447,19 +24110,11 @@ fn form_data_path_ref_points_to_attribute(existing: &str, attribute_id: &str) ->
         .is_some_and(|range| path_text[range.clone()].trim() == attribute_id)
 }
 
-fn form_layout_table_property_bag_value_range(
+fn stored_table_value_range(
     text: &str,
     fields: &[Range<usize>],
-    key: TableBagKey,
+    key: &str,
 ) -> Option<Range<usize>> {
-    let wrapper = text[fields.first()?.clone()].trim();
-    if !FormTableSchema::is_short_record(wrapper, fields.len()) {
-        let slot = form_layout_table_raw_slot(text, fields, |schema, values| {
-            schema.counted_property_bag_value_slot(values, key)
-        })?;
-        return fields.get(slot).cloned();
-    }
-    let key = key.key();
     fields.windows(2).find_map(|window| {
         let key_range = &window[0];
         let value_range = &window[1];
@@ -22467,6 +24122,42 @@ fn form_layout_table_property_bag_value_range(
             && text[value_range.clone()].trim_start().starts_with('{'))
         .then(|| value_range.clone())
     })
+}
+
+fn form_layout_table_property_bag_value_range(
+    target: LayoutTarget,
+    text: &str,
+    fields: &[Range<usize>],
+    key: TableBagKey,
+) -> Option<Range<usize>> {
+    if target == LayoutTarget::Stored {
+        let wrapper = text[fields.first()?.clone()].trim();
+        if FormTableSchema::is_short_record(wrapper, fields.len()) {
+            return stored_table_value_range(text, fields, key.key());
+        }
+        let slot = form_layout_table_raw_slot(target, text, fields, |schema, values| {
+            schema.counted_property_bag_value_slot(values, key)
+        })?;
+        return fields.get(slot).cloned();
+    }
+    // A key-shaped scalar outside a counted bag is not a key.
+    if form_layout_table_raw_slot(target, text, fields, |schema, _| {
+        Some(schema.counted_property_bag_pair_count_slot())
+    })
+    .is_some()
+    {
+        let index = form_layout_table_raw_slot(target, text, fields, |schema, normalized| {
+            schema.patch_bag_bounds(normalized)?;
+            schema.counted_property_bag_value_slot(normalized, key)
+        })?;
+        return fields.get(index).cloned();
+    }
+    let raw: Vec<_> = fields
+        .iter()
+        .map(|range| text[range.clone()].trim())
+        .collect();
+    let slot = ibcmd_form_schema::FormTableTemplateProperty::value_slot(&raw, key.key())?;
+    fields.get(slot).cloned()
 }
 
 fn is_form_property_bag_number_value(value: &str) -> bool {
@@ -22523,19 +24214,50 @@ fn form_standard_command_uuid(command_name: &str) -> Option<&'static str> {
     ibcmd_format_schema::form_commands::form_base_free_standard_command_uuid(command_name)
 }
 
+fn form_layout_header_skip(text: &str, fields: &[Range<usize>]) -> Option<usize> {
+    use ibcmd_format_schema::form::{FormWrapperKind, form_wrapper_kind};
+    let wrapper = text[fields.first()?.clone()].trim();
+    if form_wrapper_kind(wrapper)? == FormWrapperKind::FieldV48 {
+        let raw: Vec<_> = fields.iter().map(|r| text[r.clone()].trim()).collect();
+        return ibcmd_form_body::source_checkbox_placeholder(&raw);
+    }
+    form_layout_group_prefix(text, fields)
+}
+
+fn form_layout_group_prefix(text: &str, fields: &[Range<usize>]) -> Option<usize> {
+    use ibcmd_format_schema::form::{FormWrapperKind, form_wrapper_kind};
+    let wrapper = text[fields.first()?.clone()].trim();
+    if form_wrapper_kind(wrapper)? != FormWrapperKind::Group {
+        return None;
+    }
+    let raw: Vec<_> = fields.iter().map(|r| text[r.clone()].trim()).collect();
+    ibcmd_form_body::form_body::form_conditional_group_schema(wrapper, &raw)
+        .map(|schema| schema.prefix_slot())
+}
+
 fn form_layout_child_item_tag(
+    target: LayoutTarget,
     wrapper: &str,
     text: &str,
     fields: &[Range<usize>],
 ) -> Option<&'static str> {
     use ibcmd_format_schema::form::FormWrapperKind;
-    if FormTableSchema::is_revision_54(wrapper, fields.len()) {
-        return Some(FormTableSchema::XML_TAG);
+    // Revision 54 keeps the table identity and drops one trailing member.
+    if FormTableSchema::is_revision_54(wrapper, fields.len())
+        || (target == LayoutTarget::Template && FormTableSchema::is_previous_revision(wrapper))
+    {
+        return ibcmd_format_schema::form::FormWrapperKind::Table.single_tag();
     }
     let wrapper_kind = ibcmd_format_schema::form::form_wrapper_kind(wrapper)?;
     match wrapper_kind {
         FormWrapperKind::Group => {
-            let code = fields.get(5).map(|range| text[range.clone()].trim())?;
+            let offset = usize::from(
+                target == LayoutTarget::Template
+                    && form_layout_group_prefix(text, fields).is_some(),
+            );
+            let code = fields
+                .get(ibcmd_form_schema::FormConditionalGroupSchema::DISCRIMINATOR_SLOT + offset)
+                .map(|range| text[range.clone()].trim())?;
             ibcmd_format_schema::form::form_group_tag_from_code(code)
         }
         FormWrapperKind::Decoration => {
@@ -22570,26 +24292,30 @@ fn form_layout_child_item_tag(
 }
 
 fn form_layout_child_item_name(
+    target: LayoutTarget,
     text: &str,
     wrapper: &str,
     fields: &[Range<usize>],
 ) -> Option<String> {
-    form_layout_child_item_name_range(text, wrapper, fields)
+    form_layout_child_item_name_range(target, text, wrapper, fields)
         .and_then(|range| parse_1c_quoted_string(&text[range]).ok())
 }
 
 fn form_layout_child_item_name_range(
+    target: LayoutTarget,
     text: &str,
     wrapper: &str,
     fields: &[Range<usize>],
 ) -> Option<Range<usize>> {
-    let wrapper = if FormTableSchema::is_revision_54(wrapper, fields.len()) {
-        FormTableSchema::REVISION
-    } else {
-        wrapper
-    };
+    if target == LayoutTarget::Template && form_layout_group_prefix(text, fields).is_some() {
+        return fields
+            .get(ibcmd_form_schema::FormConditionalGroupSchema::SHIFTED_NAME_SLOT)
+            .cloned();
+    }
+    use ibcmd_format_schema::form::{FormWrapperKind, form_wrapper_kind};
     let indexes: &[usize] = match wrapper {
-        "73" | "55" | "31" | "34" => &[5],
+        _ if FormTableSchema::is_table_wrapper(wrapper) => FormTableSchema::name_slots(wrapper),
+        _ if form_wrapper_kind(wrapper) == Some(FormWrapperKind::Button) => &[5],
         "37" | "48" => &[6, 7],
         _ => &[6],
     };
@@ -22603,12 +24329,19 @@ fn form_layout_child_item_name_range(
 }
 
 fn form_layout_child_item_title_range(
+    target: LayoutTarget,
     text: &str,
     wrapper: &str,
     fields: &[Range<usize>],
 ) -> Option<Range<usize>> {
     let indexes: &[usize] = match wrapper {
-        "73" | "55" => &[9],
+        _ if target == LayoutTarget::Stored && target.is_table(wrapper) => {
+            FormTableSchema::PATCH_TITLE_SLOTS
+        }
+        _ if target == LayoutTarget::Template && target.is_table(wrapper) => {
+            let slot = *FormTableSchema::name_slots(wrapper).first()?;
+            FormTableSchema::title_slots(wrapper, &text[fields.get(slot)?.clone()])
+        }
         "31" | "34" => &[6],
         "37" | "48" => &[9, 10],
         _ => &[7],
@@ -22645,6 +24378,7 @@ fn form_layout_child_item_tooltip_range(
 }
 
 fn form_layout_child_item_extended_tooltip_range(
+    target: LayoutTarget,
     text: &str,
     fields: &[Range<usize>],
 ) -> Result<Option<Range<usize>>> {
@@ -22654,7 +24388,7 @@ fn form_layout_child_item_extended_tooltip_range(
         }
         let nested = scan_braced_fields(text, range.start)?;
         if nested.first().map(|field| text[field.clone()].trim()) == Some("12") {
-            if form_layout_child_item_tag("12", text, &nested).is_some() {
+            if form_layout_child_item_tag(target, "12", text, &nested).is_some() {
                 continue;
             }
             return Ok(Some(range.clone()));
@@ -26707,11 +28441,22 @@ mod tests {
             r#"{31,{4,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,"ФормаКомандаОК",{1,0},1,{0}}"#;
         let button_fields = super::scan_braced_fields(button, 0)?;
         assert_eq!(
-            super::form_layout_child_item_tag("31", button, &button_fields),
+            super::form_layout_child_item_tag(
+                super::LayoutTarget::Stored,
+                "31",
+                button,
+                &button_fields
+            ),
             Some("Button")
         );
         assert_eq!(
-            super::form_layout_child_item_name(button, "31", &button_fields).as_deref(),
+            super::form_layout_child_item_name(
+                super::LayoutTarget::Stored,
+                button,
+                "31",
+                &button_fields
+            )
+            .as_deref(),
             Some("ФормаКомандаОК")
         );
 
@@ -26999,7 +28744,7 @@ mod tests {
                 let bag = super::native_table_property_bag(
                     &properties.child_items[0],
                     &Default::default(),
-                    None,
+                    &[],
                 );
                 if valid {
                     assert!(bag?.contains(&(key, r#"{"U"}"#.to_owned())));
@@ -27019,7 +28764,7 @@ mod tests {
         let mut props = super::parse_form_xml_body_properties(xml.as_bytes())?;
         let item = &mut props.child_items[0];
         let period = super::TableBagKey::Period.key();
-        let bag = super::native_table_property_bag(item, &Default::default(), None)?;
+        let bag = super::native_table_property_bag(item, &Default::default(), &[])?;
         assert!(!bag.iter().any(|(key, _)| *key == period));
 
         item.period = Some(super::FormXmlTablePeriod {
@@ -27027,7 +28772,7 @@ mod tests {
             start_date: Some("20250101000000".into()),
             end_date: Some("20250131235959".into()),
         });
-        let explicit = super::native_table_property_bag(item, &Default::default(), None)?;
+        let explicit = super::native_table_property_bag(item, &Default::default(), &[])?;
         assert!(explicit.contains(&(
             period,
             format!(
@@ -27178,8 +28923,12 @@ mod tests {
     -> anyhow::Result<()> {
         let page = r#"{22,{1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa},0,0,0,4,"Page",{1,0},{1,0},3,1,0,0,0,1,11111111-1111-4111-8111-111111111111,{12,{23,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb},0,0,0,1,"InfoPicture",{1,0}},{12,{2,cccccccc-cccc-4ccc-cccc-cccccccccccc},0,0,0,0,"PageExtendedTooltip",{1,0},{1,0},1,0,0,2,2}}"#;
         let fields = super::scan_braced_fields(page, 0)?;
-        let range = super::form_layout_child_item_extended_tooltip_range(page, &fields)?
-            .expect("expected page extended tooltip field");
+        let range = super::form_layout_child_item_extended_tooltip_range(
+            super::LayoutTarget::Stored,
+            page,
+            &fields,
+        )?
+        .expect("expected page extended tooltip field");
         let tooltip = &page[range.clone()];
 
         assert!(tooltip.contains(r#""PageExtendedTooltip""#), "{}", tooltip);
@@ -27701,7 +29450,13 @@ mod tests {
                         (
                             "21",
                             table(super::FORM_CONVERSATIONS_REPRESENTATION_UUID, "1"),
+                            table(super::FORM_CONVERSATIONS_REPRESENTATION_UUID, "99"),
+                        ),
+                        // 8.3.27.2214 stores Show as 2 and Apply as 1.
+                        (
+                            "21",
                             table(super::FORM_CONVERSATIONS_REPRESENTATION_UUID, "2"),
+                            table(super::FORM_CONVERSATIONS_REPRESENTATION_UUID, "02"),
                         ),
                         (
                             "23",
@@ -27721,7 +29476,18 @@ mod tests {
                             ),
                             table(
                                 super::FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+                                "99",
+                            ),
+                        ),
+                        (
+                            "29",
+                            table(
+                                super::FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
                                 "1",
+                            ),
+                            table(
+                                super::FORM_VIEW_MODE_APPLICATION_ON_SET_REPORT_RESULT_UUID,
+                                "01",
                             ),
                         ),
                     ],

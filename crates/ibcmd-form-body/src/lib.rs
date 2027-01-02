@@ -98,5 +98,5 @@ pub use indexes::{
     InformationRegisterFieldReferenceIndex, InformationRegisterMasterDimensionIndex,
     MetadataCommandReference,
 };
-pub use strict::validate_overlay_body;
+pub use strict::{source_checkbox_placeholder, validate_overlay_body};
 pub use timing::MssqlDumpTimingReport;

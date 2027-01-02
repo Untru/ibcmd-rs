@@ -15126,6 +15126,18 @@ mod tests {
             "{error:#}"
         );
         let explicit = body.replace(r#"{"S",""}"#, r#"{"S","Rows.Icon"}"#);
+        // A populated binding takes precedence over a stale string on export.
+        assert_eq!(
+            overlay_children(&explicit, xml, attrs)?,
+            explicit.as_bytes()
+        );
+        let error =
+            overlay_children(&explicit, &xml.replace("DefaultPicture", "Icon"), attrs).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("RowPictureDataPath"),
+            "{error:#}"
+        );
+        let explicit = explicit.replace("{1,{10000000}}", "{0}");
         let expected = explicit.replace("Rows.Icon", "Rows.DefaultPicture");
         assert_eq!(
             overlay_children(&explicit, xml, attrs)?,
@@ -15141,7 +15153,7 @@ mod tests {
     }
 
     #[test]
-    fn full_table_row_picture_uses_string_before_tuple() -> anyhow::Result<()> {
+    fn full_table_row_picture_uses_string_only_without_binding() -> anyhow::Result<()> {
         let mut fields = stored_table_fields();
         fields[11] = "{1,{7}}";
         fields[43] = "{1,{10000000}}";
@@ -15210,6 +15222,7 @@ mod tests {
         fields[10] = fields[9];
         fields[11] = "{1,{7}}";
         fields[21] = "6";
+        fields[43] = "{0}";
         fields[54] = "8";
         fields[55] = r#"{1,fe115cc8-9e33-4684-a166-bd5136fe7a9f,"RowsChange"}"#;
         fields.splice(

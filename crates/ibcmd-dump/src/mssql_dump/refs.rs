@@ -16,7 +16,7 @@ use super::{
     information_register_uuid_is_zero, is_form_metadata_text, is_metadata_header_marker,
     is_offset_inside_attribute_body, is_offset_inside_metadata_object_code, is_uuid_text,
     looks_like_graphical_scheme_blob_text, metadata_header_field_index,
-    metadata_kind_can_own_forms, metadata_kind_can_own_templates, metadata_kind_for_source_folder,
+    metadata_kind_can_own_forms, metadata_kind_can_own_templates,
     metadata_object_field_candidates_around_header, metadata_object_fields,
     metadata_reference_collection_len, metadata_source_for_object_text, metadata_source_for_text,
     nested_command_headers_for_owner_from_text, nested_headers_with_offsets_from_text,
@@ -31,7 +31,8 @@ use super::{
     parse_metadata_header_from_text, parse_metadata_object_code, parse_non_zero_uuid,
     parse_uuid_field, preceding_metadata_header_for_code, register_brace_jumps,
     register_child_object_tag, sanitize_source_path_segment, scan_1c_braced_value,
-    split_1c_braced_fields, split_information_register_braced_fields, uuid_like_values,
+    source_owner_reference_name, split_1c_braced_fields, split_information_register_braced_fields,
+    uuid_like_values,
 };
 use ibcmd_format_schema::configuration_root::{
     ROOT_ENVELOPE_TAG, ROOT_NON_SECTION_FIELDS, ROOT_SECTIONS, root_class_kind,
@@ -2530,24 +2531,20 @@ pub(super) fn is_offset_inside_tabular_section_attribute_list(text: &str, offset
 pub(super) fn template_source_reference_name(
     template_ref: &TemplateSourceReference,
 ) -> Option<String> {
-    let parts = template_ref
-        .relative_path
-        .iter()
-        .filter_map(|part| part.to_str())
-        .collect::<Vec<_>>();
-    if parts.len() == 2 && parts.first() == Some(&"CommonTemplates") {
-        let template_name = Path::new(parts[1]).file_stem()?.to_str()?;
+    use ibcmd_metadata_model::metadata_model::index::kind_of_collection;
+    use ibcmd_schema::metadata_kind::{COMMON_TEMPLATE_KIND, TEMPLATE_KIND};
+
+    let path = &template_ref.relative_path;
+    let template_name = path.file_stem()?.to_str()?;
+    let directory = path.parent()?;
+    if kind_of_collection(directory.to_str()?) == Some(COMMON_TEMPLATE_KIND) {
         return Some(format!("CommonTemplate.{template_name}"));
     }
-    if parts.len() == 4 && parts.get(2) == Some(&"Templates") {
-        let owner_kind = metadata_kind_for_source_folder(parts[0])?;
-        let owner_name = parts[1];
-        let template_name = Path::new(parts[3]).file_stem()?.to_str()?;
-        return Some(format!(
-            "{owner_kind}.{owner_name}.Template.{template_name}"
-        ));
+    if kind_of_collection(directory.file_name()?.to_str()?) != Some(TEMPLATE_KIND) {
+        return None;
     }
-    None
+    let owner = source_owner_reference_name(directory.parent()?)?;
+    Some(format!("{owner}.Template.{template_name}"))
 }
 
 pub(super) fn subsystem_source_reference_name(
@@ -4689,5 +4686,48 @@ mod command_collection_lookup_tests {
                 offset,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod template_reference_tests {
+    use super::*;
+
+    #[test]
+    fn template_names_include_all_external_source_owners() {
+        let reference = |path: &str| {
+            template_source_reference_name(&TemplateSourceReference {
+                relative_path: PathBuf::from(path),
+                template_type: "TextDocument",
+                orphaned: false,
+            })
+        };
+        for (path, expected) in [
+            ("CommonTemplates/T.xml", "CommonTemplate.T"),
+            ("Reports/R/Templates/T.xml", "Report.R.Template.T"),
+            (
+                "ExternalDataSources/S/Tables/B/Templates/T.xml",
+                "ExternalDataSource.S.Table.B.Template.T",
+            ),
+            (
+                "ExternalDataSources/S/Cubes/C/Templates/T.xml",
+                "ExternalDataSource.S.Cube.C.Template.T",
+            ),
+            (
+                "ExternalDataSources/S/Cubes/C/DimensionTables/D/Templates/T.xml",
+                "ExternalDataSource.S.Cube.C.DimensionTable.D.Template.T",
+            ),
+        ] {
+            assert_eq!(reference(path).as_deref(), Some(expected));
+        }
+        assert_eq!(
+            reference("ExternalDataSources/S/Cubes/Templates/T.xml"),
+            None
+        );
+        assert_eq!(
+            reference("ExternalDataSources/S/Tables/B/DimensionTables/D/Templates/T.xml"),
+            None
+        );
+        assert_eq!(reference("Reports/R/Forms/F/Templates/T.xml"), None);
     }
 }

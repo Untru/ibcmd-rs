@@ -202,22 +202,17 @@ pub(super) fn edits(
     let mut put = |property: P, slot: usize, value: &str| -> Result<()> {
         let old = values[slot];
         if old != value && !one_c_values_equal_ignoring_ws(old, value) {
-            let target =
-                if !tail.is_empty() && matches!(property, P::DataPath | P::HeightInTableRows) {
-                    let raw = form_layout_table_raw_slot(text, fields, |schema, normalized| {
-                        schema.overlay_slot(normalized, property)
-                    })
-                    .with_context(|| format!("unsupported Table {property:?} layout"))?;
-                    fields[raw].clone()
-                } else {
-                    anyhow::ensure!(
-                        wrapper == FormTableSchema::REVISION
-                            || (!tail.is_empty() && property == P::RowPictureDataPath),
-                        "unsupported change to Table {property:?} on revision {wrapper}"
-                    );
-                    range(slot)
-                };
-            edits.push((target, value.to_owned()));
+            // Both revisions use the normalized slot and the same prefix mapping.
+            let writable_85 = !tail.is_empty()
+                && matches!(
+                    property,
+                    P::DataPath | P::HeightInTableRows | P::RowPictureDataPath
+                );
+            anyhow::ensure!(
+                wrapper == FormTableSchema::REVISION || writable_85,
+                "unsupported change to Table {property:?} on revision {wrapper}"
+            );
+            edits.push((range(slot), value.to_owned()));
         }
         Ok(())
     };
@@ -351,7 +346,7 @@ pub(super) fn edits(
         let Some(value) = value else { continue };
         if let Some(&slot) = keys.get(&key.key()) {
             anyhow::ensure!(
-                is_form_property_bag_bool_value(values[slot]),
+                is_complete_stored_form_property_bag_bool(values[slot]),
                 "invalid Table {property:?}"
             );
             put(property, slot, &format!(r#"{{"B",{}}}"#, flag(value)))?;
@@ -365,9 +360,11 @@ pub(super) fn edits(
         }
     }
     if let Some(path) = &item.row_picture_data_path {
-        let pair = schema.counted_property_bag_value_slot(&values, TableBagKey::RowPictureDataPath);
-        if let Some(slot) = pair
-            && !one_c_values_equal_ignoring_ws(values[slot], r#"{"S",""}"#)
+        let pair = schema.counted_property_bag_value_slot(&values, TableBagKey::PicturePathString);
+        // Export reads the string only when the fixed binding is empty.
+        if FormTableSchema::empty_picture_binding(values[schema.row_picture_data_path_slot()])
+            && let Some(slot) = pair
+            && FormTableSchema::populated_picture_string(&compact_1c_value(values[slot]))
         {
             anyhow::ensure!(
                 is_form_property_bag_string_value(values[slot]),
@@ -584,8 +581,10 @@ mod tests {
                 </Table>
             </ChildItems>
         </Form>"#;
-        let properties = adopted_form::parse_template_form(xml.as_bytes())?;
+        let properties =
+            adopted_form::parse_template_form_for(xml.as_bytes(), FormReadMode::Stored)?;
         let warning = patch_form_layout_child_items(
+            LayoutTarget::Stored,
             &mut layout,
             &properties,
             &plain,

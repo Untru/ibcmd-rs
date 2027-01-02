@@ -11854,6 +11854,38 @@ fn extracts_form_column_group_show_in_header_from_layout_code() {
 }
 
 #[test]
+fn column_group_header_binding_precedes_the_child_pairs() {
+    let record = concat!(
+        r#"{22,{1,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,2,"Columns",{1,0},{1,0},"#,
+        r#"0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,"#,
+        r#"{2,2,1,1,3,{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{1,{7}},{"Pattern"},"",{1,0},0},"#,
+        "1,11111111-1111-4111-8111-111111111111,",
+        r#"{22,{2,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,2,"Child",{1,0},{1,0},"#,
+        r#"0,1,0,0,0,2,2,{3,4,{0}},{7,3,0,1,100},{0,0,0},1,"#,
+        r#"{2,2,1,1,3,{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{0},{"Pattern"},"",{1,0},0},0},"#,
+        "1,0,0,0,3,3,0}",
+    );
+    let item = parse_form_child_item_with_attrs(
+        record,
+        None,
+        None,
+        &BTreeMap::from([("7".into(), "Heading".into())]),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(item.child_items.len(), 1);
+    let xml = format_form_child_item_xml(&item, 2, false);
+    let header = "<HeaderDataPath>Heading</HeaderDataPath>";
+    assert_eq!(xml.matches(header).count(), 1, "{xml}");
+    assert!(xml.find(header).unwrap() < xml.find("<ChildItems>").unwrap());
+}
+
+#[test]
 fn extracts_form_column_group_show_in_header_from_wrapper_two_layout_code() {
     let field = r#"{22,{140,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,2,"Доставка",{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,2,60,{-31},700,0,0,0,1,100},{0,0,0},1,{2,2,1,1,3,{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{0},{"Pattern"},"",{1,0},0},0}"#;
 
@@ -13454,6 +13486,7 @@ fn formats_table_search_additions_as_direct_sections() {
         graphical_scheme_edit: None,
         excluded_commands: Vec::new(),
         button_check: None,
+        measured: Vec::new(),
         tag: "Table",
         id: "25".to_string(),
         name: "Rows".to_string(),
@@ -13734,6 +13767,7 @@ fn formats_table_search_additions_as_direct_sections() {
                 graphical_scheme_edit: None,
                 excluded_commands: Vec::new(),
                 button_check: None,
+                measured: Vec::new(),
                 tag: "SearchStringAddition",
                 id: "26".to_string(),
                 name: "RowsSearch".to_string(),
@@ -14015,6 +14049,7 @@ fn formats_table_search_additions_as_direct_sections() {
                 graphical_scheme_edit: None,
                 excluded_commands: Vec::new(),
                 button_check: None,
+                measured: Vec::new(),
                 tag: "InputField",
                 id: "40".to_string(),
                 name: "Name".to_string(),
@@ -25837,6 +25872,7 @@ fn planner_field_writes_its_own_geometry_drag_flag_and_events() {
     assert_eq!(item.enable_start_drag, Some(true));
     let xml = format_form_child_items_xml(std::slice::from_ref(&item), 1);
     assert!(!xml.contains("<Width>"), "no Width expected: {xml}");
+    assert!(!xml.contains("<EnableDrag>"), "{xml}");
     let title = xml.find("<Title>").unwrap();
     let title_location = xml.find("<TitleLocation>None</TitleLocation>").unwrap();
     let height = xml.find("<Height>15</Height>").unwrap();

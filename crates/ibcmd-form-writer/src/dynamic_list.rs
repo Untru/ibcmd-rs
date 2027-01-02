@@ -1782,7 +1782,7 @@ mod tests {
             .find(|item| item.tag == "Table")
             .unwrap();
         let items = BTreeMap::new();
-        let bag = crate::native_table_property_bag(&table, &items, None)?;
+        let bag = crate::native_table_property_bag(&table, &items, &[])?;
         let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
         assert_eq!(
             keys,
@@ -1791,7 +1791,7 @@ mod tests {
 
         table.row_filter_nil = Some(true);
         table.user_settings_group = Some("101:02023637-7868-4a5f-8576-835a76e0c9ba".to_owned());
-        let bag = crate::native_table_property_bag(&table, &items, None)?;
+        let bag = crate::native_table_property_bag(&table, &items, &[])?;
         let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
         assert_eq!(
             keys,

@@ -22745,12 +22745,15 @@ fn spreadsheet_document_field_selection_show_mode_reads_every_observed_code() {
         ("1", None),
         ("2", Some("DontShow")),
         ("3", Some("WhenMultipleCellsSelected")),
-        ("4", None),
+        // Isolated 8.3.27.2214 contrast: options 11 and 30 hold 1 and 4.
+        ("4", Some("WhenMultipleCellsSelectedWhenActive")),
+        ("5", None),
     ] {
         let mut fields = vec!["0"; 59];
         fields[5] = "6";
         let mut options = vec!["0"; 32];
         options[0] = "13";
+        options[11] = if code == "0" { "0" } else { "1" };
         options[30] = code;
         let schema = crate::form_schema::FormFieldSchema::from_raw_layout(
             "37",
@@ -23234,7 +23237,7 @@ fn the_extension_export_snapshot_drives_every_reader_that_asks_for_it() {
     const APPEARANCE_ID: &str = "<v8:TypeId>7dd764b6-b22f-4712-8edc-c0d634340e60</v8:TypeId>";
 
     // No extension export, under the platform's own edition: the group writes
-    // its `Usual`, the planner's drag flag is not read, and the column table
+    // its `Usual`, the planner writes both drag flags, and the column table
     // names both platform types at all seven places (the input field's
     // available types, the attribute, the table column and the first value
     // list's element type are `dcsset:Filter`; the second value list's
@@ -23243,17 +23246,16 @@ fn the_extension_export_snapshot_drives_every_reader_that_asks_for_it() {
     let plain = extension_export_probe_xml(None, None);
     assert_eq!(plain.matches(USUAL).count(), 1, "{plain}");
     assert_eq!(plain.matches(START_DRAG).count(), 1, "{plain}");
-    assert_eq!(plain.matches(DRAG).count(), 0, "{plain}");
+    assert_eq!(plain.matches(DRAG).count(), 1, "{plain}");
     assert_eq!(plain.matches(FILTER).count(), 4, "{plain}");
     assert_eq!(plain.matches(APPEARANCE).count(), 3, "{plain}");
     assert_eq!(plain.matches("<v8:TypeId>").count(), 0, "{plain}");
     let without_usual = plain.replacen(USUAL, "", 1);
-    // Under an extension export: the planner's drag flag is read, and every
-    // one of the seven keeps the type id the configuration does not resolve.
+    // Both drag flags survive an extension export too. All seven references
+    // keep the type id the configuration does not resolve.
     let extension_xml = |usual: bool| {
         let xml = if usual { &plain } else { &without_usual };
-        xml.replacen(START_DRAG, &format!("{START_DRAG}{DRAG}"), 1)
-            .replace(FILTER, FILTER_ID)
+        xml.replace(FILTER, FILTER_ID)
             .replace(APPEARANCE, APPEARANCE_ID)
     };
 

@@ -1277,6 +1277,7 @@ fn period_field_unmeasured_scalar_shapes_refuse() {
             "<Width>&#51;&#53;</Width>",
             "<Width>-1</Width>",
             "<Width>not-number</Width>",
+            "<MinWidth>not-number</MinWidth>",
             "<Width>4294967296</Width>",
             "<HorizontalStretch/>",
             "<AutoMaxHeight>2</AutoMaxHeight>",
@@ -1694,7 +1695,7 @@ fn period_field_unknown_storage_payloads_refuse() {
     for changed in [
         bag.replacen("{2,", "{99,", 1),
         bag.replace("{0,1,0}", "{1,1,0}"),
-        bag.replace(",1,0,0,1,0}", ",1,0,17,1,0}"),
+        bag.replace(",1,0,0,1,0}", ",1,0,not-number,1,0}"),
         bag.replace(",1,1,{3,0,", ",8,1,{3,0,"),
     ] {
         let changed = body.replace(bag, &changed);
