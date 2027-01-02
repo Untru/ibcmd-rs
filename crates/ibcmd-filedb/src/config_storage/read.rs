@@ -95,7 +95,13 @@ impl FileDb {
             return Err(corrupt("unexpected applied DBNames tree"));
         }
         let book = entry(&files, "DBNames", false)?;
-        super::object(&mut self.pager, blobs, &book, "blob")
+        // Like the config inventory, this grows with the application. Only
+        // the enclosing trees are service objects. Charge the packed record
+        // and the exact framed output to the normal pager budget.
+        let row = super::indexed_oid(&mut self.pager, blobs, &book, u64::MAX)?;
+        let mut body = Vec::new();
+        decode(&mut self.pager, &row, &book, "blob", &mut body)?;
+        Ok(body)
     }
 
     /// Compare heads and count only the main inventory when they differ.

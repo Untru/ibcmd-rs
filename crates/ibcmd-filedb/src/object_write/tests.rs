@@ -697,6 +697,52 @@ fn synthetic_object(images: &mut Vec<Row>, kind: &str, code: &str, body: &[u8]) 
     id.into()
 }
 
+// Keep the template's config subtree, but publish an allocation book large
+// enough to cross the service limit even after compression.
+fn large_applied_book(
+    images: &mut Vec<Row>,
+    generations: &mut Vec<Row>,
+    refs: &mut [Row],
+    parent: &Oid,
+) -> (Oid, String) {
+    let mut book = String::from("\u{feff}{4096,\r\n{4096");
+    for n in 1_u32..=4096 {
+        let digest = Sha1::digest(n.to_le_bytes());
+        let id = Uuid::from_slice(&digest[..16]).unwrap();
+        write!(book, ",\r\n{{{id},\"Reference\",{n}}}").unwrap();
+    }
+    book.push_str("\r\n}\r\n}");
+    let blob = synthetic_object(images, "blob", "3", book.as_bytes());
+    assert!(matches!(images.last().unwrap().last(), Some(Cell::Binary(b)) if b.len() > 65536));
+    let folder = synthetic_object(images, "tree", "2", &entries(&[("100600 DBNames", blob)]));
+    let raw = stored_bytes(images, parent);
+    let (_, body) = raw.split_at(raw.iter().position(|b| *b == 0).unwrap() + 1);
+    let config = config_storage::tree(body).unwrap()[b"config".as_slice()].1;
+    let root = synthetic_object(
+        images,
+        "tree",
+        "2",
+        &entries(&[("40000 config", config), ("40000 dbnames", folder)]),
+    );
+    let commit = format!(
+        "tree {}\nparent {}\nauthor  <> 0 +0000\ncommitter  <> 0 +0000\nencoding utf-8\n\n",
+        hex(&root),
+        hex(parent)
+    );
+    let id = synthetic_object(images, "commit", "1", commit.as_bytes());
+    let head = Cell::Binary(id.to_vec());
+    generations.push(vec![
+        Cell::Binary(root.to_vec()),
+        Cell::Binary(parent.to_vec()),
+        Cell::Number("3".into()),
+        head.clone(),
+    ]);
+    for row in refs {
+        row[1] = head.clone();
+    }
+    (root, book)
+}
+
 #[test]
 fn zone_projection_checks_the_generation_and_all_three_leaves() {
     for fault in [
@@ -712,7 +758,13 @@ fn zone_projection_checks_the_generation_and_all_three_leaves() {
         let Cell::Binary(id) = &db[0] else {
             panic!("missing db GENID")
         };
-        let published = hex(id.as_slice().try_into().unwrap());
+        let parent: Oid = id.as_slice().try_into().unwrap();
+        let (published, book) = if fault == "valid" {
+            large_applied_book(&mut images, &mut generations, &mut refs, &parent)
+        } else {
+            (parent, String::new())
+        };
+        let published = hex(&published);
         let metadata = format!("\u{feff}{{1,\"{published}\",\r\n{{0}}\r\n}}");
         let mut dirs = Vec::new();
         for (name, file, value) in [
@@ -768,6 +820,7 @@ fn zone_projection_checks_the_generation_and_all_three_leaves() {
         let result = db.object_zone_descriptors();
         if fault == "valid" {
             assert!(result.unwrap().is_some());
+            assert_eq!(db.object_zone_db_names().unwrap(), book.as_bytes());
         } else {
             assert!(result.is_err(), "{fault}");
         }
