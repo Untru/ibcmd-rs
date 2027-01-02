@@ -143,7 +143,8 @@ mod form_body_entry;
 mod form_extension;
 mod form_overlay;
 pub use form_overlay::{
-    OverlayForms, is_overlay_form_reference, rebuild_overlay_forms_with_packed,
+    OverlayForms, is_overlay_form_reference, rebuild_overlay_form_row,
+    rebuild_overlay_forms_with_packed,
 };
 #[doc(hidden)]
 pub use refs::constant_row_always_used;

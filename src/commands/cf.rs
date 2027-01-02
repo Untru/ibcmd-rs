@@ -76,7 +76,7 @@ const MEMORY_BUDGET_ENV: &str = "IBCMD_MEMORY_BUDGET_BYTES";
 /// The shape defences (nesting depth, entry count, per-payload compression
 /// ratio, per-entry payload size) are identical at every input scale; only the
 /// aggregate byte budgets follow the input.
-fn input_limits(path: &Path) -> Result<ResourceLimits, String> {
+pub(super) fn input_limits(path: &Path) -> Result<ResourceLimits, String> {
     let input_bytes = fs::metadata(path)
         .map_err(|source| format!("failed to read the size of `{}`: {source}", path.display()))?
         .len();

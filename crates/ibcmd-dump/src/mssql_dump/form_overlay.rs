@@ -1,5 +1,5 @@
 //! Build just the descriptor, predefined-data and selected form rows needed
-//! by CF overlay. The production asset writer supplies both XML and Items.
+//! by CF and single-row overlay. The production asset writer supplies both XML and Items.
 use super::*;
 use ibcmd_core::storage::StorageEntry;
 use ibcmd_form_schema::FormBodyRootKind;
@@ -27,7 +27,7 @@ fn attribute<'a>(element: &'a XmlElement, key: &str) -> Option<&'a str> {
     })
 }
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Item {
     base: bool,
     element: String,
@@ -444,12 +444,15 @@ pub(super) struct Batch<'a> {
     result: OverlayForms,
     platform: Option<PlatformSpec>,
     extension: bool,
+    standalone: bool,
+    item_source: Option<&'a StorageEntry>,
     started: Instant,
 }
 
 #[derive(Default)]
 pub struct OverlayForms {
     pub rows: BTreeMap<String, Vec<u8>>,
+    pub plain_sizes: BTreeMap<String, usize>,
     pub warnings: Vec<String>,
 }
 
@@ -473,6 +476,38 @@ pub fn rebuild_overlay_forms_with_packed(
     requests: BTreeMap<&str, &[u8]>,
     extension: bool,
     platform: Option<PlatformSpec>,
+) -> Result<OverlayForms> {
+    rebuild_forms(entries, packed, requests, extension, platform, None)
+}
+
+/// The caller's row owns the layout and module. A container can contribute
+/// metadata and missing Items for the same key, never a replacement module.
+pub fn rebuild_overlay_form_row(
+    selected: &StorageEntry,
+    xml: &[u8],
+    platform: PlatformSpec,
+    entries: &[StorageEntry],
+    packed: &BTreeMap<&str, &[u8]>,
+    extension: bool,
+) -> Result<OverlayForms> {
+    let key = selected.logical_key().as_str();
+    rebuild_forms(
+        entries,
+        packed,
+        BTreeMap::from([(key, xml)]),
+        extension,
+        Some(platform),
+        Some(selected),
+    )
+}
+
+fn rebuild_forms(
+    entries: &[StorageEntry],
+    packed: &BTreeMap<&str, &[u8]>,
+    requests: BTreeMap<&str, &[u8]>,
+    extension: bool,
+    platform: Option<PlatformSpec>,
+    selected: Option<&StorageEntry>,
 ) -> Result<OverlayForms> {
     use ibcmd_form_writer::form::load_8_5_1::form_root_declares_version;
 
@@ -505,6 +540,8 @@ pub fn rebuild_overlay_forms_with_packed(
         result: OverlayForms::default(),
         platform,
         extension,
+        standalone: selected.is_some() && entries.is_empty(),
+        item_source: None,
         started: Instant::now(),
     };
     let mut descriptors = BTreeMap::new();
@@ -517,6 +554,13 @@ pub fn rebuild_overlay_forms_with_packed(
         if is_uuid_like_ascii(name.as_bytes()) {
             descriptors.insert(name.to_owned(), entry.packed_payload().to_vec());
         }
+    }
+    if let Some(entry) = selected {
+        let key = entry.logical_key().as_str();
+        batch.item_source = batch
+            .entries
+            .insert(key, entry)
+            .filter(|other| other.unpacked_payload() != entry.unpacked_payload());
     }
     let _extension = extension
         .then(|| extension::overlay_descriptors(&mut descriptors, &batch))
@@ -683,7 +727,9 @@ impl Batch<'_> {
                     && self.unknown_button_spelling()
                     && matches(!self.default_importance())?)
             {
+                let size = entry.unpacked_payload().len();
                 let packed = stored.to_vec();
+                self.result.plain_sizes.insert(name.to_owned(), size);
                 self.result.rows.insert(name.to_owned(), packed);
             } else {
                 requests.insert(name, xml);
@@ -701,6 +747,30 @@ impl Batch<'_> {
         ordered_aliases: &BTreeMap<String, Vec<String>>,
         mut eds: Option<eds_export::EdsExport<'_>>,
     ) -> Result<()> {
+        // A standalone managed row has no descriptor. Supply only the
+        // in-memory output path, leaving every metadata index empty.
+        let assets;
+        let standalone;
+        let context = if self.standalone {
+            let key = self.entries.keys().next().context("missing selected row")?;
+            assets = BTreeMap::from([(
+                (*key).to_owned(),
+                SourceAsset {
+                    primary_path: PathBuf::from("Ext/Form.xml"),
+                    kind: SourceAssetKind::Form {
+                        owner_reference: None,
+                        header_revision: None,
+                    },
+                },
+            )]);
+            standalone = DumpRowContext {
+                source_assets: &assets,
+                ..*context
+            };
+            &standalone
+        } else {
+            context
+        };
         let prepared = Instant::now();
         let mut groups = std::mem::take(&mut self.groups);
         for (version, requests) in &mut groups {
@@ -713,16 +783,20 @@ impl Batch<'_> {
         let compared = Instant::now();
         let changed = groups.iter().map(|(_, group)| group.len()).sum::<usize>();
         if changed > 0 {
-            anyhow::ensure!(
-                texts
-                    .iter()
-                    .filter(|row| is_configuration_metadata_row(row))
-                    .take(2)
-                    .count()
-                    == 1,
-                "cannot determine descriptor ownership without a unique Configuration root"
-            );
-            let configuration = self.configuration_version(&plan)?;
+            let configuration = if self.standalone {
+                context.source_version
+            } else {
+                anyhow::ensure!(
+                    texts
+                        .iter()
+                        .filter(|row| is_configuration_metadata_row(row))
+                        .take(2)
+                        .count()
+                        == 1,
+                    "cannot determine descriptor ownership without a unique Configuration root"
+                );
+                self.configuration_version(&plan)?
+            };
             let mut model = model_export::ModelExport::for_overlay(
                 plan,
                 texts,
@@ -776,6 +850,71 @@ impl Batch<'_> {
         Ok(())
     }
 
+    fn supply_missing_items(
+        &self,
+        context: &DumpRowContext<'_>,
+        requested: &BTreeSet<Item>,
+        evidence: &mut Evidence,
+    ) -> Result<()> {
+        let Some(entry) = self.item_source else {
+            return Ok(());
+        };
+        let missing = requested
+            .iter()
+            .filter(|item| {
+                !evidence.items.iter().any(|(base, asset)| {
+                    *base == item.base
+                        && asset.item_name == item.element
+                        && asset.file_name == item.file
+                })
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let files = Arc::new(MemoryFiles::default());
+        let output = OutputWriter::inline_to_sink(files.clone());
+        let view = DumpRowContext {
+            output: &output,
+            ..*context
+        };
+        let (path, extra) = render(
+            &view,
+            entry.logical_key().as_str(),
+            entry.packed_payload(),
+            Some(entry.unpacked_payload()),
+            &files,
+            false,
+            self.default_importance(),
+        )?;
+        files.check_files(&path, &missing, &extra)?;
+        for item in &missing {
+            let bytes = extra.item(item)?;
+            let relative = path
+                .with_extension("")
+                .join("Items")
+                .join(sanitize_source_path_segment(&item.element))
+                .join(&item.file);
+            if !evidence
+                .items
+                .iter()
+                .any(|(_, asset)| asset.item_name == item.element && asset.file_name == item.file)
+            {
+                self.files.accept(&relative, bytes)?;
+            }
+            evidence.items.push((
+                item.base,
+                FormItemAsset {
+                    item_name: item.element.clone(),
+                    file_name: item.file.clone(),
+                    content: bytes.to_vec(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
     fn edit(
         &mut self,
         context: &DumpRowContext<'_>,
@@ -796,7 +935,7 @@ impl Batch<'_> {
                 self.platform,
             )
             .with_context(|| failure_context(name))?;
-            let (path, evidence) = render(
+            let (path, mut evidence) = render(
                 context,
                 name,
                 entry.packed_payload(),
@@ -818,6 +957,8 @@ impl Batch<'_> {
                 .check_diagnostics(&evidence, &original, xml)
                 .with_context(|| failure_context(name))?;
             let requested = requested_items(xml).with_context(|| failure_context(name))?;
+            self.supply_missing_items(context, &requested, &mut evidence)
+                .with_context(|| failure_context(name))?;
             self.files
                 .check_files(&path, &requested, &evidence)
                 .with_context(|| failure_context(name))?;
@@ -975,6 +1116,9 @@ impl Batch<'_> {
             warnings.sort();
             warnings.dedup();
             self.result.warnings.extend(warnings);
+            self.result
+                .plain_sizes
+                .insert(name.to_owned(), packed.plain_bytes);
             self.result.rows.insert(name.to_owned(), packed.blob);
         }
         Ok(())
