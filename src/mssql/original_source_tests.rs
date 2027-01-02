@@ -201,6 +201,24 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
         )
     };
     let xml = role_form(role);
+    let events = xml.replace(
+        "<ContextMenu name=\"Menu\"",
+        r#"<Events><Event name="OnHover">Hover</Event><Event name="OnSelectedRowsSetChange">SelectRows</Event></Events><ContextMenu name="Menu""#,
+    );
+    let table =
+        ibcmd_form_writer::pack_native_form_body_blob_through(events.as_bytes(), None, None, None)?;
+    let crate::mssql_dump::ImportFormReadback::Xml(modern) =
+        crate::mssql_dump::extract_import_form_xml(&table.blob, true, false)?
+    else {
+        anyhow::bail!("table events require no object names");
+    };
+    let modern = std::str::from_utf8(&modern)?;
+    for name in ["OnHover", "OnSelectedRowsSetChange"] {
+        assert!(
+            modern.contains(&format!(r#"<Event name="{name}""#)),
+            "{name}"
+        );
+    }
     let named = role_form("Role.Missing");
     fixture.write("CommonForms/Item/Ext/Form.xml", named.as_bytes());
     let descriptor = br#"<MetaDataObject version="2.20"><CommonForm uuid="bbbbbbbb-0000-4000-8000-000000000001"><Properties><Name>Item</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#;
@@ -632,10 +650,7 @@ fn stored_list_without_style_names_warns_but_a_broken_reference_refuses() -> Res
     Ok(())
 }
 
-#[test]
-fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Result<()> {
-    let fixture = Fixture::new();
-    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+pub(super) fn stored_form_edit() -> (String, String) {
     let original = field_form(
         "2.20",
         "Object",
@@ -647,12 +662,6 @@ fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Resul
         r#"<ChildItems><Button name="Run" id="4"><Type>UsualButton</Type>
         <ExtendedTooltip name="RunTip" id="5"/></Button>"#,
     );
-    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
-        original.as_bytes(),
-        None,
-        None,
-        None,
-    )?;
     // Resolve the first control before the changed binding on the second.
     let request = field_form(
         "2.20", "Object.Code", "cfg:CatalogObject.Entry",
@@ -662,6 +671,20 @@ fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Resul
         <UserVisible><xr:Common>true</xr:Common><xr:Value name="Role.Missing">false</xr:Value></UserVisible>
         <ExtendedTooltip name="RunTip" id="5"/></Button>"#)
     .replace("</ChildItems>", r#"<LabelDecoration name="Added" id="6"/></ChildItems>"#);
+    (original, request)
+}
+
+#[test]
+fn stored_import_warning_lists_each_ignored_edit_after_a_missing_role() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let (original, request) = stored_form_edit();
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        None,
+        None,
+        None,
+    )?;
     fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
     let forms = FormImports::new(&fixture.0);
     let source = fixture.source();
@@ -892,6 +915,15 @@ fn sql_adopted_form_resolves_main_bindings_and_rebuilds_the_snapshot() -> Result
         None,
         declarations.as_bytes(),
     )?;
+    if snapshot {
+        let crate::mssql_dump::ImportFormReadback::Xml(xml) =
+            crate::mssql_dump::extract_import_form_xml(&stored.blob, false, true)?
+        else {
+            anyhow::bail!("the stored base form needs no list references");
+        };
+        let xml = std::str::from_utf8(&xml)?;
+        assert!(xml.contains("<BaseForm") && xml.contains("InheritedBar"));
+    }
     // A nested snapshot adds an envelope member. The slot reader
     // cannot prove default handler modes in that envelope.
     assert_eq!(

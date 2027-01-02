@@ -556,9 +556,16 @@ pub(super) fn slot_warning(path: &str, stored: &[u8], compiled: Option<&[u8]>) -
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormWarningKind {
+    Retained,
+    Compatibility,
+    Reset,
+}
+
 struct FormWarning {
     message: String,
-    retained: bool,
+    kind: FormWarningKind,
 }
 
 /// Evidence from the export comparison, scoped to one compilation attempt.
@@ -640,7 +647,7 @@ impl FormImports {
                     path,
                     FormWarning {
                         message,
-                        retained: true,
+                        kind: FormWarningKind::Retained,
                     },
                 );
                 Ok(blob)
@@ -660,7 +667,7 @@ impl FormImports {
             path.clone(),
             FormWarning {
                 message: format!("{path}: {detail}"),
-                retained: false,
+                kind: FormWarningKind::Compatibility,
             },
         );
     }
@@ -674,18 +681,26 @@ impl FormImports {
                 path.to_owned(),
                 FormWarning {
                     message,
-                    retained: false,
+                    kind: FormWarningKind::Reset,
                 },
             );
         }
     }
 
     pub(crate) fn retained_layouts(&self) -> std::collections::BTreeSet<String> {
+        self.paths_for(FormWarningKind::Retained)
+    }
+
+    pub(crate) fn compatibility_layouts(&self) -> std::collections::BTreeSet<String> {
+        self.paths_for(FormWarningKind::Compatibility)
+    }
+
+    fn paths_for(&self, kind: FormWarningKind) -> std::collections::BTreeSet<String> {
         self.warnings
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, warning)| warning.retained)
+            .filter(|(_, warning)| warning.kind == kind)
             .map(|(path, _)| path.clone())
             .collect()
     }

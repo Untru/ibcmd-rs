@@ -212,7 +212,7 @@ fn wanted_with(environment: Option<&str>, verify: bool) -> bool {
 /// reads its base rows from one (`IBCMD_RS_BASE_ROWS_DIR`), else the
 /// database's Config table when there is one to read -- from the rows the
 /// stage has already read, when it has -- else nothing.
-fn state_base<'a>(
+pub(super) fn state_base<'a>(
     base_dir: Option<&'a Path>,
     sql: Option<&'a SqlExec>,
     database: &'a str,
@@ -234,13 +234,12 @@ fn state_base<'a>(
 pub(super) fn verify_patch_stage(
     kind: StageKind,
     args: &MssqlStageSourceObjectsArgs,
-    sql: &SqlExec,
+    base: StateBase<'_>,
     manifest: &SourceManifest,
     original: Option<&MetadataSourceContext>,
     rows: &[super::BulkStageRow<'_>],
     changes: (&[String], &[String], BTreeMap<String, String>),
 ) -> Result<StageVerification> {
-    let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
     let (removed, added, stored_forms) = changes;
     let added_forms = added
         .iter()
@@ -273,12 +272,7 @@ pub(super) fn verify_patch_stage(
             },
             source_version: args.source_version,
         },
-        state_base(
-            base_dir.as_deref(),
-            Some(sql),
-            &args.database,
-            super::prefetched_base_rows(&args.database),
-        ),
+        base,
         &staged_rows(rows),
         comparison,
     )
@@ -1735,8 +1729,8 @@ fn compare_text(state: &[u8], tree: &[u8]) -> Option<Vec<String>> {
 
 const SPARSE_PATCH_ADVICE: &str = "Для сборки изменённых описаний укажите в --base-dir полное дерево конфигурации и повторите загрузку тех же файлов.";
 
-/// The message of a refused import: a headline, the files (at most
-/// [`LISTED_FILES`]), what the stage can carry and what to do.
+/// Limit ordinary files to the first page. Always show a compatibility
+/// edit, including the input the full writer needed.
 fn refusal_text(
     kind: StageKind,
     tree: &Path,
@@ -1752,7 +1746,7 @@ fn refusal_text(
     )];
     let mut omitted = 0;
     for (index, difference) in differences.iter().enumerate() {
-        if index >= LISTED_FILES && !difference.path.ends_with("/Ext/Form.xml") {
+        if index >= LISTED_FILES && !stored.contains_key(&difference.path) {
             omitted += 1;
             continue;
         }
@@ -3306,6 +3300,27 @@ mod tests {
     }
 
     #[test]
+    fn only_stored_forms_escape_the_refusal_limit() {
+        let differences = (0..LISTED_FILES + 2)
+            .map(|index| FileDifference {
+                path: format!("CommonForms/F{index:03}/Ext/Form.xml"),
+                difference: Difference::OnlyInTree,
+            })
+            .collect::<Vec<_>>();
+        let stored = differences.last().unwrap().path.clone();
+        let reasons = [(stored.clone(), "Roles/Missing.xml".to_owned())].into();
+        let text = refusal_text(
+            StageKind::Patch,
+            Path::new("t"),
+            &differences,
+            100,
+            &reasons,
+        );
+        assert!(text.contains(&stored) && text.contains("Roles/Missing.xml"));
+        assert!(!text.contains(&differences[LISTED_FILES].path));
+    }
+
+    #[test]
     fn a_long_list_of_files_is_cut() {
         let differences = (0..LISTED_FILES + 7)
             .map(|index| FileDifference {
@@ -3618,6 +3633,98 @@ mod tests {
         assert!(checked.checked_files >= 15, "{checked:?}");
         assert_eq!(checked.checked_files, checked.identical_files);
         assert_eq!(checked.state_rows, rows.len());
+    }
+
+    fn stored_form_readback_reaches_the_patch_refusal() -> Result<()> {
+        use super::super::{
+            BulkStageRow, FormImports, FormWarnings, mssql_compile_axes_from_metadata_xml,
+            offline_compile, original_source_tests::stored_form_edit,
+            parse_simple_metadata_xml_properties, prepare_form_body_row,
+        };
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        const PATH: &str = "Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml";
+        let work = scratch("stored-readback");
+        let tree = work.join("tree");
+        copy_tree(&fixture(), &tree);
+        let (original, edited) = stored_form_edit();
+        fs::write(at(&tree, PATH), original)?;
+        let mut rows = stage_rows(&tree);
+        fs::write(at(&tree, PATH), edited)?;
+        let metadata = at(&tree, "Catalogs/CorpusList/Forms/ListForm.xml");
+        let descriptor = fs::read(&metadata)?;
+        let properties = parse_simple_metadata_xml_properties(&descriptor)?;
+        let axes = mssql_compile_axes_from_metadata_xml(&descriptor)?;
+        let key = format!("{}.0", properties.uuid);
+        let base = HashMap::from([(key.clone(), rows[&key].clone())]);
+        let mut forms = FormImports::new(&tree);
+        forms.staged_readback = Some(Default::default());
+        let prepared = offline_compile::with_test_rows(&tree, base, |sql| {
+            prepare_form_body_row(
+                sql,
+                "",
+                &metadata,
+                &descriptor,
+                &properties,
+                Some(&MetadataSourceContext::new(tree.clone())),
+                &axes,
+                Some(FormWarnings::Patch(&forms)),
+            )
+        })?;
+        assert_eq!(prepared.len(), 1);
+        for body in prepared {
+            rows.insert(body.body_id, body.blob);
+        }
+        let args = Cli::try_parse_from([
+            "ibcmd-rs",
+            "mssql-stage-source-objects",
+            "--database",
+            "TestDb",
+            "--source-root",
+            tree.to_str().unwrap(),
+            "--file",
+            PATH,
+        ])?;
+        let Commands::MssqlStageSourceObjects(args) = args.command else {
+            unreachable!();
+        };
+        let manifest = crate::source::scan_sources(&tree)?;
+        let staged = rows
+            .iter()
+            .map(|(file_name, blob)| BulkStageRow {
+                file_name,
+                blob,
+                requires_config_row: false,
+            })
+            .collect::<Vec<_>>();
+        let message = refusal(verify_patch_stage(
+            StageKind::SparsePatch,
+            &args,
+            StateBase::Nothing,
+            &manifest,
+            None,
+            &staged,
+            (
+                &[],
+                &[],
+                forms.staged_readback.unwrap().into_inner().unwrap(),
+            ),
+        ));
+        for detail in [
+            PATH,
+            "Missing.xml",
+            "Editor",
+            "DataPath",
+            "TextColor",
+            "BackColor",
+            "Font",
+            "Added",
+        ] {
+            assert!(message.contains(detail), "missing {detail} in {message}");
+        }
+        assert!(!message.contains("--no-verify"));
+        Ok(())
     }
 
     fn a_change_the_stage_does_not_carry_is_refused_and_named() {
@@ -3970,6 +4077,7 @@ mod tests {
         fresh_charts_keep_separate_section_synonyms();
         fresh_import_omits_only_the_empty_translation();
         fresh_stages_verify_a_formatted_empty_catalog_synonym();
+        stored_form_readback_reaches_the_patch_refusal().unwrap();
         a_stage_that_exports_back_to_its_tree_passes();
         a_change_the_stage_does_not_carry_is_refused_and_named();
         a_change_the_stage_carries_passes();

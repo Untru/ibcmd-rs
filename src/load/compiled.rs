@@ -537,6 +537,7 @@ pub(crate) fn load_compiled(
     let extension = base_rows.contains_key("configinfo") && !base_rows.contains_key("root");
     let mut edit = compile_edit(edited, base_rows, diff, keys, context, forms)?;
     report.applied = applied_paths(diff, &edit.retained);
+    report.stored_forms = forms.compatibility_layouts();
     report.warnings.extend(edit.warnings);
     for (owner, body, stored) in template_owners {
         if edit.rows.contains_key(body) && !is_dropped(&edit.dropped, owner) {

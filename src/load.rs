@@ -364,6 +364,7 @@ pub struct LoadReport {
     /// The tree's files whose text was loaded, sorted.
     pub applied: Vec<String>,
     pub(crate) added_forms: Vec<String>,
+    stored_forms: BTreeSet<String>,
     /// The objects compiled from the tree (edits a module overlay cannot
     /// carry), as source prefixes: `Catalogs/Товары`, `Configuration.xml`.
     pub compiled_objects: Vec<String>,
@@ -726,7 +727,10 @@ fn verify_loaded(
                                 |name| context.index.generated_types.contains_key(name),
                             )
                         }));
-                if !matches && path.ends_with(FORM_XML_SUFFIX) {
+                if !matches
+                    && path.ends_with(FORM_XML_SUFFIX)
+                    && (differ.len() < LISTED_PATHS || report.stored_forms.contains(path))
+                {
                     let details = ibcmd_form_writer::form_readback_differences(&mine, &theirs)
                         .unwrap_or_else(|error| vec![format!("{error:#}")]);
                     if !details.is_empty() {
@@ -751,7 +755,9 @@ fn verify_loaded(
     }
     Err(anyhow::anyhow!(
         "the loaded file does not export back to the edited tree -- the compiler does not write these faithfully yet, so nothing was written: {}{}",
-        differ.iter().take(LISTED_PATHS).cloned().collect::<Vec<_>>().join(", "),
+        differ.iter().enumerate()
+            .filter(|(i, path)| *i < LISTED_PATHS || report.stored_forms.contains(*path))
+            .map(|(_, path)| path.as_str()).collect::<Vec<_>>().join(", "),
         form_details.concat()
     )
     .into())

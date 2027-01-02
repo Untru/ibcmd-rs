@@ -4684,6 +4684,7 @@ fn stage_source_objects_patch(
                 false,
             );
             let verified = timed_stage_step("verify the staged state", || {
+                let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
                 stage_guard::verify_patch_stage(
                     if verify_sparse_patch {
                         stage_guard::StageKind::SparsePatch
@@ -4691,7 +4692,12 @@ fn stage_source_objects_patch(
                         stage_guard::StageKind::Patch
                     },
                     args,
-                    &sql,
+                    stage_guard::state_base(
+                        base_dir.as_deref(),
+                        Some(&sql),
+                        &args.database,
+                        prefetched_base_rows(&args.database),
+                    ),
                     &manifest,
                     original,
                     &staged,
@@ -7730,6 +7736,7 @@ fn prepare_form_body_row(
         match crate::mssql_dump::extract_import_form_xml(
             &packed.blob,
             ibcmd_form_writer::form::load_8_5_1::is_xml_2_21_form(&form_xml),
+            descriptor_adopted,
         )
         .with_context(|| format!("{}: {detail}", failure()))?
         {

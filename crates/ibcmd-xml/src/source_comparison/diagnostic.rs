@@ -294,41 +294,50 @@ fn needs_names(property: &str, requested: &str, actual: &str) -> bool {
 // A type changes tag and a role changes its sibling key. Remove only
 // corresponding groups before numbering the other siblings. The missing
 // index cannot establish a pairing within a group.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Reference {
     Type,
     Role,
 }
 
-fn reference(element: &XmlElement, exported: bool) -> Option<Reference> {
+fn role_name(element: &XmlElement) -> Option<&str> {
+    if element.name().local() != "Value" {
+        return None;
+    }
+    element.attributes().iter().find_map(|attr| {
+        matches!(attr.kind(), crate::AttributeKind::Ordinary(name) if name.raw() == "name")
+            .then(|| attr.value())
+    })
+}
+
+fn named_reference(element: &XmlElement) -> Option<Reference> {
     match element.name().local() {
-        "TypeId" if exported && uuid(scalar(element)) => Some(Reference::Type),
         "Type" | "TypeSet"
-            if !exported
-                && scalar(element).starts_with("cfg:")
-                && scalar(element).contains('.') =>
+            if scalar(element).starts_with("cfg:") && scalar(element).contains('.') =>
         {
             Some(Reference::Type)
         }
-        "Value" => element.attributes().iter().find_map(|attr| {
-            (matches!(attr.kind(), crate::AttributeKind::Ordinary(name) if name.raw() == "name")
-                && if exported {
-                    uuid(attr.value())
-                } else {
-                    attr.value().starts_with("Role.")
-                })
-            .then_some(Reference::Role)
-        }),
+        _ if role_name(element).is_some_and(|name| name.starts_with("Role.")) => {
+            Some(Reference::Role)
+        }
         _ => None,
     }
 }
 
-fn reference_count(element: &XmlElement, kind: Reference, exported: bool) -> usize {
-    element
-        .children()
-        .iter()
-        .filter(|node| matches!(node, XmlNode::Element(child) if reference(child, exported) == Some(kind)))
-        .count()
+fn reference_id(element: &XmlElement) -> Option<(Reference, &str)> {
+    let (kind, id) = if element.name().local() == "TypeId" {
+        (Reference::Type, scalar(element))
+    } else {
+        (Reference::Role, role_name(element)?)
+    };
+    uuid(id).then_some((kind, id))
+}
+
+fn children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+    element.children().iter().filter_map(|node| match node {
+        XmlNode::Element(child) => Some(child),
+        _ => None,
+    })
 }
 
 fn compare_form(
@@ -386,14 +395,30 @@ fn compare_form(
                 differences.push(path.clone());
             }
         }
+        // A request can mix explicit identifiers and names. Keep the
+        // explicit identifiers in the ordinary comparison, including the
+        // permissions attached to a particular role.
+        let mut explicit = BTreeSet::new();
         let mut skip = Vec::new();
         if without_names {
+            explicit.extend(children(left).filter_map(reference_id));
+        }
+        let unnamed = |element: &XmlElement| {
+            reference_id(element)
+                .filter(|id| !explicit.contains(id))
+                .map(|(kind, _)| kind)
+        };
+        if without_names {
             for kind in [Reference::Type, Reference::Role] {
-                let named = reference_count(left, kind, false);
+                let named = children(left)
+                    .filter(|child| named_reference(child) == Some(kind))
+                    .count();
                 if named == 0 {
                     continue;
                 }
-                let ids = reference_count(right, kind, true);
+                let ids = children(right)
+                    .filter(|child| unnamed(child) == Some(kind))
+                    .count();
                 if ids > 0 {
                     unchecked += named.min(ids);
                     skip.push(kind);
@@ -408,11 +433,12 @@ fn compare_form(
                 }
             }
         }
-        let omit = |child: &XmlElement, exported| {
-            !skip.is_empty() && reference(child, exported).is_some_and(|kind| skip.contains(&kind))
-        };
-        let expected = form_children(left, |child| omit(child, false));
-        let found = form_children(right, |child| omit(child, true));
+        let expected = form_children(left, |child| {
+            !skip.is_empty() && named_reference(child).is_some_and(|kind| skip.contains(&kind))
+        });
+        let found = form_children(right, |child| {
+            !skip.is_empty() && unnamed(child).is_some_and(|kind| skip.contains(&kind))
+        });
         let mut by_key: HashMap<_, _> = found
             .iter()
             .enumerate()
@@ -470,6 +496,20 @@ mod tests {
         }
         let strict = form_readback_differences(source.as_bytes(), back.as_bytes()).unwrap();
         assert!(strict.iter().any(|path| path.contains("DataPath")));
+
+        let mixed = |xml: &str, value: bool| {
+            xml.replace("</UserVisible>", &format!(
+                r#"<xr:Value name="bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb">{value}</xr:Value></UserVisible>"#
+            ))
+        };
+        let (changes, unchecked) = form_readback_without_names(
+            mixed(source, false).as_bytes(),
+            mixed(&back, true).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unchecked, 6);
+        assert_eq!(changes.len(), 6, "{changes:?}");
+        assert!(changes.iter().any(|path| path.contains("bbbbbbbb-")));
     }
 
     #[test]
