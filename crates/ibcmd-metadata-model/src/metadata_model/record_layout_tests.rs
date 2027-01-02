@@ -3,6 +3,30 @@ mod descriptor_report;
 use descriptor_report::report;
 
 #[test]
+fn standalone_report_revision_follows_each_dialect() -> anyhow::Result<()> {
+    use super::{DescriptorContext, brace::parse_row, compile_descriptor};
+    use std::path::Path;
+
+    let path = Path::new("Reports/FilterProbeReport.xml");
+    for (version, tag) in [
+        ("2.20", "19"),
+        ("2.21", "20"),
+        ("2.22", "21"),
+        ("2.20", "19"),
+    ] {
+        let cx = DescriptorContext::standalone(version);
+        let xml = report(version);
+        let row = parse_row(&compile_descriptor("Report", path, xml.as_bytes(), &cx)?)?;
+        assert_eq!(
+            row.at(&[1, 0]).and_then(|n| n.as_atom()),
+            Some(tag),
+            "{version}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn report_reference_edits_upgrade_only_when_the_field_needs_it() -> anyhow::Result<()> {
     use super::{DescriptorContext, RecordLayout, brace::parse_row, compile_target_descriptor};
     use ibcmd_format_schema::ProfileId::{V8_3_27, V8_5_1, V8_5_4};
