@@ -70,14 +70,20 @@ report any compatibility patch for missing inputs or layout defaults.
 - **THEN** the missing input remains typed through import
 - **AND** a malformed file or unknown member alone cannot authorize a stored edit
 
+#### Scenario: Platform chart colour
+- **GIVEN** a chart colour with a platform style name
+- **WHEN** the configuration has no style of that name
+- **THEN** the native writer uses the platform colour
+- **AND** a present configuration style takes precedence and must be readable
+
 #### Scenario: A native rewrite in a stored edit
 - **GIVEN** a stored edit with duplicate handlers or an automatic button background
-- **WHEN** the staged form passes ordinary import comparison
+- **WHEN** the XML nodes match in order after handler projection and import normalization
 - **THEN** verification accepts it with the ordinary handler warnings
 
 #### Scenario: A verified stored edit skips requested changes
 - **GIVEN** a missing input that permits a stored edit
-- **WHEN** ordinary import comparison detects a difference
+- **WHEN** the normalized XML nodes differ, including a swap of controls with different tags
 - **THEN** verification refuses the stage and names the missing input
 - **AND** it lists all remaining differences against the normalized request
 - **AND** only compatibility forms bypass the file listing limit
@@ -88,12 +94,13 @@ report any compatibility patch for missing inputs or layout defaults.
 - **THEN** it warns about every comparable difference and continues
 - **AND** it counts references requiring names separately from differences
 
-#### Scenario: A list appearance requires a name
-- **GIVEN** a valid stored list with a font or picture reference that needs a name
-- **WHEN** that missing name alone prevents readback without stage verification
-- **THEN** the import continues with a warning identifying the unresolvable reference
+#### Scenario: Comparison fails without verification
+- **GIVEN** a successful stored edit in an unverified SQL or file load
+- **WHEN** export without names or comparison fails for any reason
+- **THEN** the load continues with a "could not compare: <reason>" warning
+- **AND** a refusal by the stored writer itself still stops the load
 
-#### Scenario: A damaged stored edit
-- **GIVEN** a partial row that supports an isolated range edit
-- **WHEN** a malformed reference or other damage prevents export
-- **THEN** staging refuses the row even without stage verification
+#### Scenario: Verified export fails
+- **GIVEN** a stored edit in a verified SQL or file load
+- **WHEN** the complete export with names fails
+- **THEN** verification refuses the load and reports the reason for the stored edit

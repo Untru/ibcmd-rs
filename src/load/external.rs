@@ -97,6 +97,7 @@ pub(super) fn load_external(
     }
     let mut internal = TreeDiff::default();
     let mut internal_forms = crate::mssql::FormImports::new(&scratch.0);
+    internal_forms.staged_readback = forms.staged_readback.is_some().then(Default::default);
     for (paths, into) in [
         (&diff.changed, &mut internal.changed),
         (&diff.added, &mut internal.added),

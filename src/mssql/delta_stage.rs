@@ -574,9 +574,8 @@ pub(crate) struct FormImports {
     root: std::path::PathBuf,
     matching: HashMap<String, (String, bool)>,
     warnings: std::sync::Mutex<BTreeMap<String, FormWarning>>,
-    // Only the verified SQL route can defer comparison to the export
-    // with all metadata names, sidecars and the selected XML dialect.
-    pub(super) staged_readback: Option<std::sync::Mutex<BTreeMap<String, String>>>,
+    // Verified SQL and file loads compare the complete export with names.
+    pub(crate) staged_readback: Option<std::sync::Mutex<BTreeMap<String, String>>>,
 }
 
 impl FormImports {

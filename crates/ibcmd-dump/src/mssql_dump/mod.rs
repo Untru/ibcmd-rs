@@ -278,8 +278,8 @@ pub(crate) use form_body_entry::render_form_body_xml_offline;
 pub use form_body_entry::trace_form_body_with_context;
 #[doc(hidden)]
 pub use form_body_entry::{
-    ImportFormReadback, extract_form_body_xml, extract_form_body_xml_strict,
-    extract_import_form_xml, unpack_form_body_module_text,
+    extract_form_body_xml, extract_form_body_xml_strict, extract_import_form_xml,
+    unpack_form_body_module_text,
 };
 
 #[doc(hidden)]

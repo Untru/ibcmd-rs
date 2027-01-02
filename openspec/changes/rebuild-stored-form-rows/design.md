@@ -92,25 +92,29 @@ Further acceptance boundaries outside the diagnostic count:
   or missing declaration could pass if ignored by the former edit. Each
   now fails when it causes the native refusal. A failed item file read
   during the no-tree retry also fails the import.
-- An earlier missing input can hide later invalid values. A damaged
-  result, including a synthetic short root 59, fails readback even when
-  stage verification is off. A missing name has separate handling below.
+- An earlier missing input can hide later invalid values. With verification
+  off, an edit can therefore leave damage that prevents export. For example,
+  the single-row comparison warns about a short root 59 without its trailer.
 - Missing rows, destination admission, 2.22, non-default handlers and the
   offline adopted-form adapter do not gain a new range fallback.
 
 ## Stored edits and verification
 
 The native writer preserves a missing file through constant, register
-record set, composite owner, chart style and command group lookups. A
+record set, composite owner, defined type, chart style and command group
+lookups. Chart colours first use the configuration style. Only an absent
+style allows a platform colour of the same name to take its place. A
 successful alternative supplies the owner. Only a search in which every
 candidate returned NotFound qualifies as a missing file. An unknown member
 of a found owner, a malformed file or an unclassified failure cannot by
 itself authorize a stored edit.
 
-When SQL stage verification runs, the import records each compatibility
-form path and the reason for the edit. It compares the staged export in
-the requested scope using the ordinary import rules, including handler
-projection and native defaults such as an automatic button background.
+Verified SQL and file loads record each compatibility form and the reason
+for the edit. They defer comparison to the complete export with names.
+An export failure stops the load. SQL compares XML nodes in order after
+handler projection and normalization of native defaults such as an
+automatic button background. Swapping controls with different tags still
+changes the layout.
 Only a mismatch triggers a detailed comparison of the normalized request.
 The refusal includes the missing input and every remaining difference for
 that form. If the export itself fails, it includes the recorded reasons.
@@ -119,8 +123,8 @@ as usual. Only compatibility forms are also listed beyond those limits.
 A selected file import with changed objects and no Configuration.xml
 requires verification even with --no-verify or IBCMD_RS_STAGE_VERIFY=0.
 
-Without a verification stage, the import reads the edited row once with
-empty name indexes. It uses the requested XML profile and the adoption
+Without verification, SQL and file loads read the edited row once with
+empty name indexes. The reader uses the requested XML profile and adoption
 facts, including an embedded BaseForm when present. The 2.21 profile keeps
 the table events OnHover and OnSelectedRowsSetChange by name.
 
@@ -130,12 +134,10 @@ the table events OnHover and OnSelectedRowsSetChange by name.
   under "not checked, no names". It compares explicit identifiers,
   literal properties, missing elements and changes in group size. It
   does not infer a mapping between named roles or types and UUIDs.
-- A dynamic list's conditional appearance may need a style item font or
-  common picture name to produce XML. The diagnostic pass retains a valid
-  unresolved reference internally while validating the remaining form.
-  If that is the only obstacle, the warning says "could not compare" and
-  identifies the reference. No such XML is published. Malformed references,
-  opaque records and other export failures still stop the import.
+- Once the guarded edit succeeds, any failure to export or compare that
+  row produces "could not compare: <reason>" and the load continues.
+  This includes malformed references and opaque records. A failed edit
+  itself still stops the load with both the edit and native writer errors.
 
 A fresh table without handlers can omit the empty picture path. Rebuilding
 over a stored row can add `{"S",""}` in that position. This difference in

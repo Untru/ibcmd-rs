@@ -207,11 +207,7 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
     );
     let table =
         ibcmd_form_writer::pack_native_form_body_blob_through(events.as_bytes(), None, None, None)?;
-    let crate::mssql_dump::ImportFormReadback::Xml(modern) =
-        crate::mssql_dump::extract_import_form_xml(&table.blob, true, false)?
-    else {
-        anyhow::bail!("table events require no object names");
-    };
+    let modern = crate::mssql_dump::extract_import_form_xml(&table.blob, true, false)?;
     let modern = std::str::from_utf8(&modern)?;
     for name in ["OnHover", "OnSelectedRowsSetChange"] {
         assert!(
@@ -609,7 +605,76 @@ fn missing_input_survives_the_writer_but_damage_and_unknown_members_do_not() -> 
 }
 
 #[test]
-fn stored_list_without_style_names_warns_but_a_broken_reference_refuses() -> Result<()> {
+fn stored_empty_choice_ref_requires_names_only_for_verification() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
+    let original = field_form(
+        "2.20",
+        "Object",
+        "xs:string",
+        r#"<ChoiceParameters xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+        <app:item name="Filter.State"><app:value xsi:type="FormChoiceListDesTimeValue">
+        <Presentation/><Value xsi:type="xr:DesignTimeRef">Catalog.State.EmptyRef</Value>
+        </app:value></app:item></ChoiceParameters>"#,
+    );
+    let request = original.replace(
+        "<ContextMenu",
+        r#"<UserVisible><xr:Common>true</xr:Common><xr:Value name="Role.Missing">false</xr:Value></UserVisible><ContextMenu"#,
+    );
+    fixture.write("CommonForms/Item/Ext/Form.xml", request.as_bytes());
+    let module = b"// edited";
+    fixture.write("CommonForms/Item/Ext/Form/Module.bsl", module);
+    let mut source = fixture.source();
+    source.set_external_references(
+        [(
+            "CatalogRef.State".into(),
+            "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa".into(),
+        )]
+        .into(),
+        Default::default(),
+    );
+    let stored = ibcmd_form_writer::pack_native_form_body_blob_through(
+        original.as_bytes(),
+        None,
+        Some(&source),
+        None,
+    )?;
+    let _ = ibcmd_form_writer::form_body_base_free_blockers_with_resolver(
+        request.as_bytes(),
+        true,
+        0,
+        true,
+    )?;
+    let previous = ibcmd_form_writer::pack_form_body_blob_from_form_xml_through(
+        &stored.blob,
+        request.as_bytes(),
+        Some(module),
+        Some(&source),
+        None,
+    )?;
+    let forms = FormImports::new(&fixture.0);
+    let stage = |forms: &FormImports| {
+        stage_field_with_warnings(&fixture, &stored.blob, Some(&source), Some(forms))
+    };
+    assert_eq!(stage(&forms)?, previous.blob);
+    let warning = forms.warnings_for(|_| true).join("\n");
+    for expected in [
+        "Missing.xml",
+        "could not compare:",
+        "OpaqueChoiceParameters",
+    ] {
+        assert!(warning.contains(expected), "{warning}");
+    }
+    let mut forms = FormImports::new(&fixture.0);
+    forms.staged_readback = Some(Default::default());
+    assert_eq!(stage(&forms)?, previous.blob);
+    let warning = forms.warnings_for(|_| true).join("\n");
+    assert!(warning.contains("Missing.xml") && !warning.contains("could not compare"));
+    Ok(())
+}
+
+#[test]
+fn stored_list_readback_failures_warn_after_a_successful_edit() -> Result<()> {
     let fixture = Fixture::new();
     fixture.write("CommonForms/Item.xml", FIELD_DESCRIPTOR);
     let original = field_form("2.20", "Object", "xs:string", "")
@@ -682,10 +747,24 @@ fn stored_list_without_style_names_warns_but_a_broken_reference_refuses() -> Res
         "// edited"
     );
     let warning = forms.warnings_for(|_| true).join("\n");
-    for expected in ["Missing.xml", "could not compare", id] {
+    for expected in [
+        "Missing.xml",
+        "could not compare: cannot export stored Form.xml",
+    ] {
         assert!(warning.contains(expected), "{warning}");
     }
-    assert!(stage_field(&fixture, &row("broken")?, Some(&source)).is_err());
+    let broken = row("broken")?;
+    let forms = FormImports::new(&fixture.0);
+    let staged = stage_field_with_warnings(&fixture, &broken, Some(&source), Some(&forms))?;
+    assert_eq!(
+        crate::module_blob::parse_form_body_blob(&staged)?.module_text,
+        "// edited"
+    );
+    let warning = forms.warnings_for(|_| true).join("\n");
+    assert!(
+        warning.contains("could not compare: cannot export stored Form.xml"),
+        "{warning}"
+    );
     Ok(())
 }
 
@@ -955,11 +1034,7 @@ fn sql_adopted_form_resolves_main_bindings_and_rebuilds_the_snapshot() -> Result
         declarations.as_bytes(),
     )?;
     if snapshot {
-        let crate::mssql_dump::ImportFormReadback::Xml(xml) =
-            crate::mssql_dump::extract_import_form_xml(&stored.blob, false, true)?
-        else {
-            anyhow::bail!("the stored base form needs no list references");
-        };
+        let xml = crate::mssql_dump::extract_import_form_xml(&stored.blob, false, true)?;
         let xml = std::str::from_utf8(&xml)?;
         assert!(xml.contains("<BaseForm") && xml.contains("InheritedBar"));
     }

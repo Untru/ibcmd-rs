@@ -1001,7 +1001,7 @@ fn load_onto_base_with_context(
         Some(paths) => paths,
         None => hidden_forms(base, &keys, None)?,
     };
-    let forms = include_hidden_forms(edited, &mut diff, hidden)?;
+    let mut forms = include_hidden_forms(edited, &mut diff, hidden)?;
     let plan = classify(&diff, &keys);
     let mut report = LoadReport {
         added_forms: diff
@@ -1041,6 +1041,7 @@ fn load_onto_base_with_context(
         // exposing it. Keep the original filename suffix for the exporter.
         // IBCMD_RS_LOAD_NO_VERIFY=1 still allows offline compiler diagnostics.
         let verify = main.is_some() || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
+        forms.staged_readback = verify.then(Default::default);
         let staging = if verify {
             let directory = output.with_file_name(format!(".ibcmd-load-{}", uuid::Uuid::new_v4()));
             let staging = scratch_scope.create(directory).with_context(|| {

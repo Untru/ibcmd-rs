@@ -38,22 +38,12 @@ pub fn extract_form_body_xml_strict(
     extract_form_body_xml_with_profile(bytes, object_refs, true)
 }
 
-#[doc(hidden)]
-pub enum ImportFormReadback {
-    Xml(Vec<u8>),
-    MissingName(String),
-}
-
 /// Read a stored compatibility edit without a configuration export. A
 /// modern request needs the appended 8.5 properties as well as the layout.
 #[doc(hidden)]
-pub fn extract_import_form_xml(
-    bytes: &[u8],
-    xml_2_21: bool,
-    adopted: bool,
-) -> Result<ImportFormReadback> {
+pub fn extract_import_form_xml(bytes: &[u8], xml_2_21: bool, adopted: bool) -> Result<Vec<u8>> {
     use ibcmd_form_body::form_body::{
-        DetailedFormBodyExtraction, FormSchemaWriteError, extract_form_body_xml_for_dialect,
+        DetailedFormBodyExtraction, extract_form_body_xml_for_dialect,
     };
     use ibcmd_form_body::layout_8_5_1::{down_convert_form_body_8_5_1, is_form_body_8_5_1};
 
@@ -89,8 +79,7 @@ pub fn extract_import_form_xml(
         None,
         active_form_extension_export(),
     )
-    .with_dcs_profiles(adapter.provider_id().clone(), target)
-    .diagnose_missing_names();
+    .with_dcs_profiles(adapter.provider_id().clone(), target);
     let (adoption_body, export_8_5) =
         super::form_extension::form_export_layout(version, body.parsed(), layout);
     let adoption = super::form_extension::form_adoption(
@@ -118,21 +107,18 @@ pub fn extract_import_form_xml(
             }
         })?;
     match result {
-        Some(DetailedFormBodyExtraction::Emitted { xml, .. }) => {
-            Ok(ImportFormReadback::Xml(if xml_2_21 {
-                super::source_assets::source_xml_file_bytes(xml, version)
-            } else {
-                xml.into_bytes()
-            }))
-        }
-        Some(DetailedFormBodyExtraction::Rejected {
-            error: FormSchemaWriteError::MissingListReference { reference },
-            ..
-        }) => Ok(ImportFormReadback::MissingName(reference)),
+        Some(DetailedFormBodyExtraction::Emitted { xml, .. }) => Ok(if xml_2_21 {
+            super::source_assets::source_xml_file_bytes(xml, version)
+        } else {
+            xml.into_bytes()
+        }),
         Some(DetailedFormBodyExtraction::Rejected { error, .. }) => {
             anyhow::bail!("cannot export stored Form.xml: {error:?}")
         }
-        _ => anyhow::bail!("cannot export stored Form.xml"),
+        Some(DetailedFormBodyExtraction::OpaqueNotEmitted { .. }) => {
+            anyhow::bail!("cannot export stored Form.xml: opaque choice list")
+        }
+        None => anyhow::bail!("cannot export stored Form.xml: form reader returned no result"),
     }
 }
 
