@@ -158,13 +158,19 @@ pub fn readback_difference(source: &[u8], exported: &[u8]) -> Option<String> {
 
 // Name sibling controls independently of their position. Otherwise a single
 // insertion looks like a change to every property of the following controls.
-fn form_children(element: &XmlElement) -> Vec<(String, &XmlElement)> {
+fn form_children(
+    element: &XmlElement,
+    skip: impl Fn(&XmlElement) -> bool,
+) -> Vec<(String, &XmlElement)> {
     let mut counts = HashMap::new();
     let mut children = Vec::new();
     for node in element.children() {
         let XmlNode::Element(child) = node else {
             continue;
         };
+        if skip(child) {
+            continue;
+        }
         let mut key = child.name().raw().to_owned();
         for attr in ["name", "id"] {
             if let Some(value) = child
@@ -209,7 +215,7 @@ fn form_content(
 fn missing_subtree(changes: &mut Vec<String>, path: String, element: &XmlElement) {
     let mut pending = vec![(path, element)];
     while let Some((path, element)) = pending.pop() {
-        for (key, child) in form_children(element) {
+        for (key, child) in form_children(element, |_| false) {
             pending.push((format!("{path}/{key}"), child));
         }
         changes.push(path);
@@ -222,7 +228,116 @@ pub fn form_readback_differences(
     source: &[u8],
     exported: &[u8],
 ) -> Result<Vec<String>, crate::XmlError> {
+    compare_form(source, exported, false).map(|(changes, _)| changes)
+}
+
+/// Diagnostic only. Without an index a physical reference cannot prove
+/// loss of a symbolic one. Literal changes and absent properties still can.
+pub fn form_readback_without_names(
+    source: &[u8],
+    exported: &[u8],
+) -> Result<(Vec<String>, usize), crate::XmlError> {
+    compare_form(source, exported, true)
+}
+
+fn scalar(element: &XmlElement) -> &str {
+    match element.children() {
+        [XmlNode::Text(text)] => text.value().trim(),
+        _ => "",
+    }
+}
+
+fn uuid(value: &str) -> bool {
+    value.len() == 36
+        && ibcmd_core::identity::ObjectUuid::parse(&value.to_ascii_lowercase()).is_ok()
+}
+
+fn physical(value: &str) -> bool {
+    uuid(value)
+        || value
+            .split_once(':')
+            .is_some_and(|(code, id)| code.parse::<i64>().is_ok() && uuid(id))
+}
+
+fn needs_names(property: &str, requested: &str, actual: &str) -> bool {
+    if requested.is_empty() || physical(requested) {
+        return false;
+    }
+    if property.ends_with("DataPath") || property == "Attribute" {
+        let path = |value: &str| {
+            value
+                .split('/')
+                .all(|part| part.parse::<i64>().is_ok() || physical(part))
+        };
+        return path(actual) && !path(requested);
+    }
+    physical(actual)
+        && ((requested.starts_with("style:")
+            && (property == "ref" || property == "value" || property.ends_with("Color")))
+            || (requested.starts_with("cfg:") && matches!(property, "Type" | "TypeSet" | "value"))
+            || (requested.contains('.')
+                && matches!(
+                    property,
+                    "Command"
+                        | "CommandName"
+                        | "CommandGroup"
+                        | "Ref"
+                        | "Item"
+                        | "ChoiceForm"
+                        | "SettingsStorage"
+                        | "MainTable"
+                        | "Type"
+                        | "TypeSet"
+                )))
+}
+
+// A type changes tag and a role changes its sibling key. Remove only
+// corresponding groups before numbering the other siblings. The missing
+// index cannot establish a pairing within a group.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reference {
+    Type,
+    Role,
+}
+
+fn reference(element: &XmlElement, exported: bool) -> Option<Reference> {
+    match element.name().local() {
+        "TypeId" if exported && uuid(scalar(element)) => Some(Reference::Type),
+        "Type" | "TypeSet"
+            if !exported
+                && scalar(element).starts_with("cfg:")
+                && scalar(element).contains('.') =>
+        {
+            Some(Reference::Type)
+        }
+        "Value" => element.attributes().iter().find_map(|attr| {
+            (matches!(attr.kind(), crate::AttributeKind::Ordinary(name) if name.raw() == "name")
+                && if exported {
+                    uuid(attr.value())
+                } else {
+                    attr.value().starts_with("Role.")
+                })
+            .then_some(Reference::Role)
+        }),
+        _ => None,
+    }
+}
+
+fn reference_count(element: &XmlElement, kind: Reference, exported: bool) -> usize {
+    element
+        .children()
+        .iter()
+        .filter(|node| matches!(node, XmlNode::Element(child) if reference(child, exported) == Some(kind)))
+        .count()
+}
+
+fn compare_form(
+    source: &[u8],
+    exported: &[u8],
+    without_names: bool,
+) -> Result<(Vec<String>, usize), crate::XmlError> {
     use std::collections::{BTreeMap, BTreeSet};
+    let mut unchecked = 0;
     let a = XmlReader::from_slice(source)?;
     let b = XmlReader::from_slice(exported)?;
     let used = used_prefixes(a.root(), b.root());
@@ -245,6 +360,14 @@ pub fn form_readback_differences(
             .collect::<BTreeSet<_>>()
         {
             if requested.get(key) != actual.get(key) {
+                if without_names
+                    && key == "a:ref"
+                    && let (Some(request), Some(value)) = (requested.get(key), actual.get(key))
+                    && needs_names("ref", request, value)
+                {
+                    unchecked += 1;
+                    continue;
+                }
                 let name = match key.split_once(':') {
                     Some(("n", "")) => "xmlns".to_owned(),
                     Some(("n", prefix)) => format!("xmlns:{prefix}"),
@@ -257,10 +380,39 @@ pub fn form_readback_differences(
         let preserve = preserve_space(left, inherited);
         let structural = !preserve && indentation(left.children()) && indentation(right.children());
         if form_content(left, structural) != form_content(right, structural) {
-            differences.push(path.clone());
+            if without_names && needs_names(left.name().local(), scalar(left), scalar(right)) {
+                unchecked += 1;
+            } else {
+                differences.push(path.clone());
+            }
         }
-        let expected = form_children(left);
-        let found = form_children(right);
+        let mut skip = Vec::new();
+        if without_names {
+            for kind in [Reference::Type, Reference::Role] {
+                let named = reference_count(left, kind, false);
+                if named == 0 {
+                    continue;
+                }
+                let ids = reference_count(right, kind, true);
+                if ids > 0 {
+                    unchecked += named.min(ids);
+                    skip.push(kind);
+                    if named != ids {
+                        let property = if kind == Reference::Role {
+                            "roles"
+                        } else {
+                            "types"
+                        };
+                        differences.push(format!("{path} {property} count"));
+                    }
+                }
+            }
+        }
+        let omit = |child: &XmlElement, exported| {
+            !skip.is_empty() && reference(child, exported).is_some_and(|kind| skip.contains(&kind))
+        };
+        let expected = form_children(left, |child| omit(child, false));
+        let found = form_children(right, |child| omit(child, true));
         let mut by_key: HashMap<_, _> = found
             .iter()
             .enumerate()
@@ -285,12 +437,40 @@ pub fn form_readback_differences(
         }
     }
     differences.sort();
-    Ok(differences)
+    Ok((differences, unchecked))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unnamed_references_do_not_hide_literal_or_structural_losses() {
+        let id = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let source = r#"<Form xmlns:v8="urn:core" xmlns:xr="urn:readable"><Type><v8:Type>cfg:CatalogRef.Entry</v8:Type><v8:Type>xs:string</v8:Type></Type>
+            <DataPath>Object.Code</DataPath><CommandName>CommonCommand.Run</CommandName>
+            <Picture><xr:Ref>CommonPicture.Icon</xr:Ref></Picture>
+            <UserVisible><xr:Value name="Role.View">false</xr:Value></UserVisible>
+            <Font ref="style:Face" bold="true"/><Width>10</Width><TextColor>#112233</TextColor>
+            <Title>Changed</Title><InputField name="Added"/></Form>"#;
+        let back = format!(
+            r#"<Form xmlns:v8="urn:core" xmlns:xr="urn:readable"><Type><v8:TypeId>{id}</v8:TypeId><v8:Type>xs:string</v8:Type></Type>
+            <DataPath>1/-2</DataPath><CommandName>0:{id}</CommandName>
+            <Picture><xr:Ref>0:{id}</xr:Ref></Picture>
+            <UserVisible><xr:Value name="{id}">false</xr:Value></UserVisible>
+            <Font ref="0:{id}" bold="false"/><Width>11</Width><TextColor>0:{id}</TextColor>
+            <Title>{id}</Title></Form>"#
+        );
+        let (changes, unchecked) =
+            form_readback_without_names(source.as_bytes(), back.as_bytes()).unwrap();
+        assert_eq!(unchecked, 6);
+        assert_eq!(changes.len(), 5, "{changes:?}");
+        for property in ["@bold", "Width", "TextColor", "Title", "Added"] {
+            assert!(changes.iter().any(|path| path.contains(property)));
+        }
+        let strict = form_readback_differences(source.as_bytes(), back.as_bytes()).unwrap();
+        assert!(strict.iter().any(|path| path.contains("DataPath")));
+    }
 
     #[test]
     fn form_differences_follow_named_siblings_and_keep_all_properties() {

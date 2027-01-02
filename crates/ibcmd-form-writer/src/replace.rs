@@ -148,6 +148,13 @@ pub fn form_readback_differences(request: &[u8], actual: &[u8]) -> Result<Vec<St
     )?)
 }
 
+pub fn form_readback_without_names(request: &[u8], actual: &[u8]) -> Result<(Vec<String>, usize)> {
+    Ok(ibcmd_xml::form_readback_without_names(
+        &comparison_xml(request),
+        &comparison_xml(actual),
+    )?)
+}
+
 pub fn replace_form_body_for_target(
     stored: &[u8],
     xml: &[u8],

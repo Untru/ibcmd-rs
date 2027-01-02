@@ -7737,11 +7737,15 @@ fn prepare_form_body_row(
                 detail.push_str(&format!(" -- could not compare: no name for {reference}"));
             }
             ImportFormReadback::Xml(actual) => {
-                let differences = ibcmd_form_writer::form_readback_differences(&form_xml, &actual)
-                    .with_context(|| format!("{}: {detail}", failure()))?;
+                let (differences, unchecked) =
+                    ibcmd_form_writer::form_readback_without_names(&form_xml, &actual)
+                        .with_context(|| format!("{}: {detail}", failure()))?;
                 if !differences.is_empty() {
                     detail.push_str(" -- Form.xml differs on readback: ");
                     detail.push_str(&differences.join(", "));
+                }
+                if unchecked != 0 {
+                    detail.push_str(&format!(" -- not checked, no names: {unchecked}"));
                 }
             }
         }

@@ -229,6 +229,11 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
     };
     assert!(pack(&named, Some(&source)).is_err());
     assert_eq!(stage(&source)?, original.blob);
+    let forms = FormImports::new(&fixture.0);
+    stage_field_with_warnings(&fixture, &original.blob, Some(&source), Some(&forms))?;
+    let warning = forms.warnings_for(|_| true).join("\n");
+    assert!(warning.contains("not checked, no names: 1"), "{warning}");
+    assert!(!warning.contains(role), "{warning}");
     let changed = named.replace(">false<", ">true<");
     fixture.write("CommonForms/Item/Ext/Form.xml", changed.as_bytes());
     source = fixture.source();
