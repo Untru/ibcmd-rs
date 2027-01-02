@@ -304,6 +304,7 @@ pub fn roundtrip_config(
     let after_apply_export = export_config_report(
         &ConnectionConfig {
             file_infobase: None,
+            file_platform: None,
             staging_platform: None,
             postgres_snapshot: None,
             dbms: config.dbms.clone(),

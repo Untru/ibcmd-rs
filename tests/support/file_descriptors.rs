@@ -1,6 +1,9 @@
 //! The target writer, the compatibility mode and the XML input are separate axes.
 
-use super::{db_path, export_empty, files, ok, run_without_platform, scratch};
+use super::{
+    db_path, export_empty, files, ok, run_without_platform, run_without_platform_with_config,
+    scratch,
+};
 use ibcmd_filedb::{ConfigHead, FileDb};
 use ibcmd_restructure::{
     brace::{Brace, parse_row_strict},
@@ -87,6 +90,75 @@ fn revisions(rows: &[Brace; 2], value: &str, report: &str) {
         Some(value)
     );
     assert_eq!(rows[1].at(&[1, 0]).and_then(Brace::as_atom), Some(report));
+}
+
+#[test]
+fn explicit_220_stages_classic_records_with_a_general_854_setting() {
+    use ibcmd_restructure::configuration_service::parse_root_plain;
+    use ibcmd_schema::configuration_root::ExtensionRootVersionLayout as Root;
+
+    let dir = scratch("file-explicit-220");
+    let db = dir.join("db");
+    let tree = dir.join("input");
+    create(&db, "8.3.27.2214");
+    source(&tree, "2.20", "Version8_3_27", "");
+    let settings = dir.join("ibcmd-rs.toml");
+    fs::write(&settings, "platform = \"8.5.4.2072\"\n").unwrap();
+    ok(&run_without_platform_with_config(
+        &[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            db_path(&db),
+            "--source-version=2.20".into(),
+            tree.into_os_string(),
+        ],
+        Some(&settings),
+    ));
+    revisions(&descriptors(&db, true), "0", "19");
+    let rows = FileDb::open(&db)
+        .unwrap()
+        .config_rows("CONFIGSAVE")
+        .unwrap();
+    let plain = |name: &str| {
+        let row = rows.iter().find(|row| row.file_name == name).unwrap();
+        inflate_complete_row(&row.binary).unwrap()
+    };
+    let id = parse_root_plain(&plain("root")).unwrap().configuration_uuid;
+    let configuration = parse_row_strict(&plain(&id)).unwrap();
+    let revision = configuration.at(&[
+        Root::ROOT_PROPERTIES_SECTION,
+        Root::SECTION_PAYLOAD,
+        Root::PAYLOAD_PROPERTIES,
+        Root::PROPERTIES_TAG,
+    ]);
+    assert_eq!(revision.and_then(Brace::as_atom), Some("68"));
+}
+
+#[test]
+fn explicit_221_base_free_sql_stage_accepts_851_mode_with_a_general_8327_setting() {
+    let dir = scratch("sql-explicit-221");
+    let tree = dir.join("input");
+    source(&tree, "2.21", "Version8_5_1", "<Color>auto</Color>");
+    let settings = dir.join("ibcmd-rs.toml");
+    fs::write(&settings, "platform = \"8.3.27\"\ndb-server = \"sql02\"\n").unwrap();
+    ok(&run_without_platform_with_config(
+        &[
+            "mssql-stage-source-objects".into(),
+            "--database=app".into(),
+            "--source-root".into(),
+            tree.into_os_string(),
+            "--source-version=2.21".into(),
+            "--base-free".into(),
+            "--script-only".into(),
+            "--replace-config-save".into(),
+            "--allow-non-lab".into(),
+            "--script-output".into(),
+            dir.join("stage.sql").into_os_string(),
+        ],
+        Some(&settings),
+    ));
+    assert!(dir.join("stage_bulk_rows.bcp").is_file());
 }
 
 #[test]

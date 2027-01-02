@@ -196,7 +196,10 @@ pub(crate) struct ConnectionConfig {
     pub xml_version_given: bool,
     /// The data file of a file infobase (`--db-path`); `None` for a DBMS.
     pub file_infobase: Option<PathBuf>,
-    /// Keep the exact staging target independently of the writer's XML dialect.
+    /// File stage visibility and publication warnings use the file binding
+    /// even when the import names only an XML dialect.
+    pub file_platform: Option<PlatformSpec>,
+    /// The platform selected for descriptor compilation during XML import.
     pub staging_platform: Option<PlatformSpec>,
     /// Retained only for this resolve/export operation; clones share one-use state.
     pub postgres_snapshot: Option<crate::mssql_dump::PostgresExportSnapshot>,
@@ -272,9 +275,6 @@ impl ConnectionConfig {
     pub(crate) fn targets_file_854(&self) -> Result<bool> {
         Ok(
             self.legacy_source_version()? == InfobaseConfigSourceVersion::V2_22
-                || self
-                    .staging_platform
-                    .is_some_and(|p| p.xml_version() == InfobaseConfigSourceVersion::V2_22)
                 || self
                     .legacy_adapter
                     .version_axes()
@@ -1361,6 +1361,7 @@ fn resolve_connection_with_guard(
         legacy_adapter,
         xml_version_given,
         file_infobase: None,
+        file_platform: None,
         staging_platform: None,
         postgres_snapshot: None,
         trust_server_certificate,
@@ -1369,26 +1370,6 @@ fn resolve_connection_with_guard(
     // A malformed PostgreSQL server is refused here, before the platform
     // probe reads the database through `dump_args`.
     config.postgres()?;
-    if matches!(request.need, PlatformNeed::Import { .. }) {
-        let legacy = config
-            .legacy_adapter
-            .version_axes()
-            .platform_build()
-            .map(|build| crate::platform::parse(&build.to_string()))
-            .transpose()?;
-        // A complete connection and explicit XML dialect need no defaults.
-        // Only a platform flag or JSON build identifies the target in that case.
-        config.staging_platform = if xml_version_given && defaults.loaded.is_none() {
-            request.platform.or(legacy)
-        } else {
-            crate::dropin::named_platform(
-                request.platform,
-                legacy,
-                DatabaseTarget::new(Some(&config.db_server), &config.db_name),
-                || defaults.get().cloned(),
-            )?
-        };
-    }
     settle_platform(&mut config, &request, &mut defaults)?;
     if matches!(
         request.need,
@@ -1466,14 +1447,15 @@ fn resolve_file_infobase(
         legacy_adapter,
         xml_version_given,
         file_infobase: Some(data_file),
-        staging_platform: request.platform,
+        file_platform: request.platform,
+        staging_platform: None,
         postgres_snapshot: None,
         trust_server_certificate: false,
     };
     if matches!(
         request.need,
         PlatformNeed::Publish | PlatformNeed::Import { .. }
-    ) && config.staging_platform.is_none()
+    ) && config.file_platform.is_none()
     {
         let legacy = config
             .legacy_adapter
@@ -1481,13 +1463,13 @@ fn resolve_file_infobase(
             .platform_build()
             .map(|build| crate::platform::parse(&build.to_string()))
             .transpose()?;
-        config.staging_platform =
+        config.file_platform =
             crate::dropin::named_file_platform(None, legacy, &config.db_name, || {
                 defaults.get().cloned()
             })?;
         if matches!(request.need, PlatformNeed::Publish)
             && !config.xml_version_given
-            && let Some(platform) = config.staging_platform
+            && let Some(platform) = config.file_platform
         {
             config.legacy_adapter = adapter_for(platform.xml_version())?;
             config.xml_version_given = true;
@@ -1648,13 +1630,17 @@ fn settle_platform(
             // A prior operation's exact build must not leak into an import
             // selected only by its XML dialect or by default settings.
             crate::platform::clear_export_platform();
+            config.staging_platform = request.platform;
             if let Some(platform) = request.platform {
                 let source_root = absolute_path(source_dir)?;
                 return settle_import_tree(config, platform, &source_root);
             }
             if config.xml_version_given {
+                // An explicit XML selector bypasses platform defaults even
+                // when the connection needed them. A JSON build is independent.
                 if let Some(build) = config.legacy_adapter.version_axes().platform_build() {
                     let platform = crate::platform::parse(&build.to_string())?;
+                    config.staging_platform = Some(platform);
                     if config.file_infobase.is_some()
                         && platform.xml_version() == InfobaseConfigSourceVersion::V2_22
                     {
@@ -1689,6 +1675,7 @@ fn settle_platform(
                     )?;
                 } else {
                     settle_import_tree(config, resolved.value, &source_root)?;
+                    config.staging_platform = resolved.configured_platform();
                 }
                 config.legacy_adapter = adapter_for(resolved.value.xml_version())?;
                 config.xml_version_given = true;
@@ -2850,6 +2837,59 @@ mod tests {
     }
 
     #[test]
+    fn server_import_uses_connection_defaults_without_overriding_explicit_xml() {
+        use InfobaseConfigSourceVersion::{V2_20, V2_21};
+
+        let scratch = crate::test_scratch::TestScratch::new("import-server-defaults");
+        fs::write(
+            scratch.join("ibcmd-rs.toml"),
+            "platform = \"8.5.4.2072\"\ndb-server = \"sql02\"\n",
+        )
+        .unwrap();
+        for dbms in ["MSSQLServer", "PostgreSQL"] {
+            for (version, env) in [
+                (V2_20, &[][..]),
+                (V2_21, &[("IBCMD_RS_PLATFORM", "8.3.27")][..]),
+            ] {
+                let mut args = import_args();
+                args.dbms = Some(dbms.into());
+                args.db_server = None;
+                args.source_version = Some(version);
+                args.stage_mode = InfobaseImportStageMode::BaseFree;
+                args.path_prefix.clear();
+                args.source_dir = scratch.to_path_buf();
+                let load = settings_in(&scratch, env);
+                let config = resolve_connection_with(args.connection(), &load).unwrap();
+                assert_eq!(config.db_server, "sql02");
+                assert_eq!(config.legacy_source_version().unwrap(), version);
+                assert!(config.staging_platform.is_none(), "{dbms}");
+                if !is_postgres(dbms) {
+                    let stage = build_import_stage_args(&config, &args).unwrap();
+                    assert_eq!(stage.source_version, Some(version));
+                    assert!(stage.platform.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_file_xml_keeps_the_classic_writer_despite_environment_platform() {
+        let scratch = crate::test_scratch::TestScratch::new("file-import-defaults");
+        let args = tiny_export_args(&scratch);
+        let mut request = args.connection();
+        request.need = PlatformNeed::Import {
+            source_dir: &scratch,
+        };
+        let source = InfobaseConfigSourceVersion::V2_20;
+        request.source_version = Some(source);
+        let load = settings_in(&scratch, &[("IBCMD_RS_PLATFORM", "8.5.4.2145")]);
+        let config = resolve_connection_with(request, &load).unwrap();
+        assert!(!config.targets_file_854().unwrap());
+        assert_eq!(config.import_writer_version(source).unwrap(), source);
+        assert!(config.staging_platform.is_none());
+    }
+
+    #[test]
     fn file_854_accepts_supported_input_dialects_and_keeps_its_writer() {
         let scratch = crate::test_scratch::TestScratch::new("file-import-dialects");
         let tree = scratch.join("tree");
@@ -2870,6 +2910,7 @@ mod tests {
             for version in ["2.20", "2.21", "2.22"] {
                 write_tree(version);
                 let config = resolve_connection_with(request, &load).unwrap();
+                assert_eq!(config.staging_platform.unwrap().display(), "8.5.4");
                 assert_eq!(
                     config.legacy_source_version().unwrap(),
                     InfobaseConfigSourceVersion::V2_22
@@ -2890,6 +2931,7 @@ mod tests {
         write_tree("2.21");
         let config = resolve_connection_with(request, &load).unwrap();
         let selected = config.legacy_source_version().unwrap();
+        assert_eq!(config.staging_platform.unwrap().display(), "8.5.4.2072");
         assert_eq!(selected, InfobaseConfigSourceVersion::V2_21);
         assert_eq!(
             config.import_writer_version(selected).unwrap(),

@@ -650,7 +650,7 @@ pub(super) fn import(
     let mut session = ibcmd_filedb::open_for_write(db)?;
     session.validate_table_layouts(&["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"])?;
     let snapshot = ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)?;
-    let warning = super::stage_warning(snapshot.storage, config.staging_platform)?;
+    let warning = super::stage_warning(snapshot.storage, config.file_platform)?;
     if !snapshot.configuration.staged.is_empty() {
         return Err(FilesRefused::existing_stage(i64::try_from(
             snapshot.configuration.staged.len(),

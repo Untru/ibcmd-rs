@@ -1174,6 +1174,7 @@ mod tests {
             ),
             xml_version_given: true,
             file_infobase: None,
+            file_platform: None,
             staging_platform: None,
             postgres_snapshot: None,
             trust_server_certificate: false,
