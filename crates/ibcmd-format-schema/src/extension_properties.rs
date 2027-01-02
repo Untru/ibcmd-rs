@@ -49,6 +49,32 @@ pub fn is_manual_check_property(meaning: Meaning) -> bool {
     )
 }
 
+/// These transient members carry checks in the header without a scalar XML
+/// value. Other classes share the GUIDs but have no measured module checks.
+pub fn checked_block(element: &str, meaning: Meaning) -> bool {
+    matches!(
+        (element, meaning),
+        (
+            "Catalog" | "Document" | "Report",
+            Meaning::Block("ObjectModule" | "ManagerModule")
+        )
+    ) || matches!(meaning, Meaning::Block(name) if common_form_body(element, name))
+}
+
+/// A checked CommonForm link has an XML state. Its controlled Form
+/// block is always rendered as Extended, including manual checks.
+pub fn checked_common_form_link(element: &str, meaning: Meaning) -> bool {
+    element == "CommonForm" && meaning == Meaning::ExtendedObject
+}
+
+pub fn common_form_body(element: &str, name: &str) -> bool {
+    element == "CommonForm" && name == "Form"
+}
+
+pub fn is_check_state(state: &str) -> bool {
+    matches!(state, "Notify" | CHECKED_MANUAL_STATE)
+}
+
 /// Whether this Designer XML element is a form descriptor that carries the
 /// trailing `ActionOnConfigurationExtensionChangeError`.
 pub fn is_form_element(element: &str) -> bool {
@@ -178,9 +204,8 @@ pub fn suppresses_empty_extended_state(element: &str, name: &str) -> bool {
     matches!(
         (element, name),
         ("Constant" | "DataProcessor", "DefaultForm")
-            | ("InformationRegister", "DefaultListForm")
             | (
-                "Catalog" | "ChartOfCharacteristicTypes",
+                "ChartOfCharacteristicTypes",
                 "DefaultFolderForm" | "DefaultFolderChoiceForm"
             )
     )
@@ -377,6 +402,11 @@ const ELEMENT_RULES: &[PropertyRule] = {
             states: PropertyStates::RecordedOrExtended,
         },
         rule(&["CommandGroup"], Property("Category")),
+        PropertyRule {
+            elements: &["Document"],
+            meaning: Property("Numerator"),
+            states: RecordedOnly,
+        },
         rule(&["Document"], Property("NumberType")),
         rule(
             &["Document", "Task", "BusinessProcess", "DocumentNumerator"],
@@ -565,9 +595,30 @@ pub fn meaning(element: &str, guid: &str) -> Option<Meaning> {
     lookup(element, guid, None)
 }
 
+/// Measured with both empty and named references. The per-class lookup
+/// still decides which of these properties the owner actually has.
+pub fn checked_default_form(element: &str, name: &str) -> bool {
+    name.starts_with("Default")
+        && matches!(
+            element,
+            "Catalog" | "Document" | "InformationRegister" | "ExchangePlan" | "Report"
+        )
+        && extended_state_rank(name) != usize::MAX
+}
+
 /// Look up a header entry without widening the states verified for its class.
 pub fn meaning_for_state(element: &str, guid: &str, state: u8) -> Option<Meaning> {
-    lookup(element, guid, Some(state))
+    let meaning = lookup(element, guid, Some(state))?;
+    // The reference itself survives state 3. Only checks print a state.
+    Some(match (state, meaning) {
+        (4, Meaning::Property(name)) if checked_default_form(element, name) => {
+            Meaning::PropertyWithState(name)
+        }
+        (3, Meaning::PropertyWithState(name)) if checked_default_form(element, name) => {
+            Meaning::Property(name)
+        }
+        _ => meaning,
+    })
 }
 
 fn lookup(element: &str, guid: &str, state: Option<u8>) -> Option<Meaning> {
@@ -578,11 +629,15 @@ fn lookup(element: &str, guid: &str, state: Option<u8>) -> Option<Meaning> {
         return Some(Meaning::Multi("Type"));
     }
     if guid.eq_ignore_ascii_case(SYNONYM_PROPERTY) {
-        return Some(if element == "CommonModule" {
-            Meaning::PropertyWithState("Synonym")
-        } else {
-            Meaning::Property("Synonym")
-        });
+        return Some(
+            if element == "CommonModule"
+                || (state == Some(4) && matches!(element, "TabularSection" | "EnumValue"))
+            {
+                Meaning::PropertyWithState("Synonym")
+            } else {
+                Meaning::Property("Synonym")
+            },
+        );
     }
 
     let property = property_by_guid(element, guid);
@@ -666,8 +721,8 @@ pub fn adopted_default_properties(element: &str) -> &'static [(&'static str, &'s
     }
 }
 
-/// Canonical XML order of `<xr:PropertyState>` entries carrying `Extended`
-/// state under `<InternalInfo>`, independent of header property list order.
+/// State order for blocks without a Designer property position and for
+/// Extended entries. Shared by the header projection and the EDT adapter.
 pub const EXTENDED_STATE_ORDER: &[&str] = &[
     "Synonym",
     "CodeLength",
@@ -678,6 +733,8 @@ pub const EXTENDED_STATE_ORDER: &[&str] = &[
     "ObjectModule",
     "RecordSetModule",
     "DefaultForm",
+    "DefaultSettingsForm",
+    "DefaultVariantForm",
     "ValueManagerModule",
     "ManagerModule",
     "DefaultObjectForm",
@@ -705,6 +762,17 @@ pub fn extended_state_rank(name: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// On measured owners put default forms just after Predefined, before
+/// either module. Keep the original positions for other classes.
+pub fn state_order_key(element: &str, name: &str, state: &str) -> (bool, usize, usize) {
+    let rank = extended_state_rank(name);
+    if checked_default_form(element, name) {
+        (false, extended_state_rank("Predefined"), rank)
+    } else {
+        (state == "MultiState", rank, 0)
+    }
+}
+
 /// Whether `guid` is evidenced to carry adoption state `4` (`Notify`) in an
 /// `MdObjectHeader` without knowing the owning element kind.
 pub fn guid_allows_notify(guid: &str) -> bool {
@@ -719,10 +787,12 @@ pub fn guid_allows_notify(guid: &str) -> bool {
         return true;
     }
     ELEMENT_RULES.iter().any(|entry| {
-        matches!(entry.meaning, Meaning::PropertyWithState(_))
-            && entry.states.allows(4)
+        entry.states.allows(4)
             && entry.elements.iter().any(|element| {
-                entry
+                (matches!(entry.meaning, Meaning::PropertyWithState(_))
+                    || matches!(entry.meaning, Meaning::Property(name) if checked_default_form(element, name))
+                    || checked_block(element, entry.meaning))
+                    && entry
                     .guid(element, ProfileId::V8_3_27)
                     .is_some_and(|id| id.eq_ignore_ascii_case(guid))
             })
@@ -762,6 +832,20 @@ pub fn control_for_xml(element: &str, name: &str) -> Option<(&'static str, u8)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numerator_is_a_recorded_document_reference_only() {
+        let guid = "216e0434-4ec5-4d1b-8e60-643d982d5fd9";
+        assert_eq!(control_for_xml("Document", "Numerator"), Some((guid, 2)));
+        assert_eq!(
+            meaning_for_state("Document", guid, 2),
+            Some(Meaning::Property("Numerator"))
+        );
+        for state in [0, 1, 3, 4] {
+            assert_eq!(meaning_for_state("Document", guid, state), None);
+        }
+        assert_eq!(meaning_for_state("DocumentNumerator", guid, 2), None);
+    }
 
     #[test]
     fn adopted_header_resolves_schema_guids_without_widening_states() {

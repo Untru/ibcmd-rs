@@ -20098,6 +20098,63 @@ fn flat_configuration_fixture() -> (String, String, BTreeMap<String, String>) {
 }
 
 #[test]
+fn bodyless_adopted_common_form_needs_the_extension_root_declaration() {
+    let (root, text, _) = flat_configuration_fixture();
+    let id = "5712ecf5-5af2-5900-b7eb-4878d55a472b";
+    let text = text
+        .replace(
+            "30000000-0000-4000-8000-000000000002",
+            "07ee8426-87f1-11d5-b99c-0050bae0a95d",
+        )
+        .replace("40000000-0000-4000-8000-000000000003", id);
+    let root_header = parse_configuration_header_uuid(&text).unwrap();
+    let root = MetadataTextRow {
+        file_name: root,
+        text,
+        object_code: None,
+        header: None,
+        kind: None,
+        folder: None,
+    };
+    let form = metadata_text_row_from_text(
+        id,
+        format!(
+            "{{1,\r\n{{4,\r\n{{13,\r\n{{3,\r\n{{1,0,{id}}},\"Panel\",{{0}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,0,{{2,{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,2}}}}}},{{0}},{{0}},1}},0}}"
+        ),
+    )
+    .unwrap();
+    let block = "32e087ab-1491-49b6-aba7-43571b41ac2b";
+    let context_for = |state, manual: bool| {
+        extension::ExtensionContext::new([extension::AdoptedHeader {
+            uuid: id.into(),
+            properties: vec![(block.into(), state)],
+            manual_check_properties: if manual {
+                vec![block.into()]
+            } else {
+                Vec::new()
+            },
+            extended_object: Some("46eb3ee3-126d-5735-bafb-663e4e9ee2b4".into()),
+            ..Default::default()
+        }])
+        .with_root_header(Some(root_header.clone()))
+    };
+    let context = context_for(3, false);
+    let rows = [root, form];
+    let files = BTreeSet::from([id.to_owned()]);
+    for (state, manual, declared) in [(4, false, true), (2, true, true), (2, false, false)] {
+        let forms = extension_common_forms(&rows, &files, &context_for(state, manual));
+        assert_eq!(forms.contains(id), declared);
+    }
+    let declared = extension_common_forms(&rows, &files, &context);
+    assert!(declared.contains(id));
+    assert!(build_form_owner_resolution_diagnostics_from_texts(&rows, Some(&declared)).is_empty());
+    assert!(!build_form_owner_resolution_diagnostics_from_texts(&rows, None).is_empty());
+    assert!(extension_common_forms(&rows[1..], &files, &context).is_empty());
+    let present = BTreeSet::from([id.to_owned(), format!("{id}.0")]);
+    assert!(extension_common_forms(&rows, &present, &context).is_empty());
+}
+
+#[test]
 fn root_audit_corrects_only_known_families_from_valid_sections() {
     use ibcmd_format_schema::configuration_root::DOCUMENT_CLASS_ID;
     let (uuid, text, refs) = flat_configuration_fixture();

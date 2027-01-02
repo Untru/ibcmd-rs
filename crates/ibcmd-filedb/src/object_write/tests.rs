@@ -697,6 +697,163 @@ fn synthetic_object(images: &mut Vec<Row>, kind: &str, code: &str, body: &[u8]) 
     id.into()
 }
 
+// Publish the prepared config subtree with an allocation book large
+// enough to cross the service limit even after compression.
+fn large_applied_book(
+    images: &mut Vec<Row>,
+    generations: &mut Vec<Row>,
+    refs: &mut [Row],
+    parent: &Oid,
+    prepared: &Oid,
+) -> (Oid, String) {
+    let mut book = String::from("\u{feff}{4096,\r\n{4096");
+    for n in 1_u32..=4096 {
+        let digest = Sha1::digest(n.to_le_bytes());
+        let id = Uuid::from_slice(&digest[..16]).unwrap();
+        write!(book, ",\r\n{{{id},\"Reference\",{n}}}").unwrap();
+    }
+    book.push_str("\r\n}\r\n}");
+    let blob = synthetic_object(images, "blob", "3", book.as_bytes());
+    assert!(matches!(images.last().unwrap().last(), Some(Cell::Binary(b)) if b.len() > 65536));
+    let folder = synthetic_object(images, "tree", "2", &entries(&[("100600 DBNames", blob)]));
+    let raw = stored_bytes(images, prepared);
+    let (_, body) = raw.split_at(raw.iter().position(|b| *b == 0).unwrap() + 1);
+    let config = config_storage::tree(body).unwrap()[b"config".as_slice()].1;
+    let root = synthetic_object(
+        images,
+        "tree",
+        "2",
+        &entries(&[("40000 config", config), ("40000 dbnames", folder)]),
+    );
+    let commit = format!(
+        "tree {}\nparent {}\nauthor  <> 0 +0000\ncommitter  <> 0 +0000\nencoding utf-8\n\n",
+        hex(&root),
+        hex(parent)
+    );
+    let id = synthetic_object(images, "commit", "1", commit.as_bytes());
+    let head = Cell::Binary(id.to_vec());
+    generations.push(vec![
+        Cell::Binary(root.to_vec()),
+        Cell::Binary(parent.to_vec()),
+        Cell::Number("3".into()),
+        head.clone(),
+    ]);
+    for row in refs {
+        row[1] = head.clone();
+    }
+    (root, book)
+}
+
+#[test]
+fn zone_projection_checks_the_generation_and_all_three_leaves() {
+    for fault in [
+        "valid", "kind", "parent", "tree", "dbnames", "dbschema", "metadata",
+    ] {
+        let path = fixture();
+        let head = database_head(&path);
+        let prepared = (fault == "valid").then(|| {
+            open_for_write(&path)
+                .unwrap()
+                .prepare_object_configuration(
+                    ObjectConfigSource::Import,
+                    with_version(MARKER_854).into_iter().map(Ok),
+                )
+                .unwrap()
+        });
+        let mut session = open_for_write(&path).unwrap();
+        let mut images = session.rows(BLOBS).unwrap();
+        let mut generations = session.rows(GENERATIONS).unwrap();
+        let mut refs = session.rows(REFS).unwrap();
+        let db = generations.iter().find(|row| row[3] == head).unwrap();
+        let Cell::Binary(id) = &db[0] else {
+            panic!("missing db GENID")
+        };
+        let parent: Oid = id.as_slice().try_into().unwrap();
+        let (published, book) = if let Some(prepared) = prepared {
+            large_applied_book(
+                &mut images,
+                &mut generations,
+                &mut refs,
+                &parent,
+                &prepared.genid,
+            )
+        } else {
+            (parent, String::new())
+        };
+        let published = hex(&published);
+        let metadata = format!("\u{feff}{{1,\"{published}\",\r\n{{0}}\r\n}}");
+        let mut dirs = Vec::new();
+        for (name, file, value) in [
+            ("dbnames", "100600 DBNames", "\u{feff}{0,\r\n{0}\r\n}"),
+            ("dbschema", "100600 data", "\u{feff}{0,\r\n{0},0}"),
+            ("metadata", "100600 data", metadata.as_str()),
+        ] {
+            let body = if fault == name { "invalid" } else { value };
+            let blob = synthetic_object(&mut images, "blob", "3", body.as_bytes());
+            let dir = synthetic_object(&mut images, "tree", "2", &entries(&[(file, blob)]));
+            dirs.extend(entries(&[(&format!("40000 {name}"), dir)]));
+        }
+        if fault == "tree" {
+            dirs.extend(entries(&[("40000 unknown", [9; 20])]));
+        }
+        let root = synthetic_object(&mut images, "tree", "2", &dirs);
+        let commit = format!(
+            "tree {}\nauthor  <> 0 +0000\ncommitter  <> 0 +0000\nencoding utf-8\n\n",
+            hex(&root)
+        );
+        let zone = synthetic_object(&mut images, "commit", "1", commit.as_bytes());
+        // The template already holds some of the empty objects.
+        let mut seen = std::collections::BTreeSet::new();
+        images.retain(|row| matches!(&row[0], Cell::Binary(id) if seen.insert(id.clone())));
+        let oid = Cell::Binary(zone.to_vec());
+        generations.push(vec![
+            Cell::Binary(root.to_vec()),
+            Cell::Binary(vec![u8::from(fault == "parent"); 20]),
+            Cell::Number(if fault == "kind" { "3" } else { "5" }.into()),
+            oid.clone(),
+        ]);
+        for name in ["zone:head:1".into(), format!("zone:tag:{published}")] {
+            refs.push(vec![Cell::String(name), oid.clone()]);
+        }
+        session
+            .mutate(&[
+                Mutation::Rows {
+                    table: BLOBS,
+                    rows: &images,
+                },
+                Mutation::Rows {
+                    table: GENERATIONS,
+                    rows: &generations,
+                },
+                Mutation::Rows {
+                    table: REFS,
+                    rows: &refs,
+                },
+            ])
+            .unwrap();
+        let mut db = FileDb::open(&path).unwrap();
+        assert!(db.object_base_descriptors().is_err());
+        let result = db.object_zone_descriptors();
+        if fault == "valid" {
+            let name = format!("{NAME}.1c");
+            assert!(!result.unwrap().unwrap().rows.contains_key(&name));
+            let selected = db
+                .object_zone_descriptors_with_file(Some(&name))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                inflate_complete_row(&selected.rows[&name]).unwrap(),
+                b"module"
+            );
+            // Even when the .0 and .1c names point to the same blob.
+            assert!(!selected.rows.contains_key(&format!("{NAME}.0")));
+            assert_eq!(db.object_zone_db_names().unwrap(), book.as_bytes());
+        } else {
+            assert!(result.is_err(), "{fault}");
+        }
+    }
+}
+
 #[test]
 fn applied_object_base_keeps_old_rows_and_the_reset_marker() {
     let path = fixture();

@@ -216,16 +216,24 @@ fn base_provider(
     Ok(Arc::new(move || Some(indexes.clone())))
 }
 
+/// Applied base from the object generation captured under the CAS read lock.
+#[doc(hidden)]
+pub fn object_extension_base_provider(
+    config: ibcmd_filedb::ObjectConfiguration,
+) -> Result<BaseIndexProvider> {
+    if config.names.is_empty() {
+        return Ok(Arc::new(|| Some(ResolvedIndexes::default())));
+    }
+    base_provider(config.rows, &config.names)
+}
+
 /// Source descriptor graph from the same locked file used for registry/CAS.
 #[doc(hidden)]
 pub fn file_active_extension_base_provider(
     db: &mut ibcmd_filedb::FileDb,
 ) -> Result<BaseIndexProvider> {
     if let Some(config) = db.object_base_descriptors()? {
-        if config.names.is_empty() {
-            return Ok(Arc::new(|| Some(ResolvedIndexes::default())));
-        }
-        return base_provider(config.rows, &config.names);
+        return object_extension_base_provider(config);
     }
     file_active_base_from_headers(db.config_headers("CONFIG")?, |names| {
         Ok(db.config_rows_named("CONFIG", names)?)
@@ -302,4 +310,152 @@ pub fn mssql_active_extension_base_provider(
         })?;
     }
     census.finish()
+}
+
+fn verify_length_class(plain: &[u8], id: &str, expected: &str) -> Result<()> {
+    use ibcmd_metadata_model::metadata_model::export::names::visit_root_members;
+    let root = ibcmd_restructure::brace::parse_row(plain)?;
+    let mut declarations = Vec::new();
+    visit_root_members(&root, &mut |kind, uuid| {
+        if uuid.eq_ignore_ascii_case(id) {
+            declarations.push(kind);
+        }
+    });
+    ensure!(
+        declarations == [expected],
+        "ambiguous or wrong File length contributor class"
+    );
+    Ok(())
+}
+
+/// A forward-only identity in the length service belongs to the adopted
+/// catalog's predefined data. Never infer this from equal UUIDs alone.
+#[doc(hidden)]
+pub fn verify_file_length_owner(
+    rows: &BTreeMap<String, Vec<u8>>,
+    owner: &ibcmd_restructure::extension_routing::FileLengthOwner,
+    base_predefined: Option<&[u8]>,
+) -> Result<()> {
+    use ibcmd_metadata_model::metadata_model::export::names::predefined_suffix;
+    let adopted = owner.adopted.to_string();
+    let info = rows.get("configinfo").context("missing File manifest")?;
+    let manifest = crate::mssql_dump::cas::CasManifest::decode_source(info)?;
+    let configuration = rows
+        .get(&manifest.identity().configuration_id.to_string())
+        .context("missing File extension root")?;
+    verify_length_class(&inflate_complete_row(configuration)?, &adopted, owner.class)?;
+    let descriptor = rows
+        .get(&adopted)
+        .context("missing File length contributor")?;
+    let plain = inflate_complete_row(descriptor)?;
+    let normalized = super::normalize_descriptor(std::str::from_utf8(&plain)?)?;
+    let header = normalized
+        .adopted
+        .first()
+        .context("length contributor is not adopted")?;
+    ensure!(
+        header.uuid == adopted
+            && header.extended_object.as_deref() == Some(owner.base.to_string().as_str()),
+        "length service disagrees with adopted descriptor"
+    );
+    let Some(suffix) = predefined_suffix(owner.class) else {
+        ensure!(
+            owner.predefined.is_empty() && owner.predefined_delta.is_none(),
+            "unexpected File predefined mapping"
+        );
+        return Ok(());
+    };
+    let Some(packed) = rows.get(&format!("{adopted}.{suffix}")) else {
+        ensure!(
+            owner.predefined.is_empty() && owner.predefined_delta.is_none(),
+            "missing File predefined body"
+        );
+        return Ok(());
+    };
+    let require_control = |name: &str, expected: u8| -> Result<()> {
+        let property =
+            super::properties::guid_for(owner.class, name).context("unknown predefined control")?;
+        let mut controls = header.properties.iter().filter(|(id, _)| id == property);
+        ensure!(
+            controls.next().is_some_and(|(_, state)| *state == expected)
+                && controls.next().is_none(),
+            "missing or inconsistent adopted {name} control"
+        );
+        Ok(())
+    };
+    require_control("Predefined", super::STATE_EXTENDED)?;
+    let plain = inflate_complete_row(packed)?;
+    if let Some(delta) = &owner.predefined_delta {
+        use ibcmd_metadata_model::metadata_model::bodies_predefined::verify_file_predefined;
+        require_control("CodeLength", super::STATE_RECORDED)?;
+        require_control(
+            "DescriptionLength",
+            if delta.description_extended {
+                super::STATE_EXTENDED
+            } else {
+                super::STATE_RECORDED
+            },
+        )?;
+        let base = inflate_complete_row(base_predefined.context("missing main predefined body")?)?;
+        return verify_file_predefined(&base, &plain, delta, &owner.predefined);
+    }
+    verify_predefined_identities(std::str::from_utf8(&plain)?, &owner.predefined)
+}
+
+fn verify_predefined_identities(text: &str, expected: &BTreeSet<uuid::Uuid>) -> Result<()> {
+    use ibcmd_metadata_model::metadata_model::export::names::predefined_names_from_row;
+    let names = predefined_names_from_row("Catalog", text.as_bytes())?;
+    let states = ibcmd_dump_readers::extension::predefined::states(text)?;
+    let mut found = BTreeSet::new();
+    ensure!(
+        names.complete && names.items.len() == states.len(),
+        "incomplete predefined identities"
+    );
+    for (id, _) in names.items {
+        ensure!(
+            states.get(&id) == Some(&"AdoptedCheck") && found.insert(uuid::Uuid::parse_str(&id)?),
+            "unclassified File predefined item"
+        );
+    }
+    ensure!(&found == expected, "File predefined identity map mismatch");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn length_contributor_must_appear_once_in_its_metadata_class() -> Result<()> {
+        use ibcmd_format_schema::configuration_root::{CATALOG_CLASS_ID, DOCUMENT_CLASS_ID};
+        let id = uuid::Uuid::from_u128(17).to_string();
+        let root = format!("{{{CATALOG_CLASS_ID},1,{id}}}");
+        verify_length_class(root.as_bytes(), &id, "Catalog")?;
+        assert!(verify_length_class(root.as_bytes(), &id, "Document").is_err());
+        let mixed = format!("{{{root},{{{DOCUMENT_CLASS_ID},1,{id}}}}}");
+        assert!(verify_length_class(mixed.as_bytes(), &id, "Catalog").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn forward_only_identity_requires_the_catalogs_adopted_predefined_item() -> Result<()> {
+        let item = uuid::Uuid::from_u128(7);
+        let text = concat!(
+            r#"{0,{1,{7,{0,"",{0},"",0},{1,"",{0},"",0},{2,"",{0},"",0},{3,"",{0},"",0},{4,"",{0},"",0},{5,"",{0},"",0},{6,"",{0},"",0}},"#,
+            r#"{2,7,0,0,1,1,2,2,3,3,4,4,5,5,6,6,{1,1,{2,0,4,"#,
+            r##"{"#",ae135932-4f94-44df-92c1-c91f15a92848,{1,00000000-0000-0000-0000-000000000000}},0,0,{"S","Root"},1,"##,
+            r##"{1,1,{2,1,7,{"#",ae135932-4f94-44df-92c1-c91f15a92848,{1,00000000-0000-0000-0000-000000000007}},0,0,{"S","Item"},0,0,{"N",2},0}}}},-1,1}}}"##
+        );
+        let expected = BTreeSet::from([item]);
+        verify_predefined_identities(text, &expected)?;
+        assert!(verify_predefined_identities(text, &BTreeSet::new()).is_err());
+        assert!(
+            verify_predefined_identities(&text.replace("000007", "000008"), &expected).is_err()
+        );
+        assert!(
+            verify_predefined_identities(&text.replace(r#"{"N",2}"#, r#"{"N",0}"#), &expected)
+                .is_err()
+        );
+        Ok(())
+    }
 }

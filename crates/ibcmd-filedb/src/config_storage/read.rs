@@ -44,9 +44,10 @@ pub struct ObjectConfiguration {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Payload {
+enum Payload<'a> {
     All,
     Descriptors,
+    ZoneDescriptors(Option<&'a str>),
     Inventory,
     Pending,
 }
@@ -67,6 +68,51 @@ impl FileDb {
         self.read_objects(ConfigHead::Database, Payload::Descriptors)
     }
 
+    /// Only for extension export after verifying a settled SchemaStorage 1.
+    /// Resolve the ordinary base and verify its additional zone references.
+    pub fn object_zone_descriptors(&mut self) -> Result<Option<ObjectConfiguration>> {
+        self.object_zone_descriptors_with_file(None)
+    }
+
+    /// A merged predefined service also needs one base body. Retain just
+    /// that external file in the same verified pass over the applied tree.
+    pub fn object_zone_descriptors_with_file(
+        &mut self,
+        external: Option<&str>,
+    ) -> Result<Option<ObjectConfiguration>> {
+        self.read_objects(ConfigHead::Database, Payload::ZoneDescriptors(external))
+    }
+
+    /// Read the applied main allocation book for a structural extension.
+    /// PARAMS retains the initial book and the zone has its own empty one.
+    pub fn object_zone_db_names(&mut self) -> Result<Vec<u8>> {
+        if self.configuration_storage()? != ConfigStorage::Objects {
+            return Err(corrupt("no object storage for extension zone"));
+        }
+        let (_, db) = refs(&mut self.pager, &self.tables, true)?;
+        let row = by_oid(&mut self.pager, &self.tables[GENERATIONS], &db)?;
+        if number(&row, "KIND")? != 3 {
+            return Err(corrupt("DBNames requires an applied generation"));
+        }
+        let root = oid(&row, "GENID")?;
+        let blobs = &self.tables[BLOBS];
+        let bytes = super::object(&mut self.pager, blobs, &root, "tree")?;
+        let folder = entry(&tree(&bytes)?, "dbnames", true)?;
+        let bytes = super::object(&mut self.pager, blobs, &folder, "tree")?;
+        let files = tree(&bytes)?;
+        if files.len() != 1 {
+            return Err(corrupt("unexpected applied DBNames tree"));
+        }
+        let book = entry(&files, "DBNames", false)?;
+        // Like the config inventory, this grows with the application. Only
+        // the enclosing trees are service objects. Charge the packed record
+        // and the exact framed output to the normal pager budget.
+        let row = super::indexed_oid(&mut self.pager, blobs, &book, u64::MAX)?;
+        let mut body = Vec::new();
+        decode(&mut self.pager, &row, &book, "blob", &mut body)?;
+        Ok(body)
+    }
+
     /// Compare heads and count only the main inventory when they differ.
     /// An empty store may hide a classic stage until the first apply.
     pub fn object_pending(&mut self) -> Result<Option<(bool, usize)>> {
@@ -85,7 +131,7 @@ impl FileDb {
     fn read_objects(
         &mut self,
         head: ConfigHead,
-        payload: Payload,
+        payload: Payload<'_>,
     ) -> Result<Option<ObjectConfiguration>> {
         let storage = self.configuration_storage()?;
         project(storage, &mut self.pager, &self.tables, head, payload)
@@ -124,7 +170,7 @@ fn project(
     pager: &mut Pager<'_>,
     tables: &BTreeMap<String, Table>,
     head: ConfigHead,
-    payload: Payload,
+    payload: Payload<'_>,
 ) -> Result<Option<ObjectConfiguration>> {
     match storage {
         ConfigStorage::Classic => Ok(None),
@@ -349,7 +395,61 @@ fn entry(entries: &Tree<'_>, name: &str, directory: bool) -> Result<Oid> {
     }
 }
 
-fn refs(pager: &mut Pager<'_>, table: &Table) -> Result<(Oid, Oid)> {
+fn zone_head(heads: &BTreeMap<String, Oid>, generation: &Oid) -> Result<Oid> {
+    if heads.len() == 4
+        && let Some(&id) = heads.get("zone:head:1")
+        && heads.get(&format!("zone:tag:{}", hex(generation))) == Some(&id)
+    {
+        return Ok(id);
+    }
+    Err(corrupt("inconsistent extension zone references"))
+}
+
+// A first structural extension adds a KIND 5 snapshot bound to the applied
+// GENID. Its empty schema is distinct from the live SchemaStorage 1.
+fn verify_zone(
+    pager: &mut Pager<'_>,
+    tables: &BTreeMap<String, Table>,
+    heads: &BTreeMap<String, Oid>,
+    db: &Oid,
+) -> Result<()> {
+    let generations = &tables[GENERATIONS];
+    let published = oid(&by_oid(pager, generations, db)?, "GENID")?;
+    let zone = zone_head(heads, &published)?;
+    let row = by_oid(pager, generations, &zone)?;
+    let root = oid(&row, "GENID")?;
+    let parent = oid(&row, "PARENTID")?;
+    let kind = number(&row, "KIND")?;
+    if kind != 5 || parent != [0; 20] {
+        return Err(corrupt("unsupported extension zone generation"));
+    }
+    let blobs = &tables[BLOBS];
+    let commit = super::object(pager, blobs, &zone, "commit")?;
+    validate_commit(&commit, &root, &parent, kind)?;
+    let bytes = super::object(pager, blobs, &root, "tree")?;
+    let directories = tree(&bytes)?;
+    let metadata = format!("\u{feff}{{1,\"{}\",\r\n{{0}}\r\n}}", hex(&published));
+    if directories.len() != 3 {
+        return Err(corrupt("unexpected extension zone tree"));
+    }
+    for (dir, file, expected) in [
+        ("dbnames", "DBNames", "\u{feff}{0,\r\n{0}\r\n}"),
+        ("dbschema", "data", "\u{feff}{0,\r\n{0},0}"),
+        ("metadata", "data", metadata.as_str()),
+    ] {
+        let id = entry(&directories, dir, true)?;
+        let bytes = super::object(pager, blobs, &id, "tree")?;
+        let files = tree(&bytes)?;
+        let blob = entry(&files, file, false)?;
+        if files.len() != 1 || super::object(pager, blobs, &blob, "blob")? != expected.as_bytes() {
+            return Err(corrupt("unsupported extension zone contents"));
+        }
+    }
+    Ok(())
+}
+
+fn refs(pager: &mut Pager<'_>, tables: &BTreeMap<String, Table>, zone: bool) -> Result<(Oid, Oid)> {
+    let table = &tables[REFS];
     let mut heads = BTreeMap::new();
     for row in general::read(pager, table)? {
         let fields: Fields<'_> = table
@@ -362,7 +462,8 @@ fn refs(pager: &mut Pager<'_>, table: &Table) -> Result<(Oid, Oid)> {
             return Err(corrupt("invalid generation REF"));
         };
         let name = name.to_ascii_lowercase();
-        if !matches!(name.as_str(), "main:head" | "db:head")
+        if (!zone && !matches!(name.as_str(), "main:head" | "db:head"))
+            || heads.len() >= 4
             || heads.insert(name, oid(&fields, "OID")?).is_some()
         {
             return Err(corrupt("unknown or duplicate generation REF"));
@@ -374,14 +475,19 @@ fn refs(pager: &mut Pager<'_>, table: &Table) -> Result<(Oid, Oid)> {
             .copied()
             .ok_or_else(|| corrupt(format!("{REFS}: missing {name}")))
     };
-    Ok((get("main:head")?, get("db:head")?))
+    let main = get("main:head")?;
+    let db = get("db:head")?;
+    if zone {
+        verify_zone(pager, tables, &heads, &db)?;
+    }
+    Ok((main, db))
 }
 
 fn read(
     pager: &mut Pager<'_>,
     tables: &BTreeMap<String, Table>,
     head: ConfigHead,
-    payload: Payload,
+    payload: Payload<'_>,
 ) -> Result<ObjectConfiguration> {
     let blocks = &tables[BLOCKS];
     if let Some(row) = general::indexed_number(pager, blocks, &["OID"], &[])? {
@@ -394,7 +500,8 @@ fn read(
             "{BLOCKS} row {row}: unindexed live record"
         )))
     })?;
-    let (main, db) = refs(pager, &tables[REFS])?;
+    let zone = matches!(payload, Payload::ZoneDescriptors(_));
+    let (main, db) = refs(pager, tables, zone)?;
     let blobs = &tables[BLOBS];
     let records;
     let images = if payload == Payload::Pending {
@@ -448,7 +555,7 @@ impl Store<'_, '_, '_> {
         id: Oid,
         pending: bool,
         database: bool,
-        payload: Payload,
+        payload: Payload<'_>,
     ) -> Result<ObjectConfiguration> {
         let body = self.body("config", &id, "tree")?;
         let entries = tree(&body)?;
@@ -539,7 +646,13 @@ impl Store<'_, '_, '_> {
                     ids.insert(name.to_owned(), hex(&blob));
                 }
                 versions.insert(name.to_owned(), version_uuid(&blob));
-                if payload == Payload::Inventory || (payload == Payload::Descriptors && external) {
+                let discard = match payload {
+                    Payload::Inventory => true,
+                    Payload::Descriptors => external,
+                    Payload::ZoneDescriptors(keep) => external && keep != Some(name),
+                    Payload::All | Payload::Pending => false,
+                };
+                if discard {
                     if self.verified_files.insert(blob) {
                         self.unpack(
                             &format!("{path}/{name}"),
@@ -653,4 +766,26 @@ fn versions_row(config: &Oid, versions: BTreeMap<String, Uuid>) -> Vec<u8> {
         fields.extend([Brace::str(name), Brace::atom(id)]);
     }
     serialize_row(&Brace::list(fields))
+}
+
+#[test]
+fn extension_zone_requires_one_matching_pair_for_the_published_generation() {
+    let generation = [0x19; 20];
+    let zone = [0x24; 20];
+    let tag = format!("zone:tag:{}", hex(&generation));
+    let mut heads = BTreeMap::from([
+        ("main:head".to_owned(), [1; 20]),
+        ("db:head".to_owned(), [2; 20]),
+        ("zone:head:1".to_owned(), zone),
+        (tag.clone(), zone),
+    ]);
+    assert_eq!(zone_head(&heads, &generation).unwrap(), zone);
+    assert!(zone_head(&heads, &[0x20; 20]).is_err());
+    heads.insert("zone:head:2".into(), zone);
+    assert!(zone_head(&heads, &generation).is_err());
+    heads.remove("zone:head:2");
+    heads.insert(tag.clone(), [3; 20]);
+    assert!(zone_head(&heads, &generation).is_err());
+    heads.remove(&tag);
+    assert!(zone_head(&heads, &generation).is_err());
 }

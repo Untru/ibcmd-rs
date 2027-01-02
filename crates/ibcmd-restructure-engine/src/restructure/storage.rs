@@ -32,7 +32,7 @@ pub const NEW_GENERATION_SUFFIX: &str = "NG";
 
 /// `NewGenCreated` / `NewGenDropped` when nothing is in flight: BOM + `{0,` CRLF `{0}` CRLF `}`.
 pub const EMPTY_GENERATION: &[u8] = b"\xEF\xBB\xBF{0,\r\n{0}\r\n}";
-const EXTENDED_EMPTY_GENERATION: &[u8] = b"\xef\xbb\xbf{0,\r\n{0},0}";
+pub const EXTENDED_EMPTY_GENERATION: &[u8] = b"\xef\xbb\xbf{0,\r\n{0},0}";
 
 #[derive(Clone, Copy)]
 pub enum SchemaUse {

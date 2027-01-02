@@ -135,6 +135,8 @@ pub struct NativeRegistryEntry {
     empty_profile_marker: bool,
 }
 
+type FileStageAddress = ([u8; 16], Option<[u8; L::DIGEST_BYTES]>);
+
 impl NativeRegistryEntry {
     pub fn from_fields(
         id: [u8; 16],
@@ -193,6 +195,25 @@ impl NativeRegistryEntry {
 
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// A first File import has a namespace before it has an active digest.
+    /// Do not let that marker become an address for active reads or writes.
+    pub(crate) fn file_stage_address(&self) -> Result<FileStageAddress, RegistryInventoryError> {
+        let digest = self.info.digest;
+        // A fresh import has purpose 1 even for Patch and AddOn. A restage
+        // keeps the installed purpose until apply, along with its active CAS.
+        let fresh = digest == [0; L::DIGEST_BYTES];
+        if self.scope != 1
+            || (fresh && self.purpose != 1)
+            || self.distributed
+            || !self.empty_profile_marker
+        {
+            return Err(RegistryInventoryError::Invalid(
+                "unclassified File stage owner",
+            ));
+        }
+        Ok((self.id, (!fresh).then_some(digest)))
     }
 
     pub(crate) fn to_json(&self) -> serde_json::Value {
@@ -430,6 +451,27 @@ pub(crate) fn display_fixture(enabled: bool, security: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_restage_retains_the_installed_purpose_and_digest() {
+        let mut blob = display_fixture(true, "");
+        let parse = |purpose, bytes: &[u8]| {
+            NativeRegistryEntry::from_fields([1; 16], "E".into(), 1, purpose, 1, false, bytes)
+        };
+        for purpose in [0, 1, 2] {
+            let entry = parse(purpose, &blob).unwrap();
+            assert_eq!(
+                entry.file_stage_address().unwrap(),
+                ([1; 16], Some([7; L::DIGEST_BYTES]))
+            );
+        }
+        assert!(parse(3, &blob).is_err());
+        blob[L::MAGIC.len()..L::PREFIX_BYTES].fill(0);
+        for purpose in [0, 1, 2] {
+            let entry = parse(purpose, &blob).unwrap();
+            assert_eq!(entry.file_stage_address().is_ok(), purpose == 1);
+        }
+    }
 
     #[test]
     fn native_read_only_inventory_decodes_measured_flag_and_variable_security_without_changing_write_reader()

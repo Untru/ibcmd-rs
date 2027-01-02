@@ -278,13 +278,14 @@ fn capture_named_27(
         bail!("duplicate physical extension registry identity");
     }
     // A pending main configuration can change the base-reference indexes.
-    // Its interaction with extension preparation has not been measured.
     let pending = match db.object_pending()? {
         Some((pending, _)) => pending,
-        None => !read_rows(db, "CONFIGSAVE")?.is_empty(),
+        None => !db.config_headers("CONFIGSAVE")?.is_empty(),
     };
     if pending {
-        bail!("prepared main configuration is not supported for file extension export");
+        bail!(
+            "main configuration changes are pending. Please finish or repeat the main apply before exporting the extension"
+        );
     }
     ensure!(
         !selected.used_in_distributed_infobase,

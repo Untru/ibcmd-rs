@@ -39,7 +39,7 @@ use ibcmd_core::storage::StorageImage;
 pub(super) mod base_snapshot;
 pub use base_snapshot::{
     file_active_extension_base_provider, file_active_extension_base_provider_for_write,
-    mssql_active_extension_base_provider,
+    mssql_active_extension_base_provider, object_extension_base_provider, verify_file_length_owner,
 };
 use sha1::{Digest, Sha1};
 
@@ -120,6 +120,19 @@ impl AdoptedHeader {
         self.manual_check_properties
             .iter()
             .any(|manual| manual.eq_ignore_ascii_case(guid))
+    }
+
+    /// A declared CommonForm projects its Form block as Extended even
+    /// when native storage checks it together with the base link.
+    pub(super) fn common_form_block(&self, guid: &str, state: u8) -> Option<&'static str> {
+        match state {
+            STATE_EXTENDED => Some("Extended"),
+            STATE_NOTIFY => Some("Notify"),
+            STATE_RECORDED if self.checks_manually(guid) => {
+                Some(ibcmd_format_schema::extension_properties::CHECKED_MANUAL_STATE)
+            }
+            _ => None,
+        }
     }
 
     fn manual_checks_complete(&self, element: &str, states: &[(&str, &str)]) -> bool {

@@ -453,13 +453,16 @@ impl Compound {
         let object = self
             .children
             .restore(root_node, &replace_child(object, properties))?;
-        let states: Vec<_> = rules(self.kind)
+        let mut states: Vec<_> = rules(self.kind)
             .iter()
             .filter(|rule| {
                 rule.extended && rule.designer != "Synonym" && self.flags.contains(rule.designer)
             })
             .map(|rule| (rule.designer, "Extended"))
             .collect();
+        states.sort_by_key(|(name, state)| {
+            ibcmd_format_schema::extension_properties::state_order_key(self.kind, name, state)
+        });
         let mut object = attach_states(root_node, object, &states)?;
         if matches!(self.kind, "InformationRegister" | "AccumulationRegister") {
             object = ensure_declared_child_objects(object)?;

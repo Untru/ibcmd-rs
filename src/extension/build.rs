@@ -15,8 +15,8 @@ use ibcmd_core::storage::{
     StoragePatchTarget, StorageProvenance,
 };
 use ibcmd_format_schema::extension_properties::{
-    allows_uncontrolled_property, control_for_xml, is_form_element, is_manual_check_property,
-    meaning_for_state,
+    Meaning, allows_uncontrolled_property, checked_block, checked_common_form_link,
+    control_for_xml, is_form_element, is_manual_check_property, meaning_for_state,
 };
 use ibcmd_format_schema::md_object::{
     ActionOnConfigurationExtensionChangeError, ActionOnConfigurationObjectMissing,
@@ -329,8 +329,7 @@ fn append_empty_subsystem_interfaces(
     Ok(())
 }
 
-/// Extension descriptors retain the ordinary kind's representation; only the
-/// metadata header and the configuration's extension coordinates differ.
+/// Compile an extension descriptor without a reference archive.
 #[cfg(test)]
 pub(crate) fn compile_descriptor(
     kind: &str,
@@ -551,6 +550,9 @@ pub(crate) fn compile_descriptor_with_reference(
     let mut headers = BTreeMap::new();
     collect_headers(original, context, &inherited, &mut headers)?;
     let mut row = crate::metadata_model::compile_object(&object, context)?;
+    if kind == ibcmd_format_schema::functional_options_parameter::KIND {
+        check_parameter_use(&mut row, is_adopted(original))?;
+    }
     if kind == "Configuration" {
         let module = original
             .child("InternalInfo")
@@ -568,6 +570,33 @@ pub(crate) fn compile_descriptor_with_reference(
     replace_headers(&mut row, &headers)?;
     let row = crate::metadata_model::descriptor_for_dialect(row, &context.version);
     Ok((serialize_row(&row), warnings))
+}
+
+// The ordinary compact encoder emits {0} for an empty Use. Only an adopted
+// parameter can omit the IDs in an extension, with an explicit zero count.
+fn check_parameter_use(row: &mut Brace, adopted: bool) -> Result<()> {
+    use ibcmd_format_schema::{SlotAccounting, functional_options_parameter as parameter};
+
+    let Some([_, Brace::List(fields), _]) = row.as_list_mut().map(Vec::as_mut_slice) else {
+        bail!("invalid FunctionalOptionsParameter descriptor")
+    };
+    let revision = parameter::BASE.revision;
+    let list = revision
+        .slots
+        .iter()
+        .zip(fields)
+        .find(|(slot, _)| **slot == SlotAccounting::Field(parameter::F_USE))
+        .and_then(|(_, field)| field.as_list_mut())
+        .context("missing FunctionalOptionsParameter.Use list")?;
+    let compact = matches!(list.as_slice(), [tag] if tag.as_atom() == Some("0"));
+    let counted = matches!(list.as_slice(), [tag, count] if tag.as_atom() == Some("0") && count.as_atom() == Some("0"));
+    if !adopted && (compact || counted) {
+        bail!("own FunctionalOptionsParameter.Use requires a reference");
+    }
+    if compact {
+        list.push(Brace::num(0));
+    }
+    Ok(())
 }
 
 fn normalize_values(e: &mut Element) {
@@ -716,12 +745,13 @@ fn collect_headers(
                         "Extended" => 3,
                         "Notify"
                             if (e.name == "EventSubscription" && name == "Source")
-                                || (e.name == "Attribute"
-                                    && name == "ExtendedConfigurationObject")
-                                || matches!(
-                                    meaning_for_state(&e.name, id, 4),
-                                    Some(ibcmd_format_schema::extension_properties::Meaning::PropertyWithState(_))
-                                ) =>
+                                || (ibcmd_schema::extension_extended_object_notify_supported(
+                                    &e.name,
+                                ) && name == "ExtendedConfigurationObject")
+                                || meaning_for_state(&e.name, id, 4).is_some_and(|meaning| {
+                                    matches!(meaning, Meaning::PropertyWithState(_))
+                                        || checked_block(&e.name, meaning)
+                                }) =>
                         {
                             4
                         }
@@ -740,26 +770,31 @@ fn collect_headers(
                                     e.name
                                 );
                             }
-                            if !meaning_for_state(&e.name, id, 2)
-                                .is_some_and(is_manual_check_property)
+                            let meaning = meaning_for_state(&e.name, id, 2);
+                            let block = meaning.is_some_and(|m| checked_block(&e.name, m));
+                            if !(block
+                                || meaning.is_some_and(is_manual_check_property)
+                                || meaning.is_some_and(|m| checked_common_form_link(&e.name, m)))
                             {
                                 bail!(
                                     "adopted {} {uuid}: unsupported CheckedManual property {name}",
                                     e.name
                                 );
                             }
-                            let prop = p.child(name).with_context(|| {
-                                format!(
+                            let prop = p.child(name);
+                            if !block && prop.is_none() {
+                                bail!(
                                     "adopted {} {uuid}: CheckedManual property {name} has no XML value",
                                     e.name
-                                )
-                            })?;
+                                );
+                            }
                             if !manual_checks.iter().any(|known: &String| known == id) {
                                 manual_checks.push(id.to_owned());
                             }
-                            if prop.child("ExtendValue").is_some()
-                                && prop.child("CheckValue").is_none()
-                            {
+                            if prop.is_some_and(|prop| {
+                                prop.child("ExtendValue").is_some()
+                                    && prop.child("CheckValue").is_none()
+                            }) {
                                 3
                             } else {
                                 2
@@ -2262,6 +2297,73 @@ mod tests {
     }
 
     #[test]
+    fn common_form_input_checks_cover_both_the_block_and_the_link() -> Result<()> {
+        let id = "e3000000-0000-4000-8000-0000000000a2";
+        for (version, state, code) in [("2.21", "Notify", 4), ("2.22", "CheckedManual", 2)] {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><CommonForm uuid="{id}">
+                <InternalInfo>
+                <xr:PropertyState><xr:Property>Form</xr:Property><xr:State>{state}</xr:State></xr:PropertyState>
+                <xr:PropertyState><xr:Property>ExtendedConfigurationObject</xr:Property><xr:State>{state}</xr:State></xr:PropertyState>
+                </InternalInfo>
+                <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>X</Name><Comment/>
+                <ExtendedConfigurationObject>e3000000-0000-4000-8000-0000000000b2</ExtendedConfigurationObject>
+                </Properties></CommonForm></MetaDataObject>"#
+            );
+            let doc = MetadataXml::parse(xml.as_bytes())?;
+            let ctx = DescriptorContext::standalone(version);
+            let mut headers = BTreeMap::new();
+            collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+            let tail = &headers[id].1;
+            let form = Brace::uuid(property_control("CommonForm", "Form")?.0);
+            let link =
+                Brace::uuid(property_control("CommonForm", "ExtendedConfigurationObject")?.0);
+            assert_eq!(
+                &tail[2..6],
+                &[
+                    form.clone(),
+                    Brace::num(code),
+                    link.clone(),
+                    Brace::num(code)
+                ]
+            );
+            if state == "CheckedManual" {
+                assert!(tail.ends_with(&[Brace::num(2), form, link, Brace::num(3)]));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn module_checks_have_no_scalar_value_and_are_class_scoped() -> Result<()> {
+        use ibcmd_format_schema::extension_properties::guid_for;
+        let id = "e3000000-0000-4000-8000-0000000000a1";
+        let read = |kind: &str, version: &str, state: &str| -> Result<Vec<Brace>> {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><{kind} uuid="{id}">
+                <InternalInfo><xr:PropertyState><xr:Property>ManagerModule</xr:Property><xr:State>{state}</xr:State></xr:PropertyState></InternalInfo>
+                <Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>X</Name><Comment/></Properties>
+                </{kind}></MetaDataObject>"#
+            );
+            let doc = MetadataXml::parse(xml.as_bytes())?;
+            let ctx = DescriptorContext::standalone(version);
+            let mut headers = BTreeMap::new();
+            collect_headers(doc.object()?, &ctx, &BTreeMap::new(), &mut headers)?;
+            Ok(headers.remove(id).unwrap().1)
+        };
+        let guid = Brace::uuid(guid_for("Report", "ManagerModule").unwrap());
+        let notify = read("Report", "2.20", "Notify")?;
+        assert_eq!(&notify[2..4], &[guid.clone(), Brace::num(4)]);
+        let manual = read("Report", "2.22", "CheckedManual")?;
+        assert_eq!(&manual[2..4], &[guid.clone(), Brace::num(2)]);
+        assert!(manual.ends_with(&[Brace::num(1), guid, Brace::num(3)]));
+        assert!(read("Report", "2.21", "CheckedManual").is_err());
+        assert!(read("Enum", "2.22", "Notify").is_err());
+        assert!(read("Enum", "2.22", "CheckedManual").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn adopted_v4_xml_records_action_and_manual_checks() -> Result<()> {
         const ID: &str = "e3000000-0000-4000-8000-0000000000a1";
         const BASE: &str = "e3000000-0000-4000-8000-0000000000a2";
@@ -2366,6 +2468,137 @@ mod tests {
         let auto_payload = auto_tree.at(&[1]).and_then(|n| n.as_list()).unwrap();
         assert_eq!(auto_payload[0].as_atom(), Some("5"));
         assert_eq!(auto_payload[3].as_atom(), Some("3"));
+        Ok(())
+    }
+
+    #[test]
+    fn own_parameter_rejects_empty_use_in_an_extension() {
+        for version in ["2.20", "2.21", "2.22"] {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><FunctionalOptionsParameter uuid="00000000-0000-0000-0000-000000000007">
+                <Properties><Name>Scope</Name><Synonym/><Comment/><Use/></Properties>
+                </FunctionalOptionsParameter></MetaDataObject>"#
+            );
+            let err = compile_descriptor(
+                "FunctionalOptionsParameter",
+                Path::new("FunctionalOptionsParameters/Scope.xml"),
+                xml.as_bytes(),
+                &DescriptorContext::standalone(version),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("FunctionalOptionsParameter.Use"));
+        }
+    }
+
+    #[test]
+    fn adopted_parameter_writes_the_count_of_an_empty_use_list() -> Result<()> {
+        for version in ["2.20", "2.21", "2.22"] {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><FunctionalOptionsParameter uuid="6ef83805-3daf-5a88-ac48-abff296e3963">
+                <InternalInfo/><Properties><ObjectBelonging>Adopted</ObjectBelonging>
+                <Name>Scope</Name><Comment/>
+                <ExtendedConfigurationObject>3f5d000b-bbaf-5b54-bfcb-a37961d90739</ExtendedConfigurationObject>
+                </Properties></FunctionalOptionsParameter></MetaDataObject>"#
+            );
+            let bytes = compile_descriptor(
+                "FunctionalOptionsParameter",
+                Path::new("FunctionalOptionsParameters/Scope.xml"),
+                xml.as_bytes(),
+                &DescriptorContext::standalone(version),
+            )?;
+            assert!(bytes.ends_with(b"{0,0}\r\n},0}"), "{version}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_document_compiles_nil_and_linked_numerators_and_manual_checks() -> Result<()> {
+        use crate::metadata_model::index::ObjectEntry;
+        use ibcmd_format_schema::{ObjectKind, ProfileId, ResolvedSchema};
+        let guid = "216e0434-4ec5-4d1b-8e60-643d982d5fd9";
+        let base = "c8ee53eb-ddd9-5acd-a07e-0ef94fdf6a50";
+        for (profile, manual, linked) in [
+            (ProfileId::V8_3_27, false, false),
+            (ProfileId::V8_5_1, false, false),
+            (ProfileId::V8_5_4, false, false),
+            (ProfileId::V8_5_4, true, false),
+            (ProfileId::V8_3_27, false, true),
+            (ProfileId::V8_5_1, false, true),
+            (ProfileId::V8_5_4, true, true),
+        ] {
+            let version = profile.xml_version();
+            let mut context = DescriptorContext::standalone(version);
+            let (control, value, expected) = if linked {
+                let name = "DocumentNumerator.Shared";
+                let id = "c81322d2-e931-5e1e-bb1d-35044b4fdc47";
+                context.index.objects.insert(
+                    name.into(),
+                    ObjectEntry {
+                        kind: "DocumentNumerator".into(),
+                        name: "Shared".into(),
+                        uuid: id.into(),
+                        full_name: name.into(),
+                        path: "DocumentNumerators/Shared.xml".into(),
+                    },
+                );
+                context.index.objects_by_uuid.insert(id.into(), name.into());
+                (
+                    "",
+                    format!("<Numerator>{name}</Numerator>"),
+                    format!("{id},1,9"),
+                )
+            } else {
+                (
+                    "<xr:PropertyState><xr:Property>NumberLength</xr:Property><xr:State>Extended</xr:State></xr:PropertyState>",
+                    "<Numerator/><NumberLength>12</NumberLength>".to_owned(),
+                    "00000000-0000-0000-0000-000000000000,1,12".to_owned(),
+                )
+            };
+            let types: String = ResolvedSchema::resolve_cached(ObjectKind::Document, profile)
+                .produced_types
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| {
+                    format!(
+                        r#"<xr:GeneratedType name="{}.Example" category="{}">
+                        <xr:TypeId>30000000-0000-4000-8000-{i:012}</xr:TypeId>
+                        <xr:ValueId>40000000-0000-4000-8000-{i:012}</xr:ValueId>
+                    </xr:GeneratedType>"#,
+                        ty.designer_type_prefix, ty.category,
+                    )
+                })
+                .collect();
+            let state = if manual {
+                "<xr:PropertyState><xr:Property>Numerator</xr:Property><xr:State>CheckedManual</xr:State></xr:PropertyState>"
+            } else {
+                ""
+            };
+            let xml = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="{version}">
+                <Document uuid="fe87cad8-b9d5-5f0e-8253-3117ee178bd8">
+                <InternalInfo>{types}{state}{control}</InternalInfo>
+                <Properties><ObjectBelonging>Adopted</ObjectBelonging>
+                <Name>Example</Name><Comment/><ExtendedConfigurationObject>{base}</ExtendedConfigurationObject>
+                {value}<RegisterRecords/>
+                </Properties><ChildObjects/></Document></MetaDataObject>"#
+            );
+            let bytes = compile_descriptor(
+                "Document",
+                Path::new("Documents/Example.xml"),
+                xml.as_bytes(),
+                &context,
+            )?;
+            let row = std::str::from_utf8(&bytes)?.replace("\r\n", "");
+            assert!(row.contains(&format!(",{guid},2,")), "{row}");
+            let tail = if manual {
+                format!("{base},0,1,{guid},3")
+            } else if version == "2.22" {
+                format!("{base},0,0,3")
+            } else {
+                format!("{base},0")
+            };
+            assert!(row.contains(&format!("{tail}}}}},{expected},")), "{row}");
+        }
         Ok(())
     }
 
