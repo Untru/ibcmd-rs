@@ -442,3 +442,60 @@ fn command_id(xml: &[u8], name: &str) -> Result<uuid::Uuid> {
     ensure!(!id.is_nil(), "nil command UUID");
     Ok(id)
 }
+
+type Files = BTreeMap<String, Arc<Vec<u8>>>;
+
+struct Before {
+    root: PathBuf,
+    files: std::sync::Mutex<Files>,
+}
+
+impl crate::mssql_dump::FileSink for Before {
+    fn accept(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let relative = path
+            .strip_prefix(&self.root)?
+            .to_str()
+            .context("non-Unicode stored export path")?
+            .replace('\\', "/");
+        if relative.eq_ignore_ascii_case("ConfigDumpInfo.xml") {
+            return Ok(());
+        }
+        let mut files = self
+            .files
+            .lock()
+            .map_err(|_| anyhow!("stored export failed"))?;
+        ensure!(
+            files
+                .insert(relative.clone(), Arc::new(bytes.to_vec()))
+                .is_none(),
+            "duplicate stored export path {relative}"
+        );
+        Ok(())
+    }
+}
+
+/// Use the same exporter and dialect for both sides of the guard. The sink
+/// owns the export in memory and never writes into the caller's source tree.
+pub(super) fn export_before(
+    published: &Files,
+    version: InfobaseConfigSourceVersion,
+) -> Result<Files> {
+    let _engine = ibcmd_cancel::engine();
+    let sink = Arc::new(Before {
+        root: std::env::temp_dir().join("ibcmd-rs-before-selection"),
+        files: std::sync::Mutex::new(Files::new()),
+    });
+    crate::mssql_dump::export_staged_state(
+        crate::mssql_dump::StateBase::Memory(published),
+        &[],
+        &[],
+        version,
+        &sink.root,
+        sink.clone(),
+    )?;
+    let mut files = sink
+        .files
+        .lock()
+        .map_err(|_| anyhow!("stored export failed"))?;
+    Ok(std::mem::take(&mut *files))
+}

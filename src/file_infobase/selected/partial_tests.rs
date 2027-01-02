@@ -463,3 +463,36 @@ fn selected_paths_keep_each_owner_and_collapse_overlapping_form_inputs() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn partial_guard_rejects_an_unrequested_loss_even_outside_the_selected_owner() -> Result<()> {
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let files = partial::export_before(&before, InfobaseConfigSourceVersion::V2_20)?;
+    let requested = BTreeMap::from([(FORM.to_owned(), files[FORM].clone())]);
+    let path = "Catalogs/FilterProbe.xml";
+    let mut wrong = files;
+    assert!(
+        wrong
+            .insert(path.into(), Arc::new(b"changed".to_vec()))
+            .is_some()
+    );
+    let error = crate::mssql::verify_staged_state(
+        &crate::mssql::GuardRequest {
+            original: None,
+            kind: crate::mssql::StageKind::SparsePatch,
+            source_root: &root,
+            tree: crate::mssql::TreeFiles::Partial(&wrong, &requested),
+            added_forms: &[],
+            removed: &[],
+            path_prefix: &[],
+            source_version: Some(InfobaseConfigSourceVersion::V2_20),
+        },
+        crate::mssql_dump::StateBase::Memory(&before),
+        &[],
+    )
+    .err()
+    .context("unselected descriptor change was accepted")?;
+    assert!(error.to_string().contains(path), "{error:#}");
+    Ok(())
+}

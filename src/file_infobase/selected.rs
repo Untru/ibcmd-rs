@@ -1,5 +1,5 @@
 //! Native selected-file import: a sparse delta over a held ordinary Config.
-//! This does not materialize an XML tree of the target or import unrelated assets.
+//! Partial file imports compare both exports in memory before writing ConfigSave.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -351,6 +351,9 @@ fn plan_published(
         .iter()
         .cloned()
         .collect::<BTreeSet<_>>();
+    let mut before = partial
+        .then(|| partial::export_before(&published, source.version))
+        .transpose()?;
     let mut originals = BTreeMap::new();
     let context = partial.then(|| {
         crate::module_blob::MetadataSourceContext::with_original_source(source.held.clone())
@@ -588,22 +591,31 @@ fn plan_published(
     // A body can consume peers the user did not have to list. Verify
     // the entire input of each rebuilt row against its exported state.
     let checked = originals.keys().cloned().collect::<Vec<_>>();
+    let (tree, expected_files) = if let Some(files) = &mut before {
+        files.extend(originals.clone());
+        (
+            crate::mssql::TreeFiles::Partial(files, &originals),
+            files.len(),
+        )
+    } else {
+        (crate::mssql::TreeFiles::Held(&originals), originals.len())
+    };
     let verification = crate::mssql::verify_staged_state(
         &crate::mssql::GuardRequest {
             original: None,
             kind: crate::mssql::StageKind::SparsePatch,
             source_root: source.held.canonical_root(),
-            tree: crate::mssql::TreeFiles::Held(&originals),
+            tree,
             added_forms: &[],
             removed: &[],
-            path_prefix: &checked,
+            path_prefix: if partial { &[] } else { &checked },
             source_version: Some(source.version),
         },
         crate::mssql_dump::StateBase::Memory(&published),
         &rows,
     )?;
     ensure!(
-        verification.checked_files == originals.len(),
+        verification.checked_files == expected_files,
         "selected export did not verify every selected file"
     );
     source.held.require_unchanged()?;

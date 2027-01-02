@@ -173,6 +173,12 @@ pub(crate) enum TreeFiles<'a> {
     /// Immutable source bytes held by a sparse operation. A differing output
     /// is compared to those bytes, never to a reopened mutable path.
     Held(&'a BTreeMap<String, Arc<Vec<u8>>>),
+    /// Full expected export and the subset rebuilt from the user's inputs.
+    /// Everything outside that subset must survive byte for byte.
+    Partial(
+        &'a BTreeMap<String, Arc<Vec<u8>>>,
+        &'a BTreeMap<String, Arc<Vec<u8>>>,
+    ),
     /// The stage knows nothing: the guard lists the tree itself.
     Unlisted,
 }
@@ -512,6 +518,11 @@ fn compare_state(
             files,
             request.path_prefix,
         ),
+        TreeFiles::Partial(files, inputs) => {
+            let mut comparer = TreeComparer::held(&output_root, request.source_root, files, &[]);
+            comparer.partial_inputs = Some(inputs.keys().cloned().collect());
+            comparer
+        }
         TreeFiles::Unlisted => TreeComparer::hashing(
             &output_root,
             request.source_root,
@@ -637,6 +648,7 @@ struct Outcome {
 /// The sink of the verification export: each file the export would write is
 /// compared with the tree's file of the same relative path.
 struct TreeComparer {
+    partial_inputs: Option<HashSet<String>>,
     allow_reader_edition: bool,
     comparison: Comparison,
     output_root: PathBuf,
@@ -688,6 +700,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            partial_inputs: None,
             allow_reader_edition: false,
             comparison: Comparison::Verify,
             original: None,
@@ -745,6 +758,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            partial_inputs: None,
             allow_reader_edition: false,
             comparison: Comparison::Verify,
             original: None,
@@ -1003,6 +1017,14 @@ impl FileSink for TreeComparer {
                     proof.record_form(&relative, known.clone(), true);
                 }
                 None
+            }
+            Some(_)
+                if self
+                    .partial_inputs
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&relative)) =>
+            {
+                Some(Difference::Changed { leaves: Vec::new() })
             }
             Some(TreeFile {
                 held_bytes: Some(original),
