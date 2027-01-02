@@ -7031,6 +7031,9 @@ impl FormConditionalGroupSchema {
 }
 
 impl FormConditionalTableSchema {
+    pub const MARKER_SLOT: usize = 4;
+    pub const PREFIX_SLOT: usize = 5;
+
     pub fn from_raw_layout(
         wrapper: &str,
         field_count: usize,
@@ -7053,7 +7056,9 @@ impl FormConditionalTableSchema {
             ("55", field_count, Some(false) | Some(true), Some("1"))
                 if field_count >= 100 && (field_count - 100) % 2 == 0 =>
             {
-                Some(Self { prefix_slot: 5 })
+                Some(Self {
+                    prefix_slot: Self::PREFIX_SLOT,
+                })
             }
             _ => None,
         }

@@ -306,6 +306,139 @@ fn fresh_object_forms_write_storage_defaults_and_patches_keep_both_spellings() -
     Ok(())
 }
 
+fn composer_table_form(path: &str, properties: &str) -> String {
+    format!(
+        r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
+            <ChildItems><Table name="Grid" id="1"><DataPath>Data.Settings.{path}</DataPath>{properties}
+            <ContextMenu name="Menu" id="2"/><AutoCommandBar name="Actions" id="3"/>
+            <ExtendedTooltip name="Tip" id="4"/>{}
+            <Events><Event name="OnActivateRow">Click</Event></Events></Table></ChildItems>
+            <Attributes><Attribute name="Data" id="1"><Type><v8:Type>dcsset:SettingsComposer</v8:Type>
+            </Type></Attribute></Attributes></Form>"#,
+        table_additions("Grid", 5)
+    )
+}
+
+fn fields_restriction_pair() -> String {
+    let (_, kind, doc) = ibcmd_form_schema::FormTableUseRestrictions::Fields.empty_document();
+    let token = ibcmd_1c_text::platform_base64_token(format!("\u{feff}{doc}").as_bytes());
+    format!(r##"0,{{"#",{kind},{token}}}"##)
+}
+
+fn patch_table_form(body: &str, xml: &str) -> Result<String> {
+    let base = ibcmd_module_blob::deflate_raw(body.as_bytes())?;
+    let result = ibcmd_form_writer::pack_native_form_body_blob_for_patch(
+        xml.as_bytes(),
+        None,
+        None,
+        None,
+        Some(&base),
+    )?;
+    let layout = ibcmd_form_writer::parse_form_body_blob(&result.blob)?.layout;
+    Ok(ibcmd_form_writer::compact_1c_value(&layout))
+}
+
+#[test]
+fn table_role_visibility_allows_an_unrelated_edit_with_or_without_restrictions() -> Result<()> {
+    let role = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let rights = format!(
+        r#"<UserVisible><xr:Common>true</xr:Common><xr:Value name="{role}">false</xr:Value></UserVisible>"#
+    );
+    let xml = composer_table_form("Filter.FilterAvailableFields", &rights);
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+    let edit = xml.replace("<ChildItems>", "<ReadOnly>true</ReadOnly><ChildItems>");
+    let single = format!(",1,{},", fields_restriction_pair());
+    assert!(body.contains(&single));
+    let plain = body.replace(&single, r#",1,19,{"S",""},"#);
+    let (_, kind, _) = ibcmd_form_schema::FormTableUseRestrictions::Fields.empty_document();
+    assert!(!plain.contains(kind));
+    for prior in [&plain, &body] {
+        let layout = patch_table_form(prior, &edit)?;
+        assert!(layout.contains(role));
+        assert_eq!(layout.contains(kind), prior.contains(kind));
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_table_restriction_follows_the_id_until_removal() -> Result<()> {
+    let xml = composer_table_form("Filter.FilterAvailableFields", "");
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+    let (_, kind, _) = ibcmd_form_schema::FormTableUseRestrictions::Fields.empty_document();
+    assert!(body.contains(kind));
+    let mut deleted = xml.clone();
+    deleted.replace_range(
+        xml.find("<ChildItems>").unwrap()..xml.find("<Attributes>").unwrap(),
+        "",
+    );
+    assert!(!patch_table_form(&body, &deleted)?.contains(kind));
+
+    let renamed = patch_table_form(&body, &xml.replace("Grid", "Renamed"))?;
+    assert!(renamed.contains(r#""Renamed""#));
+    assert!(renamed.contains(kind));
+    let changed = xml.replace(r#"name="Grid" id="1""#, r#"name="Grid" id="21""#);
+    let layout = patch_table_form(&body, &changed)?;
+    assert!(layout.contains(r#""Grid""#));
+    assert!(!layout.contains(kind));
+    Ok(())
+}
+
+#[test]
+fn empty_table_restriction_uses_the_new_binding_or_keeps_its_kind() -> Result<()> {
+    use ibcmd_form_schema::FormTableUseRestrictions::{Fields, Parameters};
+
+    let xml = composer_table_form("Filter.FilterAvailableFields", "");
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+    let fields = Fields.empty_document().1;
+    let parameters = Parameters.empty_document().1;
+    assert!(body.contains(fields));
+    let rebound = patch_table_form(&body, &composer_table_form("DataParameters", ""))?;
+    assert!(rebound.contains(&format!(r##",1,1,{{"#",{parameters},"##)));
+    assert!(!rebound.contains(fields));
+
+    let direct = xml
+        .replace("Data.Settings.Filter.FilterAvailableFields", "Data")
+        .replace("dcsset:SettingsComposer", "v8:ValueTable");
+    let layout = patch_table_form(&body, &direct)?;
+    assert!(layout.contains(&format!(r##",1,0,{{"#",{fields},"##)));
+    assert!(!layout.contains(parameters));
+
+    // The same unlisted binding can already be present in storage.
+    let plain = compile_native_form_body_through(direct.as_bytes(), None, None, None)?;
+    let prior = plain.replace(
+        r#",1,19,{"S",""},"#,
+        &format!(",1,{},", fields_restriction_pair()),
+    );
+    assert!(prior.contains(fields));
+    let edit = direct.replace("<ChildItems>", "<ReadOnly>true</ReadOnly><ChildItems>");
+    assert!(patch_table_form(&prior, &edit)?.contains(fields));
+    Ok(())
+}
+
+#[test]
+fn stored_picture_stays_between_the_restriction_and_the_url_flag() -> Result<()> {
+    let xml = composer_table_form("Filter.FilterAvailableFields", "");
+    let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+    let pair = fields_restriction_pair();
+    let mixed = body.replace(
+        &format!(",1,{pair},"),
+        &format!(r#",2,{pair},19,{{"S",""}},"#),
+    );
+    assert_ne!(mixed, body);
+    let edit = xml
+        .replace("Data.Settings.Filter.FilterAvailableFields", "Data")
+        .replace("dcsset:SettingsComposer", "xs:string")
+        .replace(
+            "</DataPath>",
+            "</DataPath><AllowGettingCurrentRowURL>false</AllowGettingCurrentRowURL>",
+        );
+    let expected = format!(r#",3,{pair},19,{{"S",""}},20,{{"B",0}},"#);
+    assert!(
+        patch_table_form(&mixed, &edit)?.contains(&ibcmd_form_writer::compact_1c_value(&expected))
+    );
+    Ok(())
+}
+
 #[test]
 fn first_apply_checks_composer_restriction_type_and_contents() -> Result<()> {
     use ibcmd_form_body::FormBodyContainer;
@@ -315,16 +448,7 @@ fn first_apply_checks_composer_restriction_type_and_contents() -> Result<()> {
         ("Filter.FilterAvailableFields", Fields, Parameters),
         ("DataParameters", Parameters, Fields),
     ] {
-        let xml = format!(
-            r#"{FORM_HEADER}<AutoCommandBar name="Bar" id="-1"/>
-            <ChildItems><Table name="Grid" id="1"><DataPath>Data.Settings.{path}</DataPath>
-            <ContextMenu name="Menu" id="2"/><AutoCommandBar name="Actions" id="3"/>
-            <ExtendedTooltip name="Tip" id="4"/>{}
-            <Events><Event name="OnActivateRow">Click</Event></Events></Table></ChildItems>
-            <Attributes><Attribute name="Data" id="1"><Type><v8:Type>dcsset:SettingsComposer</v8:Type>
-            </Type></Attribute></Attributes></Form>"#,
-            table_additions("Grid", 5)
-        );
+        let xml = composer_table_form(path, "");
         let body = compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
         let (key, kind, document) = restriction.empty_document();
         let token =
