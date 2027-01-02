@@ -248,8 +248,19 @@ fn held_form_resolves_external_roles_and_rejects_unverified_visibility_changes()
     );
     assert_eq!(pack(&named, Some(&source))?.blob, original.blob);
     let resolved = stage(&source)?;
-    assert_ne!(resolved, original.blob);
-    assert_eq!(resolved, pack(&changed, Some(&source))?.blob);
+    // Stored and new tables have different picture path defaults. Compare
+    // both visibility values against the same row, using the role UUID directly.
+    let expected = |xml: &str| {
+        ibcmd_form_writer::pack_native_form_body_blob_for_patch(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            Some(&original.blob),
+        )
+    };
+    assert_ne!(resolved, expected(&xml)?.blob);
+    assert_eq!(resolved, expected(&xml.replace(">false<", ">true<"))?.blob);
     Ok(())
 }
 
