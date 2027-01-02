@@ -133,12 +133,10 @@ impl Evidence {
             .with_context(|| format!("missing {}", requested.path()))
     }
 
-    fn check_items(&self, requested: &BTreeSet<Item>, stored: Option<&Self>) -> Result<()> {
+    fn check_items(&self, requested: &BTreeSet<Item>, stored: &Self) -> Result<()> {
         for item in requested {
             let actual = self.item(item)?;
-            if let Some(stored) = stored
-                && actual != stored.item(item)?
-            {
+            if actual != stored.item(item)? {
                 bail!("changed bytes for {}", item.path());
             }
         }
@@ -201,6 +199,32 @@ impl FileSink for MemoryFiles {
 }
 
 impl MemoryFiles {
+    fn check_files(
+        &self,
+        path: &Path,
+        requested: &BTreeSet<Item>,
+        evidence: &Evidence,
+    ) -> Result<()> {
+        if requested.is_empty() {
+            return Ok(());
+        }
+        let files = self.0.lock().map_err(|_| anyhow!("form source lock"))?;
+        let items = path.with_extension("").join("Items");
+        for item in requested {
+            let file = items
+                .join(sanitize_source_path_segment(&item.element))
+                .join(&item.file);
+            let expected = evidence.item(item)?;
+            let emitted = files
+                .get(&file)
+                .with_context(|| format!("export omitted {}", item.path()))?;
+            if emitted.as_slice() != expected {
+                bail!("export changed bytes for {}", item.path());
+            }
+        }
+        Ok(())
+    }
+
     fn xml(&self, path: &Path) -> Result<Vec<u8>> {
         self.take()?
             .remove(path)
@@ -458,9 +482,13 @@ impl Batch<'_> {
             if original.as_slice() != xml
                 && !ibcmd_xml::equal_ignoring_source_formatting(&original, xml)
             {
-                evidence.check_diagnostics(&evidence, xml)?;
-                requested = requested_items(xml)?;
-                evidence.check_items(&requested, None)?;
+                evidence
+                    .check_diagnostics(&evidence, xml)
+                    .with_context(|| failure_context(name))?;
+                requested = requested_items(xml).with_context(|| failure_context(name))?;
+                self.files
+                    .check_files(&path, &requested, &evidence)
+                    .with_context(|| failure_context(name))?;
                 edited = true;
             }
             originals.insert(name, (path, original, evidence, requested));
@@ -508,7 +536,8 @@ impl Batch<'_> {
                     }
                     let (path, rebuilt) = render(&request_context, name, blob, &self.files)?;
                     rebuilt.check_diagnostics(&stored, xml)?;
-                    rebuilt.check_items(&requested, Some(&stored))?;
+                    rebuilt.check_items(&requested, &stored)?;
+                    self.files.check_files(&path, &requested, &rebuilt)?;
                     let actual = self.files.xml(&path)?;
                     if !adopted {
                         warnings.extend(handler_warnings(
@@ -800,24 +829,35 @@ mod tests {
         };
         let mut stored = Evidence::default();
         stored.items.push((false, picture(1)));
-        let missing = stored.check_items(&requested, None).unwrap_err();
+        let reference = requested.first().context("missing picture request")?;
+        let missing = stored.item(reference).unwrap_err();
         assert!(
             missing
                 .to_string()
                 .contains("BaseForm/Items/Press/Picture.png")
         );
         stored.items.push((true, picture(2)));
-        assert!(stored.check_items(&requested, None).is_err());
+        assert!(stored.item(reference).is_err());
         stored.items.remove(0);
-        stored.check_items(&requested, None)?;
+        assert_eq!(stored.item(reference)?, &[2]);
         let mut candidate = Evidence::default();
         candidate.items.push((true, picture(1)));
-        assert!(candidate.check_items(&requested, Some(&stored)).is_err());
+        assert!(candidate.check_items(&requested, &stored).is_err());
         candidate.items.clear();
         candidate.items.push((false, picture(2)));
-        assert!(candidate.check_items(&requested, Some(&stored)).is_err());
+        assert!(candidate.check_items(&requested, &stored).is_err());
         candidate.items.push((true, picture(2)));
-        candidate.check_items(&requested, Some(&stored))?;
+        candidate.check_items(&requested, &stored)?;
+
+        let files = MemoryFiles::default();
+        let form = Path::new("Ext/Form.xml");
+        let picture = Path::new("Ext/Form/Items/Press/Picture.png");
+        assert!(files.check_files(form, &requested, &candidate).is_err());
+        files.accept(picture, &[1])?;
+        assert!(files.check_files(form, &requested, &candidate).is_err());
+        let files = MemoryFiles::default();
+        files.accept(picture, &[2])?;
+        files.check_files(form, &requested, &candidate)?;
         Ok(())
     }
 
