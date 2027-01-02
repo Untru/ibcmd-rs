@@ -1805,6 +1805,36 @@ pub(crate) mod available {
         Some(keys)
     }
 
+    // In a document query a plain member of the joined physical register
+    // keeps its result name. Only the main table contributes omitted keys.
+    fn joined_register_member(
+        query: &FormDynamicListQuerySelection,
+        reference: &str,
+        decl: &Declarations,
+        owner: &str,
+        field: &str,
+    ) -> bool {
+        let [_, (Some(table), Some(alias))] = query.sources().as_slice() else {
+            return false;
+        };
+        let Some((schema::REGISTER, name)) = table.split_once('.') else {
+            return false;
+        };
+        matches!(reference.split_once('.'), Some((DOCUMENT, _)))
+            && identifier(name)
+            && alias.to_lowercase() == owner.to_lowercase()
+            && !query.has_extensions()
+            && decl.calculated.is_empty()
+            && decl.hidden.is_empty()
+            && [DOCUMENT, schema::REGISTER].into_iter().all(|kind| {
+                form_dynamic_list_std_attribute_pairs(kind).is_some_and(|pairs| {
+                    pairs.iter().all(|(ru, en)| {
+                        !field.eq_ignore_ascii_case(en) && field.to_lowercase() != ru.to_lowercase()
+                    })
+                })
+            })
+    }
+
     pub(super) fn projection(
         query: &FormDynamicListQuerySelection,
         reference: &str,
@@ -1886,7 +1916,7 @@ pub(crate) mod available {
             }
             let unassigned = implicit.contains(result) && !decl.named.contains(result);
             if alias.as_ref() != Some(&owner.to_lowercase()) {
-                if unassigned {
+                if unassigned && !joined_register_member(query, reference, decl, owner, field) {
                     return None;
                 }
                 continue;

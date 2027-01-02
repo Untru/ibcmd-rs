@@ -767,6 +767,31 @@ fn automatic_search_accounts_for_number_length_and_recorder_fields() {
 }
 
 #[test]
+fn document_search_retains_a_joined_register_result_without_adding_register_keys() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let xml = "<MetaDataObject><Document><Properties><Name>Invoice</Name></Properties>\
+               </Document></MetaDataObject>";
+    let fields = |table: &str, field: &str| {
+        let query = parse(&format!(
+            "ВЫБРАТЬ T.Ссылка КАК X, {field} ИЗ Документ.Invoice КАК T \
+             ЛЕВОЕ СОЕДИНЕНИЕ {table} КАК U ПО ИСТИНА"
+        ))?;
+        projection(&query, "Document.Invoice", xml, &Declarations::default())
+    };
+    let table = "РегистрСведений.Rates";
+    assert_eq!(
+        fields(table, "U.Price").unwrap(),
+        BTreeSet::from(["X", "Price", "Date", "DeletionMark", "Posted"].map(String::from))
+    );
+    for field in ["U.Период", "U.Period", "U.Дата", "V.Price"] {
+        assert!(fields(table, field).is_none());
+    }
+    assert!(fields("Справочник.Items", "U.Price").is_none());
+}
+
+#[test]
 fn independent_register_star_searches_declared_fields_and_a_parameter() {
     use super::available::{Declarations, projection};
     use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
