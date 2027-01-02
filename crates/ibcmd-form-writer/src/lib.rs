@@ -4054,11 +4054,9 @@ fn format_native_table_record(
                     ConfigurationScriptVariant::from_metadata_name(&config.script_variant)
                 })
                 .ok_or_else(|| missing_service("a table with no command bar or known script"))?;
-            let suffix = match script {
-                ConfigurationScriptVariant::Russian => "КоманднаяПанель",
-                ConfigurationScriptVariant::English => "CommandBar",
-            };
-            native::format_implicit_table_command_bar(&format!("{}{suffix}", item.name))
+            let name =
+                ibcmd_schema::form_source_defaults::implicit_table_bar_name(&item.name, script);
+            native::format_implicit_table_command_bar(&name)
         }
         None => return Err(missing_service("a table with no command bar")),
     };

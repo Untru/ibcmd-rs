@@ -664,6 +664,17 @@ fn verify_loaded(
                     fs::read(edited.join(path)).context("tree file")?,
                     fs::read(scratch.0.join(path)).context("exported file")?,
                 );
+                let generated = if configuration
+                    && path.ends_with(FORM_XML_SUFFIX)
+                    && diff.added.contains(path)
+                {
+                    ibcmd_xml::source_defaults::project_generated_table_bars(&mine, || {
+                        fs::read(edited.join("Configuration.xml")).ok()
+                    })
+                } else {
+                    None
+                };
+                let mine = generated.unwrap_or(mine);
                 edited_source_matches_export(path, &mine, &theirs)
                     || (package
                         && path.ends_with(FORM_XML_SUFFIX)

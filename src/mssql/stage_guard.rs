@@ -275,6 +275,7 @@ enum Comparison {
     Live(Arc<Bindings>),
     /// Verify the export of the finished stage, including native import rewrites.
     Verify,
+    BaseFree,
     FreshImport,
     Retained(Arc<Bindings>),
 }
@@ -303,7 +304,7 @@ pub(super) fn verify_base_free_stage(
         },
         state_base(base_dir.as_deref(), sql, &args.database, None),
         &staged_rows(rows),
-        proof.map_or(Comparison::Verify, Comparison::Retained),
+        proof.map_or(Comparison::BaseFree, Comparison::Retained),
     )
 }
 
@@ -366,10 +367,10 @@ pub(crate) fn verify_staged_state_locked(
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
 ) -> Result<StageVerification> {
-    let comparison = if request.kind == StageKind::FreshImport {
-        Comparison::FreshImport
-    } else {
-        Comparison::Verify
+    let comparison = match request.kind {
+        StageKind::FreshImport => Comparison::FreshImport,
+        StageKind::BaseFree => Comparison::BaseFree,
+        StageKind::Patch | StageKind::SparsePatch => Comparison::Verify,
     };
     verify_comparison(request, base, staged, comparison)
 }
@@ -779,6 +780,23 @@ impl TreeComparer {
             .with_context(|| format!("failed to read {}", path.display()))
     }
 
+    fn configuration_for_form(&self) -> Option<Vec<u8>> {
+        let path = "Configuration.xml";
+        let file = self.tree().ok()?.get(path)?;
+        if let Some(bytes) = &file.held_bytes {
+            return Some(bytes.as_ref().clone());
+        }
+        let bytes = self.read_tree_file(path).ok()?.into_vec();
+        if file
+            .sha256
+            .as_ref()
+            .is_some_and(|hash| *hash != sha256_hex(&bytes))
+        {
+            return None;
+        }
+        Some(bytes)
+    }
+
     fn bind_original(&mut self, original: &MetadataSourceContext) -> Result<()> {
         let held = original
             .original_source()
@@ -879,6 +897,18 @@ impl FileSink for TreeComparer {
         }
         let mut warning = None;
         let mut compare = |source: &[u8]| {
+            let generated = if relative.ends_with("/Ext/Form.xml")
+                && matches!(
+                    self.comparison,
+                    Comparison::BaseFree | Comparison::FreshImport | Comparison::Retained(_)
+                ) {
+                ibcmd_xml::source_defaults::project_generated_table_bars(source, || {
+                    self.configuration_for_form()
+                })
+            } else {
+                None
+            };
+            let source = generated.as_deref().unwrap_or(source);
             match &self.comparison {
                 Comparison::Select => {
                     return (!plain_content_equal(&relative, bytes, source))
@@ -908,7 +938,7 @@ impl FileSink for TreeComparer {
                         leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
                     });
                 }
-                Comparison::Verify | Comparison::FreshImport => {}
+                Comparison::Verify | Comparison::BaseFree | Comparison::FreshImport => {}
             }
 
             let fresh = matches!(self.comparison, Comparison::FreshImport);
@@ -2547,6 +2577,54 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn fresh_import_derives_the_nested_bar_from_the_source_configuration() {
+        const PATH: &str = "CommonForms/Test/Ext/Form.xml";
+        let form = |version: &str, services: &str| {
+            xml(&format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{version}">
+                <ChildItems><GanttChartField name="Graph" id="1"><Table name="Grid" id="2">
+                {services}<ExtendedTooltip name="Tip" id="4"/></Table></GanttChartField>
+                <LabelField name="Last" id="17"/></ChildItems>
+                <Attributes><Attribute name="Rows" id="30"/></Attributes></Form>"#
+            ))
+        };
+        let menu = r#"<ContextMenu name="Menu" id="3"/>"#;
+        for (version, script, suffix) in [
+            ("2.21", "English", "CommandBar"),
+            ("2.22", "Russian", "КоманднаяПанель"),
+        ] {
+            let config = xml(&format!(
+                "<MetaDataObject><Configuration><Properties><ScriptVariant>{script}</ScriptVariant></Properties></Configuration></MetaDataObject>"
+            ));
+            let source = form(version, menu);
+            let services = format!(
+                r#"<ShowCommandBar>auto</ShowCommandBar>{menu}<AutoCommandBar name="Grid{suffix}" id="18"/>"#
+            );
+            for (output, accepted) in [
+                (services.clone(), true),
+                (
+                    services.replace(&format!("Grid{suffix}"), "WrongBar"),
+                    false,
+                ),
+                (services.replace("18", "19"), false),
+                (services.replace("auto", "true"), false),
+                (services.replace("Menu\"", "Changed\""), false),
+            ] {
+                let (_root, mut target) =
+                    comparer(&[("Configuration.xml", &config), (PATH, &source)], &[]);
+                target.comparison = Comparison::FreshImport;
+                produce(&target, "Configuration.xml", &config);
+                produce(&target, PATH, &form(version, &output));
+                assert_eq!(
+                    target.finish().unwrap().differences.is_empty(),
+                    accepted,
+                    "{output}"
+                );
+            }
+        }
     }
 
     #[test]

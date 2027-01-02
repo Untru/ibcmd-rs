@@ -48,6 +48,7 @@ pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{
     managed_form_load_equal, project_form_bound_write_events, project_form_structural_readback,
 };
+pub use table_bars::project_generated_table_bars;
 pub(crate) use table_bars::project_table_bars;
 
 /// Apply the matching main form's native adoption rules in compile order.
@@ -587,44 +588,44 @@ pub fn implicit_form_control_services_input_equal(expected: &[u8], actual: &[u8]
         .is_some_and(|projected| crate::equal_ignoring_source_formatting(&projected, actual))
 }
 
+fn max_item_id(node: &XmlElement) -> Option<u64> {
+    if matches!(
+        node.name().raw(),
+        "Attributes" | "Commands" | "Parameters" | "CommandInterface"
+    ) {
+        return Some(0);
+    }
+    if node.name().raw() == "BaseForm" || attr(node, "xml:space").is_some() {
+        return None;
+    }
+    let own = if attr(node, "name").is_some() {
+        match attr(node, "id") {
+            Some("-1") | None => 0,
+            Some(id) => id.parse::<u64>().ok().filter(|id| *id > 0)?,
+        }
+    } else {
+        0
+    };
+    elements(node).try_fold(own, |max, child| Some(max.max(max_item_id(child)?)))
+}
+
+fn service(kind: &str, name: &str, next_id: &mut u64, body: Vec<XmlNode>) -> Option<XmlNode> {
+    *next_id = next_id.checked_add(1)?;
+    identified_service(kind, name, *next_id, body)
+}
+
+fn identified_service(kind: &str, name: &str, id: u64, body: Vec<XmlNode>) -> Option<XmlNode> {
+    Some(XmlNode::Element(XmlElement::with_parts(
+        QName::new(kind).ok()?,
+        vec![
+            Attribute::ordinary(QName::new("name").ok()?, name),
+            Attribute::ordinary(QName::new("id").ok()?, id.to_string()),
+        ],
+        body,
+    )))
+}
+
 pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>> {
-    fn max_item_id(node: &XmlElement) -> Option<u64> {
-        if matches!(
-            node.name().raw(),
-            "Attributes" | "Commands" | "Parameters" | "CommandInterface"
-        ) {
-            return Some(0);
-        }
-        if node.name().raw() == "BaseForm" || attr(node, "xml:space").is_some() {
-            return None;
-        }
-        let own = if attr(node, "name").is_some() {
-            match attr(node, "id") {
-                Some("-1") | None => 0,
-                Some(id) => id.parse::<u64>().ok().filter(|id| *id > 0)?,
-            }
-        } else {
-            0
-        };
-        elements(node).try_fold(own, |max, child| Some(max.max(max_item_id(child)?)))
-    }
-
-    fn service(kind: &str, name: &str, next_id: &mut u64, body: Vec<XmlNode>) -> Option<XmlNode> {
-        *next_id = next_id.checked_add(1)?;
-        identified_service(kind, name, *next_id, body)
-    }
-
-    fn identified_service(kind: &str, name: &str, id: u64, body: Vec<XmlNode>) -> Option<XmlNode> {
-        Some(XmlNode::Element(XmlElement::with_parts(
-            QName::new(kind).ok()?,
-            vec![
-                Attribute::ordinary(QName::new("name").ok()?, name),
-                Attribute::ordinary(QName::new("id").ok()?, id.to_string()),
-            ],
-            body,
-        )))
-    }
-
     fn plain_element(kind: &str, children: Vec<XmlNode>) -> Option<XmlNode> {
         Some(XmlNode::Element(XmlElement::with_parts(
             QName::new(kind).ok()?,
