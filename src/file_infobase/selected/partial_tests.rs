@@ -427,3 +427,39 @@ fn sparse_form_layout_can_use_the_retained_descriptor() -> Result<()> {
     assert!(partial(&sparse, &[DESCRIPTOR], &before).is_err());
     Ok(())
 }
+
+#[test]
+fn selected_paths_keep_each_owner_and_collapse_overlapping_form_inputs() -> Result<()> {
+    for (path, owner) in [
+        ("Documents/Order/Forms/Edit.xml", "Document.Order.Form.Edit"),
+        (
+            "CalculationRegisters/Time/Recalculations/TimeOff.xml",
+            "CalculationRegister.Time.Recalculation.TimeOff",
+        ),
+    ] {
+        assert_eq!(partial::owner_name(path).as_deref(), Some(owner));
+    }
+    let root = fixture()?;
+    let before = compile(&root)?;
+    let object_module = "Catalogs/CorpusList/Ext/ObjectModule.bsl";
+    edit(&root, FORM, "Corpus list probe FE3", "Combined")?;
+    let mut text = fs::read(root.join(object_module))?;
+    text.extend_from_slice(b"\r\n// Combined\r\n");
+    fs::write(root.join(object_module), text)?;
+    let combined = partial(&root, &[FORM, object_module, MODULE, FORM], &before)?;
+    let form = partial(&root, &[FORM], &before)?;
+    let object = partial(&root, &[object_module], &before)?;
+    assert_eq!(combined.len(), 7);
+    for (key, bytes) in form.iter().chain(&object) {
+        if key == "versions" {
+            continue;
+        }
+        if key.ends_with(".0") && object.contains_key(key) {
+            // The module container has separate creation timestamps.
+            assert_ne!(combined[key], *before[key]);
+        } else {
+            assert_eq!(combined[key], *bytes);
+        }
+    }
+    Ok(())
+}
