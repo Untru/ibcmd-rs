@@ -65,7 +65,7 @@ report any compatibility patch for missing inputs or layout defaults.
 - **AND** only NotFound from every candidate qualifies as a missing file
 
 #### Scenario: Missing files in a partial tree
-- **GIVEN** an absent constant, register, owner, chart style or command group file
+- **GIVEN** an absent constant, register, owner, defined type, chart style or command group file
 - **WHEN** the native writer cannot resolve that reference
 - **THEN** the missing input remains typed through import
 - **AND** a malformed file or unknown member alone cannot authorize a stored edit

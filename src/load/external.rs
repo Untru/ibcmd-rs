@@ -154,9 +154,14 @@ pub(super) fn load_external(
     )?;
     let prefix = format!("{folder}/");
     report.stored_forms = internal_forms
-        .compatibility_layouts()
+        .take_staged_readback()
         .into_iter()
-        .map(|path| path.strip_prefix(&prefix).unwrap_or(&path).to_owned())
+        .map(|(path, reason)| {
+            (
+                path.strip_prefix(&prefix).unwrap_or(&path).to_owned(),
+                reason,
+            )
+        })
         .collect();
     for warning in edit.warnings {
         report

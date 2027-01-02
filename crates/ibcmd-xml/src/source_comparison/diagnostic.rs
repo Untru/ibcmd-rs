@@ -410,15 +410,20 @@ fn compare_form(
         };
         if without_names {
             for kind in [Reference::Type, Reference::Role] {
-                let named = children(left)
+                // The number of enabled roles is visible without pairing names to IDs.
+                let count = |(total, enabled): (usize, usize), child: &XmlElement| {
+                    let on = kind == Reference::Role && scalar(child) == "true";
+                    (total + 1, enabled + usize::from(on))
+                };
+                let (named, requested_enabled) = children(left)
                     .filter(|child| named_reference(child) == Some(kind))
-                    .count();
+                    .fold((0, 0), count);
                 if named == 0 {
                     continue;
                 }
-                let ids = children(right)
+                let (ids, actual_enabled) = children(right)
                     .filter(|child| unnamed(child) == Some(kind))
-                    .count();
+                    .fold((0, 0), count);
                 if ids > 0 {
                     unchecked += named.min(ids);
                     skip.push(kind);
@@ -429,6 +434,8 @@ fn compare_form(
                             "types"
                         };
                         differences.push(format!("{path} {property} count"));
+                    } else if requested_enabled != actual_enabled {
+                        differences.push(format!("{path} role values"));
                     }
                 }
             }
@@ -510,6 +517,10 @@ mod tests {
         assert_eq!(unchecked, 6);
         assert_eq!(changes.len(), 6, "{changes:?}");
         assert!(changes.iter().any(|path| path.contains("bbbbbbbb-")));
+        let changed = back.replace(">false</xr:Value>", ">true</xr:Value>");
+        let (changes, _) =
+            form_readback_without_names(source.as_bytes(), changed.as_bytes()).unwrap();
+        assert!(changes.iter().any(|path| path.ends_with("role values")));
     }
 
     #[test]

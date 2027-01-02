@@ -1000,7 +1000,7 @@ impl FileSink for TreeComparer {
                     return None;
                 }
                 return Some(Difference::Changed {
-                    leaves: stored_form_details(&relative, bytes, source),
+                    leaves: stored_form_details(&relative, bytes, source, None),
                 });
             }
             // The patch comparison may omit an empty-language section synonym.
@@ -1203,17 +1203,23 @@ pub(crate) fn projected_form_matches(
     true
 }
 
-fn stored_form_details(relative: &str, state: &[u8], source: &[u8]) -> Vec<String> {
-    let projected = ibcmd_form_writer::project_form_handler_slots_with_losses(source, false);
+pub(crate) fn stored_form_details(
+    relative: &str,
+    state: &[u8],
+    source: &[u8],
+    package_root: Option<&Path>,
+) -> Vec<String> {
+    let projected = match package_root {
+        Some(root) => {
+            crate::extension::build::project_extension_handler_slots(root, relative, source)
+        }
+        None => ibcmd_form_writer::project_form_handler_slots_with_losses(source, false),
+    };
     let request = projected.as_ref().map_or(source, |p| p.xml.as_slice());
     let normalized = normalize_import_xml(relative, request, None);
-    let details = ibcmd_form_writer::form_readback_differences(&normalized, state)
-        .unwrap_or_else(|error| vec![format!("Form.xml: {error:#}")]);
-    if details.is_empty() {
-        compare_content(relative, state, source).unwrap_or_default()
-    } else {
-        details
-    }
+    // Keep scalar whitespace as the strict node comparison sees it.
+    ibcmd_xml::form_readback_differences(&normalized, state)
+        .unwrap_or_else(|error| vec![format!("Form.xml: {error}")])
 }
 
 fn compare_import_content(
@@ -2193,6 +2199,12 @@ mod tests {
             anyhow::bail!("reordered controls must be a changed file");
         };
         assert!(leaves.iter().any(|leaf| leaf.starts_with("order ")));
+        let title = native.replace("<TextColor>#112233</TextColor>", "<Title> Run </Title>");
+        let trimmed = check(&title, &title.replace("> Run <", ">Run<"))?;
+        let Difference::Changed { leaves } = &trimmed.differences[0].difference else {
+            anyhow::bail!("trimmed title must be a changed file");
+        };
+        assert!(leaves.iter().any(|leaf| leaf.ends_with("/Title")));
         Ok(())
     }
 

@@ -133,7 +133,9 @@ the table events OnHover and OnSelectedRowsSetChange by name.
   path cannot establish a loss. The diagnostic counts such references
   under "not checked, no names". It compares explicit identifiers,
   literal properties, missing elements and changes in group size. It
-  does not infer a mapping between named roles or types and UUIDs.
+  compares the count of enabled roles without inferring a mapping between
+  named roles or types and UUIDs. An omitted custom font can still appear
+  as a loss because the XML alone cannot establish why it is absent.
 - Once the guarded edit succeeds, any failure to export or compare that
   row produces "could not compare: <reason>" and the load continues.
   This includes malformed references and opaque records. A failed edit

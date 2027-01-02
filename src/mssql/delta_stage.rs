@@ -687,21 +687,20 @@ impl FormImports {
     }
 
     pub(crate) fn retained_layouts(&self) -> std::collections::BTreeSet<String> {
-        self.paths_for(FormWarningKind::Retained)
-    }
-
-    pub(crate) fn compatibility_layouts(&self) -> std::collections::BTreeSet<String> {
-        self.paths_for(FormWarningKind::Compatibility)
-    }
-
-    fn paths_for(&self, kind: FormWarningKind) -> std::collections::BTreeSet<String> {
         self.warnings
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, warning)| warning.kind == kind)
+            .filter(|(_, warning)| warning.kind == FormWarningKind::Retained)
             .map(|(path, _)| path.clone())
             .collect()
+    }
+
+    pub(crate) fn take_staged_readback(&self) -> BTreeMap<String, String> {
+        self.staged_readback
+            .as_ref()
+            .map(|paths| std::mem::take(&mut *paths.lock().unwrap()))
+            .unwrap_or_default()
     }
 
     pub(crate) fn warnings_for(&self, include: impl Fn(&str) -> bool) -> Vec<String> {

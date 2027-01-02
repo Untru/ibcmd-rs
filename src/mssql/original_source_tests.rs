@@ -366,7 +366,7 @@ fn stage_field_with_warnings(
     })
 }
 
-const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 9] = [
+const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 10] = [
     (
         "2.20",
         "Object",
@@ -387,6 +387,13 @@ const FIELD_INPUTS: [(&str, &str, &str, &str, &str); 9] = [
         "cfg:CatalogObject.Entry",
         "",
         "Catalogs/Entry.xml",
+    ),
+    (
+        "2.20",
+        "Object.Target.Code",
+        "cfg:CatalogObject.Entry",
+        "",
+        "DefinedTypes/TargetType.xml",
     ),
     (
         "2.21",
@@ -486,6 +493,20 @@ fn field_request(
 ) -> String {
     let xml = field_form(version, path, ty, property);
     match file {
+        "DefinedTypes/TargetType.xml" => {
+            fixture.write(
+                "Catalogs/Entry.xml",
+                br#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core"
+                xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config">
+                <Catalog uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa">
+                <InternalInfo><GeneratedType name="CatalogObject.Entry"><TypeId>cccccccc-cccc-4ccc-cccc-cccccccccccc</TypeId></GeneratedType></InternalInfo>
+                <Properties><Name>Entry</Name></Properties><ChildObjects>
+                <Attribute uuid="bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb"><Properties><Name>Target</Name>
+                <Type><v8:Type>cfg:DefinedType.TargetType</v8:Type></Type></Properties></Attribute>
+                </ChildObjects></Catalog></MetaDataObject>"#,
+            );
+            xml
+        }
         "AccountingRegisters/Totals.xml" => {
             fixture.write("Documents/Entry.xml", br#"<MetaDataObject><Document uuid="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"><Properties><Name>Entry</Name></Properties></Document></MetaDataObject>"#);
             xml
@@ -670,6 +691,8 @@ fn stored_empty_choice_ref_requires_names_only_for_verification() -> Result<()> 
     assert_eq!(stage(&forms)?, previous.blob);
     let warning = forms.warnings_for(|_| true).join("\n");
     assert!(warning.contains("Missing.xml") && !warning.contains("could not compare"));
+    let deferred = forms.staged_readback.unwrap().into_inner().unwrap();
+    assert!(deferred["CommonForms/Item/Ext/Form.xml"].contains("Missing.xml"));
     Ok(())
 }
 

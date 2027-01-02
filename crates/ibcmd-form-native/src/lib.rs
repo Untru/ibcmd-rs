@@ -6326,7 +6326,7 @@ fn data_path_context_expanding(
     if let [only] = types
         && let Some(name) = only.trim().strip_prefix("cfg:DefinedType.")
         && let Some(object) =
-            configuration.and_then(|source| source.object(&format!("DefinedType.{name}")))
+            configuration.and_then(|source| source.owner(&[format!("DefinedType.{name}")]))
         && !object.types.is_empty()
     {
         return data_path_context_for_types(&object.types);
