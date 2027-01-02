@@ -792,7 +792,7 @@ pub struct FormXmlBodyProperties {
     attributes_conditional_appearance_source: Option<String>,
     /// Resolved while the form's namespace declarations are in scope.
     /// Inherited lists can reach the writer without the original XML.
-    appearance_fields: Vec<String>,
+    appearance_fields: AppearanceFields,
     /// Why the typed DCS children did not read, when they did not.
     dcs_error: Option<String>,
     title: Vec<LocalizedString>,
@@ -2599,7 +2599,7 @@ fn native_dynamic_list_references(
     // Filter operands have their own bindings after the attributes. They
     // do not claim a field ahead of UseAlways on a fresh automatic list.
     if order != ListReferenceOrder::Bindings {
-        for field in &properties.appearance_fields {
+        for field in &properties.appearance_fields.all {
             push(field, &tables);
         }
     }
@@ -8506,8 +8506,7 @@ fn native_conditional_appearance_settings(
     ))
 }
 
-// Resolve xsi:type in the element's own scope. An unknown value may
-// itself refer to a field, so decline the whole section.
+// Resolve xsi:type in the element's own scope.
 fn appearance_field_type(
     reader: &quick_xml::NsReader<&[u8]>,
     element: &quick_xml::events::BytesStart<'_>,
@@ -8538,89 +8537,109 @@ fn appearance_field_type(
     nil.then_some(false)
 }
 
-/// First-use order of the form-wide filter and appearance fields. Read
-/// from the form so the root's namespace bindings are still in scope.
-fn form_appearance_fields(form: &str, include_values: bool) -> Result<Option<Vec<String>>> {
+/// An unknown operand prevents exact binding, but other fields still
+/// participate in the original list search and unresolved filter bindings.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+struct AppearanceFields {
+    all: Vec<String>,
+    filter: Vec<String>,
+    incomplete: bool,
+}
+
+/// Read both first-use orders while the form's namespaces are in scope.
+fn form_appearance_fields(form: &str) -> Result<AppearanceFields> {
     use ibcmd_form_schema::appearance::{
         DCS_CORE_NS, DCS_SETTINGS_NS, FILTER_NAME, FORM_NS, LEFT, RIGHT, SECTION_NAME, VALUE_NAME,
     };
     use quick_xml::name::ResolveResult;
 
+    let form = form.trim_start_matches('\u{feff}');
     let mut reader = quick_xml::NsReader::from_str(form);
     reader.config_mut().expand_empty_elements = true;
     let mut inside = false;
     let mut filters = 0usize;
-    let mut fields = Vec::new();
+    let mut fields = AppearanceFields::default();
     loop {
         match reader.read_event()? {
             Event::Start(element) => {
                 let (ns, local) = reader.resolve_element(element.name());
                 let ResolveResult::Bound(uri) = ns else {
-                    if inside {
-                        return Ok(None);
-                    }
+                    fields.incomplete |= inside;
                     continue;
                 };
                 if !inside {
                     inside = uri.as_ref() == FORM_NS && local.as_ref() == SECTION_NAME;
                     continue;
                 }
-                match (uri.as_ref(), local.as_ref()) {
+                let operand = match (uri.as_ref(), local.as_ref()) {
                     (DCS_SETTINGS_NS, FILTER_NAME) => {
                         filters += 1;
                         continue;
                     }
-                    (DCS_SETTINGS_NS, LEFT | RIGHT) if filters > 0 => {}
-                    (DCS_CORE_NS, VALUE_NAME) if !include_values => continue,
-                    (DCS_CORE_NS, VALUE_NAME) => {}
-                    (_, VALUE_NAME | LEFT | RIGHT | FILTER_NAME) => return Ok(None),
+                    (DCS_SETTINGS_NS, LEFT | RIGHT) if filters > 0 => true,
+                    (DCS_CORE_NS, VALUE_NAME) => false,
+                    (_, VALUE_NAME | LEFT | RIGHT | FILTER_NAME) => {
+                        fields.incomplete = true;
+                        continue;
+                    }
                     _ => continue,
-                }
-                match appearance_field_type(&reader, &element) {
-                    Some(true) => {}
-                    Some(false) => continue,
-                    None => return Ok(None),
-                }
-                let Event::Text(text) = reader.read_event()? else {
-                    return Ok(None);
                 };
-                let field = text.decode()?.trim().to_owned();
-                if field.is_empty() || !matches!(reader.read_event()?, Event::End(_)) {
-                    return Ok(None);
+                // Skip the whole literal, including nested v8:value elements.
+                let ty = appearance_field_type(&reader, &element);
+                let span = reader.read_to_end(element.name())?;
+                if ty != Some(true) {
+                    fields.incomplete |= ty.is_none();
+                    continue;
                 }
-                if !fields.contains(&field) {
-                    fields.push(field);
+                let raw = form
+                    .get(usize::try_from(span.start)?..usize::try_from(span.end)?)
+                    .unwrap_or_default();
+                if raw.is_empty() || raw.contains('<') {
+                    fields.incomplete = true;
+                    continue;
+                }
+                let field = quick_xml::escape::unescape(raw)?.trim().to_owned();
+                if field.is_empty() {
+                    fields.incomplete = true;
+                    continue;
+                }
+                if operand && !fields.filter.contains(&field) {
+                    fields.filter.push(field.clone());
+                }
+                if !fields.all.contains(&field) {
+                    fields.all.push(field);
                 }
             }
             Event::End(element) if inside => {
                 let (ns, local) = reader.resolve_element(element.name());
                 let ResolveResult::Bound(uri) = ns else {
-                    return Ok(None);
+                    fields.incomplete = true;
+                    continue;
                 };
                 match (uri.as_ref(), local.as_ref()) {
-                    (FORM_NS, SECTION_NAME) => return Ok(Some(fields)),
+                    (FORM_NS, SECTION_NAME) => return Ok(fields),
                     (DCS_SETTINGS_NS, FILTER_NAME) => {
-                        let Some(depth) = filters.checked_sub(1) else {
-                            return Ok(None);
-                        };
-                        filters = depth;
+                        filters = filters.saturating_sub(1);
                     }
                     _ => {}
                 }
             }
-            Event::Eof => return Ok(None),
+            Event::Eof => {
+                fields.incomplete = true;
+                return Ok(fields);
+            }
             _ => {}
         }
     }
 }
 
-fn unresolved_conditional_appearance_bindings(form: &str) -> Result<String> {
-    let fields = form_appearance_fields(form, false)?.unwrap_or_default();
+fn unresolved_conditional_appearance_bindings(fields: &AppearanceFields) -> String {
+    let fields = &fields.filter;
     let mut bindings = fields.len().to_string();
     for field in fields {
-        bindings.push_str(&format!(",{},\"\",{{0}},{{0}}", format_1c_string(&field)));
+        bindings.push_str(&format!(",{},\"\",{{0}},{{0}}", format_1c_string(field)));
     }
-    Ok(bindings)
+    bindings
 }
 
 /// A metadata field binds its UUID. Section columns and record-set
@@ -8703,14 +8722,15 @@ fn object_appearance_binding(
 /// Leave the whole section to the existing writer when any path goes
 /// beyond the measured declaration shapes.
 fn declared_appearance_bindings(
-    form: &str,
+    fields: &AppearanceFields,
     attributes: &[FormXmlAttribute],
     objects: Option<&dyn ConfigurationObjects>,
     lists: &NativeListMaps,
-) -> Result<Option<String>> {
-    let Some(fields) = form_appearance_fields(form, true)? else {
-        return Ok(None);
-    };
+) -> Option<String> {
+    if fields.incomplete {
+        return None;
+    }
+    let fields = &fields.all;
     let mut automatic_lists = std::collections::BTreeSet::new();
     let mut bindings = fields.len().to_string();
     for field in fields {
@@ -8719,10 +8739,10 @@ fn declared_appearance_bindings(
             chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
                 && chars.all(|c| c == '_' || c.is_alphanumeric())
         }) {
-            return Ok(None);
+            return None;
         }
-        let (head, rest) = field.split_once('.').unwrap_or((&field, ""));
-        let path = format_1c_string(&field);
+        let (head, rest) = field.split_once('.').unwrap_or((field, ""));
+        let path = format_1c_string(field);
         if let Some(attribute) = attributes.iter().find(|attr| attr.name == head) {
             let id = &attribute.id;
             if rest.is_empty() {
@@ -8730,10 +8750,10 @@ fn declared_appearance_bindings(
                 continue;
             }
             let [ty] = attribute.types.as_slice() else {
-                return Ok(None);
+                return None;
             };
             if !attribute.type_sets.is_empty() {
-                return Ok(None);
+                return None;
             }
             if ty == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE {
                 // Multiple different filter fields on an automatic list can
@@ -8744,14 +8764,9 @@ fn declared_appearance_bindings(
                     .is_none_or(|settings| settings.manual_query != Some(true))
                     && !automatic_lists.insert(attribute.name.as_str())
                 {
-                    return Ok(None);
+                    return None;
                 }
-                let Some(entry) = lists
-                    .get(head)
-                    .and_then(|(map, _)| map.appearance_entry(rest))
-                else {
-                    return Ok(None);
-                };
+                let entry = lists.get(head)?.0.appearance_entry(rest)?;
                 let resolved = format_1c_string(&format!("{head}.{}", entry.name));
                 bindings.push_str(&format!(
                     ",{path},{resolved},{{2,{{{id}}},{{{}}}}},{{1,{{{id}}}}}",
@@ -8760,14 +8775,12 @@ fn declared_appearance_bindings(
                 continue;
             }
             if !ibcmd_form_schema::is_declared_form_column_collection_type(ty) {
-                let Some(binding) = object_appearance_binding(objects, ty, attribute, rest) else {
-                    return Ok(None);
-                };
+                let binding = object_appearance_binding(objects, ty, attribute, rest)?;
                 bindings.push_str(&format!(",{path},{path},{binding}"));
                 continue;
             }
             if rest.contains('.') {
-                return Ok(None);
+                return None;
             }
             if let Some(column) = attribute.columns.iter().find(|c| c.name == rest) {
                 bindings.push_str(&format!(
@@ -8782,7 +8795,7 @@ fn declared_appearance_bindings(
                 .iter()
                 .any(|c| c.name.to_lowercase() == folded)
             {
-                return Ok(None);
+                return None;
             }
         } else {
             let folded = head.to_lowercase();
@@ -8790,12 +8803,12 @@ fn declared_appearance_bindings(
                 .iter()
                 .any(|attr| attr.name.to_lowercase() == folded)
             {
-                return Ok(None);
+                return None;
             }
         }
         bindings.push_str(&format!(",{path},\"\",{{0}},{{0}}"));
     }
-    Ok(Some(bindings))
+    Some(bindings)
 }
 
 fn format_native_form_body(
@@ -9549,19 +9562,19 @@ fn format_native_form_body_with_bindings(
             form_text,
             &properties.attributes_conditional_appearance_source
         ) {
-            (Some(form), Some(_)) => {
+            (Some(_), Some(_)) => {
                 let objects = source.map(SourceConfigurationObjects);
                 if fresh_layout
                     && let Some(section) = declared_appearance_bindings(
-                        form,
+                        &properties.appearance_fields,
                         &properties.attributes,
                         objects.as_ref().map(|o| o as &dyn ConfigurationObjects),
                         &dynamic_lists,
-                    )?
+                    )
                 {
                     section
                 } else if properties.attributes.is_empty() && sub_table_count == 0 {
-                    unresolved_conditional_appearance_bindings(form)?
+                    unresolved_conditional_appearance_bindings(&properties.appearance_fields)
                 } else {
                     "0".to_owned()
                 }
@@ -10964,8 +10977,7 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
     }
     properties.attributes_conditional_appearance = attributes_conditional_appearance;
     if attributes_conditional_appearance_source.is_some() {
-        properties.appearance_fields =
-            form_appearance_fields(std::str::from_utf8(xml)?, true)?.unwrap_or_default();
+        properties.appearance_fields = form_appearance_fields(std::str::from_utf8(xml)?)?;
     }
     properties.attributes_conditional_appearance_source = attributes_conditional_appearance_source;
     properties.dcs_error = dcs_error;
@@ -29750,12 +29762,14 @@ mod tests {
                 </dcsset:appearance>
             </dcsset:item></ConditionalAppearance></Attributes></Form>"#;
         let bind = |section: &str| {
-            super::declared_appearance_bindings(
-                section,
-                &properties.attributes,
-                None,
-                &Default::default(),
-            )
+            super::form_appearance_fields(section).map(|fields| {
+                super::declared_appearance_bindings(
+                    &fields,
+                    &properties.attributes,
+                    None,
+                    &Default::default(),
+                )
+            })
         };
         let expected = r#"3,"Rows.Cost","Rows.Cost",{2,{8},{3}},{1,{8}},"Rows.Missing","",{0},{0},"Rows","Rows",{1,{8}},{0}"#;
         assert_eq!(bind(section)?.as_deref(), Some(expected));
@@ -29821,7 +29835,9 @@ mod tests {
         );
         let bind = |section: &str, map| {
             let lists = [("Rows".to_string(), (map, Vec::new()))].into();
-            super::declared_appearance_bindings(section, &props.attributes, None, &lists)
+            super::form_appearance_fields(section).map(|fields| {
+                super::declared_appearance_bindings(&fields, &props.attributes, None, &lists)
+            })
         };
         assert_eq!(bind(&section, map.clone())?, None);
         map.ranked_bindings = true;
@@ -29856,6 +29872,82 @@ mod tests {
     }
 
     #[test]
+    fn appearance_literals_leave_the_declared_fields_intact() -> anyhow::Result<()> {
+        let form = format!(
+            r#"{FORM_XML_HEAD}<Attributes
+            xmlns:s="http://v8.1c.ru/8.1/data-composition-system/settings"
+            xmlns:c="http://v8.1c.ru/8.1/data-composition-system/core"
+            xmlns:ui="http://v8.1c.ru/8.1/data/ui">
+            <ConditionalAppearance><s:item><s:filter><s:item>
+                <s:left xsi:type="c:Field">First</s:left>
+                <s:right xsi:type="xs:dateTime">2025-01-01T00:00:00</s:right>
+                <s:right xsi:type="v8:Type">xs:string</s:right>
+                <s:right xsi:type="ui:VerticalAlign">Top</s:right>
+                <s:right xsi:type="v8:ValueListType">
+                    <v8:value xsi:type="xs:string">Ignored</v8:value>
+                </s:right>
+                <s:left xsi:type="c:Field">Last</s:left>
+            </s:item></s:filter></s:item></ConditionalAppearance></Attributes></Form>"#
+        );
+        let bind = |xml: &str| {
+            super::form_appearance_fields(xml).map(|fields| {
+                super::declared_appearance_bindings(&fields, &[], None, &Default::default())
+            })
+        };
+        assert_eq!(
+            bind(&form)?.as_deref(),
+            Some(r#"2,"First","",{0},{0},"Last","",{0},{0}"#)
+        );
+        let unknown = form.replace("xs:dateTime", "c:Unknown");
+        assert_eq!(bind(&unknown)?, None);
+        let fields = super::form_appearance_fields(&unknown)?;
+        assert_eq!(
+            super::unresolved_conditional_appearance_bindings(&fields),
+            r#"2,"First","",{0},{0},"Last","",{0},{0}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_and_stored_forms_keep_appearance_only_list_fields() -> anyhow::Result<()> {
+        let head = FORM_XML_HEAD.replace(
+            "version=",
+            r#"xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config"
+               xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings"
+               xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" version="#,
+        );
+        let section = r#"<ConditionalAppearance><dcsset:item><dcsset:filter>
+            <dcsset:item xsi:type="dcsset:FilterItemComparison">
+                <dcsset:left xsi:type="dcscor:Field">Rows.First</dcsset:left>
+                <dcsset:right xsi:type="xs:dateTime">2025-01-01T00:00:00</dcsset:right>
+            </dcsset:item></dcsset:filter><dcsset:appearance>
+                <dcscor:item xsi:type="dcsset:SettingsParameterValue">
+                    <dcscor:parameter>Text</dcscor:parameter>
+                    <dcscor:value xsi:type="dcscor:Field">Rows.Last</dcscor:value>
+                </dcscor:item>
+            </dcsset:appearance></dcsset:item></ConditionalAppearance>"#;
+        let attributes =
+            ROOT_PATCH_LIST_ATTRIBUTE.replace("</Attributes>", &format!("{section}</Attributes>"));
+        let xml =
+            format!(r#"{head}<AutoCommandBar name="FormCommandBar" id="-1"/>{attributes}</Form>"#);
+        for ty in ["xs:dateTime", "dcscor:Unknown"] {
+            let form = xml.replace("xs:dateTime", ty);
+            let pack = |base| {
+                super::pack_native_form_body_blob_for_patch(form.as_bytes(), None, None, None, base)
+            };
+            let fresh = pack(None)?;
+            let patched = pack(Some(&fresh.blob))?;
+            for blob in [&fresh.blob, &patched.blob] {
+                let bytes = super::inflate_raw(blob)?;
+                let body = std::str::from_utf8(&bytes)?.replace(['\r', '\n'], "");
+                assert!(body.contains(r#""FieldsMapItemName0",{"S","First"}"#));
+                assert!(body.contains(r#""FieldsMapItemName1",{"S","Last"}"#));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unresolved_appearance_bindings_follow_filter_field_order() -> anyhow::Result<()> {
         let form = format!(
             r#"{FORM_XML_HEAD}<Attributes
@@ -29878,8 +29970,9 @@ mod tests {
             .replace("dcsset", "settings")
             .replace("xsi", "instance");
         for xml in [&form, &aliases] {
+            let fields = super::form_appearance_fields(xml)?;
             assert_eq!(
-                super::unresolved_conditional_appearance_bindings(xml)?,
+                super::unresolved_conditional_appearance_bindings(&fields),
                 r#"2,"List.First","",{0},{0},"List.Second","",{0},{0}"#,
             );
         }

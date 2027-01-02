@@ -93,11 +93,19 @@ pub mod appearance {
         match (ns, local) {
             (DCS_CORE_NS, b"Field") => Some(true),
             (DCS_CORE_NS, b"DesignTimeValue")
-            | (XS_NS, b"boolean" | b"string" | b"decimal")
-            | (DATA_UI_NS, b"Color" | b"Font" | b"HorizontalAlign")
-            | (DATA_CORE_NS, b"LocalStringType" | b"StandardBeginningDate" | b"ValueListType") => {
-                Some(false)
-            }
+            | (XS_NS, b"boolean" | b"string" | b"decimal" | b"dateTime" | b"date" | b"time")
+            | (DATA_UI_NS, b"Color" | b"Font" | b"HorizontalAlign" | b"VerticalAlign")
+            | (DCS_SETTINGS_NS, b"ComparisonType")
+            | (
+                DATA_CORE_NS,
+                b"LocalStringType"
+                | b"StandardBeginningDate"
+                | b"StandardPeriod"
+                | b"StandardPeriodVariant"
+                | b"Type"
+                | b"TypeDescription"
+                | b"ValueListType",
+            ) => Some(false),
             _ => None,
         }
     }
