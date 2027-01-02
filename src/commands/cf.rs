@@ -789,8 +789,7 @@ fn bootstrap(
             .then(|| crate::platform::for_xml_version(args.source_version).ok())
             .flatten()
     });
-    if (args.base_free || extension || xml_222)
-        && target_unspecified
+    if target_unspecified
         && let Some(platform) = source_platform
         && let Some(profile) = platform_target_profile(&profiles, platform)
     {
@@ -858,19 +857,7 @@ fn bootstrap(
             format!("target profile `{profile_id}` names no storage profile"),
         ));
     };
-    // A CF profile can target a different platform from the source XML.
-    // Only a registered writer with a matching format selects fresh records.
-    let target_xml = target
-        .constants
-        .get(crate::platform::CONSTANT_XML_FORMAT)
-        .map(|format| format.value.as_str())
-        .filter(|format| {
-            target
-                .platform_build
-                .as_ref()
-                .and_then(|build| crate::platform::parse(&build.value.to_string()).ok())
-                .is_some_and(|platform| platform.xml_version().as_str() == *format)
-        });
+    let target_xml = crate::mssql::base_free_cf::descriptor_target(target);
     if args.base_free {
         return bootstrap_base_free(args, storage_profile, target_xml);
     }

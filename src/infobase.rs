@@ -197,7 +197,7 @@ pub(crate) struct ConnectionConfig {
     /// The data file of a file infobase (`--db-path`); `None` for a DBMS.
     pub file_infobase: Option<PathBuf>,
     /// Keep the exact staging target independently of the writer's XML dialect.
-    pub file_platform: Option<PlatformSpec>,
+    pub staging_platform: Option<PlatformSpec>,
     /// Retained only for this resolve/export operation; clones share one-use state.
     pub postgres_snapshot: Option<crate::mssql_dump::PostgresExportSnapshot>,
     /// SQL Server TLS certificate trust resolved from settings (`ibcmd-rs.toml` / env).
@@ -270,6 +270,9 @@ impl ConnectionConfig {
     /// A JSON profile may select an older XML dialect for a newer database.
     /// The storage restrictions still apply to that physical release.
     pub(crate) fn targets_file_854(&self) -> Result<bool> {
+        if let Some(platform) = self.staging_platform {
+            return Ok(platform.release() == [8, 5, 4]);
+        }
         Ok(
             self.legacy_source_version()? == InfobaseConfigSourceVersion::V2_22
                 || self
@@ -1111,7 +1114,7 @@ fn build_import_stage_args(
         replace_config_save: args.replace_config_save,
         allow_non_lab: args.allow_non_lab,
         batch_size: args.batch_size,
-        platform: None,
+        platform: config.staging_platform,
         // An import reads the tree's own version unless one was asked for.
         source_version: if config.xml_version_given {
             Some(config.legacy_source_version()?)
@@ -1358,7 +1361,7 @@ fn resolve_connection_with_guard(
         legacy_adapter,
         xml_version_given,
         file_infobase: None,
-        file_platform: None,
+        staging_platform: None,
         postgres_snapshot: None,
         trust_server_certificate,
     };
@@ -1366,6 +1369,20 @@ fn resolve_connection_with_guard(
     // A malformed PostgreSQL server is refused here, before the platform
     // probe reads the database through `dump_args`.
     config.postgres()?;
+    if matches!(request.need, PlatformNeed::Import { .. }) {
+        let legacy = config
+            .legacy_adapter
+            .version_axes()
+            .platform_build()
+            .map(|build| crate::platform::parse(&build.to_string()))
+            .transpose()?;
+        config.staging_platform = crate::dropin::named_platform(
+            request.platform,
+            legacy,
+            DatabaseTarget::new(Some(&config.db_server), &config.db_name),
+            || defaults.get().cloned(),
+        )?;
+    }
     settle_platform(&mut config, &request, &mut defaults)?;
     if matches!(
         request.need,
@@ -1443,14 +1460,14 @@ fn resolve_file_infobase(
         legacy_adapter,
         xml_version_given,
         file_infobase: Some(data_file),
-        file_platform: request.platform,
+        staging_platform: request.platform,
         postgres_snapshot: None,
         trust_server_certificate: false,
     };
     if matches!(
         request.need,
         PlatformNeed::Publish | PlatformNeed::Import { .. }
-    ) && config.file_platform.is_none()
+    ) && config.staging_platform.is_none()
     {
         let legacy = config
             .legacy_adapter
@@ -1458,13 +1475,13 @@ fn resolve_file_infobase(
             .platform_build()
             .map(|build| crate::platform::parse(&build.to_string()))
             .transpose()?;
-        config.file_platform =
+        config.staging_platform =
             crate::dropin::named_file_platform(None, legacy, &config.db_name, || {
                 defaults.get().cloned()
             })?;
         if matches!(request.need, PlatformNeed::Publish)
             && !config.xml_version_given
-            && let Some(platform) = config.file_platform
+            && let Some(platform) = config.staging_platform
         {
             config.legacy_adapter = adapter_for(platform.xml_version())?;
             config.xml_version_given = true;

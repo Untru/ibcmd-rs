@@ -27,16 +27,43 @@ pub fn base_free_entries(
     collect_entries(stage)
 }
 
+/// Only a registered platform with a consistent format identifies a writer.
+/// A storage-only profile does not supply that information.
+pub(crate) fn descriptor_target(target: &ibcmd_core::profile::EffectiveProfile) -> Option<&str> {
+    let build = &target.platform_build.as_ref()?.value;
+    let platform = crate::platform::parse(&build.to_string()).ok()?;
+    let version = platform.xml_version().as_str();
+    if let Some(format) = target.constants.get(crate::platform::CONSTANT_XML_FORMAT)
+        && version != format.value
+    {
+        return None;
+    }
+    Some(version)
+}
+
+pub(crate) fn target_entries(
+    root: &Path,
+    source: InfobaseConfigSourceVersion,
+    target: Option<&str>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    collect_entries(super::empty_stage::prepare_target_stage(
+        root,
+        Some(source.as_str()),
+        target,
+    )?)
+}
+
 pub(crate) fn file_import_entries(
     root: &Path,
     version: InfobaseConfigSourceVersion,
+    target: Option<&str>,
     stored: &BTreeMap<String, Vec<u8>>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let stage = if stored.is_empty() {
-        super::empty_stage::prepare_fresh_import(root, version.as_str())?
+        super::empty_stage::prepare_fresh_import(root, version.as_str(), target)?
     } else {
-        super::empty_stage::prepare_empty_stage(root, Some(version.as_str()))?
+        super::empty_stage::prepare_file_rebuild(root, version.as_str(), target, stored)?
     };
     warnings.extend(stage.warnings().map(|issue| issue.message.clone()));
     for row in stage
@@ -101,6 +128,14 @@ pub fn base_free_patch(
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<(StoragePatch, usize)> {
     build_patch(|| base_free_entries(root, source_version))
+}
+
+pub(crate) fn target_patch(
+    root: &Path,
+    source: InfobaseConfigSourceVersion,
+    target: &ibcmd_core::profile::EffectiveProfile,
+) -> Result<(StoragePatch, usize)> {
+    build_patch(|| target_entries(root, source, descriptor_target(target)))
 }
 
 /// Only cf bootstrap treats the root export index as operational data.

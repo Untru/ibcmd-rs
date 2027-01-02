@@ -123,6 +123,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut adopted_child_syncs =
         std::collections::HashMap::<String, std::collections::BTreeSet<String>>::new();
     let mut donor_paths = Vec::new();
+    let mut retained_layouts = std::collections::HashMap::new();
     let (main, mut register_descriptors, external_owner) = match context {
         Some(crate::load::CompileContext::Extension(ctx)) => (Some(ctx.main), ctx.restored, None),
         Some(crate::load::CompileContext::External(owner)) => {
@@ -133,12 +134,31 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let mut register_ids = std::collections::BTreeSet::new();
     let mut in_base = |xml: &PathBuf| -> Result<bool> {
         let fresh = fresh.contains(&relative(xml));
-        if fresh && !extension && main.is_none() {
-            return Ok(false);
-        }
         let bytes =
             fs::read(xml).with_context(|| format!("failed to read XML {}", xml.display()))?;
         let properties = parse_simple_metadata_xml_properties(&bytes)?;
+        // An owner rebuilt for a membership edit is still the same owner.
+        // Header-only edits and permutations take the in-place patch below.
+        if configuration
+            && external_owner.is_none()
+            && matches!(
+                properties.kind.as_str(),
+                ibcmd_schema::metadata_kind::ENUM_KIND | ibcmd_schema::metadata_kind::REPORT_KIND
+            )
+            && let Some(stored) = base_rows_for_structure.get(&properties.uuid)
+            && (fresh || !same_children(&bytes, stored))
+        {
+            let row = brace::parse_row_strict(stored.as_bytes())?;
+            if let Some(layout) =
+                ibcmd_metadata_model::metadata_model::RecordLayout::stored(&properties.kind, &row)?
+            {
+                retained_layouts.insert(xml.clone(), layout);
+            }
+            return Ok(false);
+        }
+        if fresh && !extension && main.is_none() {
+            return Ok(false);
+        }
         let metadata = crate::metadata_model::xml::MetadataXml::parse(&bytes)?;
         let object = metadata.object()?;
         let adopted = is_adopted(object);
@@ -324,6 +344,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
                         &new_xmls,
                         main,
                         &register_descriptors,
+                        retained_layouts,
                     )
                 },
             )
@@ -438,19 +459,39 @@ fn collections_layout(node: &Brace) -> Option<(usize, usize)> {
 }
 
 /// A current metadata header may have an adoption tail of variable length.
+fn inline_header_id(fields: &[Brace]) -> Option<&str> {
+    use ibcmd_format_schema::md_object::MdHeaderRevision;
+
+    let [
+        tag,
+        identity,
+        Brace::Str(_),
+        Brace::List(_),
+        Brace::Str(_),
+        ..,
+    ] = fields
+    else {
+        return None;
+    };
+    let header = MdHeaderRevision::from_tag(tag.as_atom()?)?;
+    if !matches!(header, MdHeaderRevision::V3 | MdHeaderRevision::V4)
+        || fields.len() < header.spec()?.fixed_arity()
+    {
+        return None;
+    }
+    let [revision, reserved, id] = identity.as_list()? else {
+        return None;
+    };
+    let id = id.as_atom()?;
+    (revision.as_atom() == Some("1")
+        && reserved.as_atom() == Some("0")
+        && uuid::Uuid::parse_str(id).is_ok())
+    .then_some(id)
+}
+
 fn metadata_header_id(node: &Brace) -> Option<&str> {
     let fields = node.as_list()?;
-    if fields.first().and_then(Brace::as_atom) == Some("3")
-        && fields.get(2).and_then(Brace::as_str).is_some()
-        && let Some([revision, reserved, id]) = fields.get(1).and_then(Brace::as_list)
-        && revision.as_atom() == Some("1")
-        && reserved.as_atom() == Some("0")
-        && let Some(id) = id.as_atom()
-        && uuid::Uuid::parse_str(id).is_ok()
-    {
-        return Some(id);
-    }
-    fields.iter().find_map(metadata_header_id)
+    inline_header_id(fields).or_else(|| fields.iter().find_map(metadata_header_id))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -660,20 +701,12 @@ fn patch_child_headers(
         let Some(items) = node.as_list_mut() else {
             return;
         };
-        if items.first().and_then(Brace::as_atom) == Some("3") {
-            let uuid = items
-                .get(1)
-                .and_then(Brace::as_list)
-                .and_then(|v| v.get(2))
-                .and_then(Brace::as_atom);
-            if let Some((header, present)) = uuid.and_then(|uuid| headers.get(uuid))
-                && let Some(source) = header.as_list()
-                && items.len() >= 5
-            {
-                for (index, present) in present.iter().enumerate() {
-                    if *present {
-                        items[index + 2] = source[index + 2].clone();
-                    }
+        if let Some((header, present)) = inline_header_id(items).and_then(|id| headers.get(id))
+            && let Some(source) = header.as_list()
+        {
+            for (index, present) in present.iter().enumerate() {
+                if *present {
+                    items[index + 2] = source[index + 2].clone();
                 }
             }
         }
@@ -729,18 +762,24 @@ mod child_header_tests {
         let xml = crate::metadata_model::xml::MetadataXml::parse(format!(
             "<MetaDataObject><DataProcessor><ChildObjects><Attribute uuid=\"{id}\"><Properties><Name>Field</Name><Synonym/><Comment>edited</Comment></Properties></Attribute></ChildObjects></DataProcessor></MetaDataObject>"
         ).as_bytes()).unwrap();
-        let row = format!("{{1,{{3,{{1,0,{id}}},\"Field\",{{0}},\"old\",7,8,9,10}}}}");
-        let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
-        let result = patch_child_headers(Some(&xml), &packed, false).unwrap();
-        let result = crate::metadata_model::brace::parse_row(
-            &crate::module_blob::inflate_raw(&result).unwrap(),
-        )
-        .unwrap();
-        let expected = row.replace("\"old\"", "\"edited\"");
-        assert_eq!(
-            result,
-            crate::metadata_model::brace::parse_row(expected.as_bytes()).unwrap()
-        );
+        for (version, tail) in [
+            ("3", "7,8,9,10"),
+            ("4", "0,0,00000000-0000-0000-0000-000000000000,0,0,3"),
+        ] {
+            let row = format!(r#"{{1,{{{version},{{1,0,{id}}},"Field",{{0}},"old",{tail}}}}}"#);
+            let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
+            let result = patch_child_headers(Some(&xml), &packed, false).unwrap();
+            let result = crate::metadata_model::brace::parse_row(
+                &crate::module_blob::inflate_raw(&result).unwrap(),
+            )
+            .unwrap();
+            let expected = row.replace("\"old\"", "\"edited\"");
+            assert_eq!(metadata_header_id(&result), Some(id));
+            assert_eq!(
+                result,
+                crate::metadata_model::brace::parse_row(expected.as_bytes()).unwrap()
+            );
+        }
     }
 
     #[test]

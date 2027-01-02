@@ -62,16 +62,18 @@ fn report_shape(row: &Brace, id: &str, profile: BootstrapProfile) -> Result<Brac
         .context("Report primary schema is not an identity")?;
     ensure!(facts.uuid == id, "Report descriptor identity differs");
     let (record, tag) = owner_record(row)?;
-    let branch = match profile {
-        BootstrapProfile::Platform83 => OwnerBranch::From8_3_27,
-        BootstrapProfile::Platform85 | BootstrapProfile::Platform854 => OwnerBranch::From8_5_1,
-    };
     ensure!(
         RecordMap::inspect(REPORT_KIND, record)?
             .observations()
             .iter()
             .any(|possible| {
-                possible.branch() == branch && possible.expected_width() == record.len()
+                possible.expected_width() == record.len()
+                    && match possible.branch() {
+                        OwnerBranch::Before8_3_27 => false,
+                        OwnerBranch::From8_3_27 => true,
+                        OwnerBranch::From8_5_1 => profile != BootstrapProfile::Platform83,
+                        OwnerBranch::From8_5_4 => profile == BootstrapProfile::Platform854,
+                    }
             }),
         "Report descriptor width does not match the measured profile"
     );

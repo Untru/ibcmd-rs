@@ -221,6 +221,19 @@ fn a_load_is_checked_against_its_tree() {
         Some(InfobaseConfigSourceVersion::V2_21)
     );
 
+    assert!(args.platform.is_none());
+    let bound = stage(
+        "ibcmd_rs_bsp_8327_empty",
+        &tree_85,
+        &["--source-version", "2.21"],
+    )
+    .unwrap();
+    assert_eq!(
+        bound.source_version,
+        Some(InfobaseConfigSourceVersion::V2_21)
+    );
+    assert_eq!(bound.platform.unwrap().display(), "8.3.27.2214");
+
     // Nothing configured and no Configuration.xml: each file keeps its own
     // format, as before the settings.
     let bare = Scratch::new("load-bare");

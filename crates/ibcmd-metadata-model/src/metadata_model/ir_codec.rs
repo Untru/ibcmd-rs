@@ -199,17 +199,14 @@ fn db_write_compat(kind: &str, context: &DescriptorContext, writer_layout: bool)
 fn descriptor_profiles(
     codec: IrCodec,
     context: &DescriptorContext,
-    writer_layout: bool,
 ) -> Result<(ProfileId, ProfileId)> {
     let profile = profile_for_codec(codec, context)?;
     let kind = codec.object_kind();
-    // Retained Report and Enum rows can predate optional XML fields.
-    // A fresh import can explicitly request the target writer's layout.
+    // Unbound conversions, extensions and patches without a stored record
+    // keep their original compatibility-based selection.
     Ok(if matches!(kind, ObjectKind::Enum | ObjectKind::Report) {
         let compat = compatibility(context);
-        let write_profile = if writer_layout {
-            profile
-        } else if kind == ObjectKind::Report && compat.since_8_5_4() {
+        let write_profile = if kind == ObjectKind::Report && compat.since_8_5_4() {
             profile.max(ProfileId::V8_5_4)
         } else if compat.since_8_5_1() {
             if kind == ObjectKind::Report {
@@ -226,6 +223,37 @@ fn descriptor_profiles(
     })
 }
 
+/// Older records omit these fields. Refuse a lossy edit even when the
+/// caller does not run an XML export comparison.
+fn check_record_fields(object: &IrObject, target: ProfileId) -> Result<()> {
+    use ibcmd_format_schema::{
+        enum_object::ENUM_VALUE_COLOR_FIELD,
+        report::{AUXILIARY_VARIANT_FORM_FIELD, MAIN_ANALYTICS_SYSTEM_SCHEMA_FIELD},
+    };
+    let check = |item: &IrObject, field: &ibcmd_format_schema::FieldSpec| -> Result<()> {
+        if target < field.min_profile
+            && let Some(value) = item.get(field.id)
+            && !value.matches_default(field.xml.default_xml)
+        {
+            bail!("record for {target:?} cannot store {}", field.id.0);
+        }
+        Ok(())
+    };
+    match object.kind {
+        ObjectKind::Enum => {
+            for value in &object.children {
+                check(value, &ENUM_VALUE_COLOR_FIELD)?;
+            }
+        }
+        ObjectKind::Report => {
+            check(object, &AUXILIARY_VARIANT_FORM_FIELD)?;
+            check(object, &MAIN_ANALYTICS_SYSTEM_SCHEMA_FIELD)?;
+        }
+        _ => unreachable!("only Enum and Report have a bound record layout"),
+    }
+    Ok(())
+}
+
 pub(super) fn compile_row_from_xml(
     codec: IrCodec,
     xml: &[u8],
@@ -236,7 +264,7 @@ pub(super) fn compile_row_from_xml(
     use ibcmd_format_schema::basic_db_object::F_STANDARD_TABULAR_SECTIONS;
     use ibcmd_ir::ir::IrValue;
 
-    let writer_layout = matches!(layout, Layout::Writer);
+    let writer_layout = matches!(layout, Layout::Writer | Layout::Record(_));
     if codec == IrCodec::WebSocketClient {
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;
         ibcmd_xml::metadata::validate_websocket_client_headers_namespaces(&document)?;
@@ -244,7 +272,15 @@ pub(super) fn compile_row_from_xml(
     if codec == IrCodec::Interface {
         super::interface::validate_source(xml, &context.version)?;
     }
-    let (read_profile, profile) = descriptor_profiles(codec, context, writer_layout)?;
+    let (read_profile, profile) = match layout {
+        Layout::Record(record) => (
+            profile_for_codec(codec, context)?
+                .max(record.profile)
+                .max(ProfileId::V8_5_1),
+            record.profile,
+        ),
+        _ => descriptor_profiles(codec, context)?,
+    };
     let kind = codec.object_kind();
     let resolver = ContextResolver(context);
     let mut object = ibcmd_ir::xml_codec::decode_metadata_xml_with_resolver(
@@ -254,6 +290,9 @@ pub(super) fn compile_row_from_xml(
         true,
         &resolver,
     )?;
+    if matches!(layout, Layout::Record(_)) {
+        check_record_fields(&object, profile)?;
+    }
     // Ordinary conversion preserves these entries (v010_std_ts_synonym).
     // On import the typed values must agree with the complete XML items.
     if matches!(layout, Layout::ImportChart)
@@ -299,7 +338,7 @@ pub(crate) fn compile_row_from_object(
     if codec == IrCodec::Interface {
         super::interface::validate_object_xml(object)?;
     }
-    let (read_profile, profile) = descriptor_profiles(codec, context, false)?;
+    let (read_profile, profile) = descriptor_profiles(codec, context)?;
     let resolver = ContextResolver(context);
     let ir = decode_metadata_element_with_profile(
         object.element,

@@ -4,39 +4,9 @@
 use super::{Command, Path, TempDirectory, fs, sha256_hex};
 use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
 
-const ENUM: &str = "10000000-0000-4000-8000-000000000001";
-const REPORT: &str = "bbccef6f-f4ca-49fd-b3ba-e5f7b7bc26a3";
-
-fn status(version: &str, color: &str) -> String {
-    let types = ["Ref", "Manager", "List"]
-        .iter()
-        .enumerate()
-        .map(|(i, category)| {
-            format!(
-                r#"<xr:GeneratedType name="Enum{category}.Status" category="{category}">
-                <xr:TypeId>10000000-0000-4000-8000-{:012}</xr:TypeId>
-                <xr:ValueId>10000000-0000-4000-8000-{:012}</xr:ValueId>
-                </xr:GeneratedType>"#,
-                2 * i + 2,
-                2 * i + 3
-            )
-        })
-        .collect::<String>();
-    format!(
-        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"
-        xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="{version}">
-        <Enum uuid="{ENUM}"><InternalInfo>{types}</InternalInfo>
-        <Properties><Name>Status</Name><Synonym/><Comment/>
-        <UseStandardCommands>false</UseStandardCommands><Characteristics/>
-        <QuickChoice>true</QuickChoice><ChoiceMode>BothWays</ChoiceMode>
-        <DefaultListForm/><DefaultChoiceForm/><AuxiliaryListForm/><AuxiliaryChoiceForm/>
-        <ListPresentation/><ExtendedListPresentation/><Explanation/>
-        <ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput></Properties>
-        <ChildObjects><EnumValue uuid="10000000-0000-4000-8000-000000000010">
-        <Properties><Name>V0</Name><Synonym/><Comment/>{color}</Properties>
-        </EnumValue></ChildObjects></Enum></MetaDataObject>"#
-    )
-}
+#[path = "descriptor_source.rs"]
+mod descriptor_source;
+use descriptor_source::{ENUM, REPORT, status};
 
 fn bootstrap(build: &str, version: &str, extra: &[&str]) -> ibcmd_cf::archive::PackedCfArchive {
     let temp = TempDirectory::new();
@@ -136,16 +106,20 @@ fn explicit_8327_target_keeps_the_previous_profiles_for_85_xml() {
     for id in [REPORT, ENUM] {
         assert_eq!(row(&older, id), row(&reference, id));
     }
-    // XML 2.22 already upgrades the common header in both older records.
-    let upgraded = bootstrap("8.5.4.2145", "2.22", &target);
-    assert_eq!(
-        sha256_hex(&row(&upgraded, REPORT)),
-        "fe702fb4de8fa3dd46929628c41da5f4cc9ea37296845951fae126d2e63789e6"
-    );
-    assert_eq!(
-        sha256_hex(&row(&upgraded, ENUM)),
-        "a049662ef7ddfc664df39a7fb51019524102daeb041ce5d18594ff2e229ceccd"
-    );
+    let newer = bootstrap("8.5.4.2145", "2.22", &target);
+    for id in [REPORT, ENUM] {
+        assert_eq!(row(&newer, id), row(&reference, id));
+    }
+}
+
+#[test]
+fn explicit_851_target_selects_new_records_for_220_input() {
+    let target = ["--target-profile=platform-8.5.1.1529"];
+    let actual = bootstrap("8.3.27.2214", "2.20", &target);
+    let expected = bootstrap("8.5.1.1529", "2.21", &[]);
+    for id in [REPORT, ENUM] {
+        assert_eq!(row(&actual, id), row(&expected, id));
+    }
 }
 
 #[test]
@@ -217,6 +191,8 @@ fn fresh_root_keeps_the_declared_extension_mode_separate() -> anyhow::Result<()>
         ("2.22", "Version8_5_1", "80501"),
         ("2.22", "Version8_5_4", "80504"),
         ("2.22", "Version8_3_27", "80327"),
+        ("2.21", "Version8_5_4", "80327"),
+        ("2.22", "Version8_3_24", "80327"),
     ] {
         let xml = format!(
             r#"<MetaDataObject version="{version}">
@@ -229,6 +205,14 @@ fn fresh_root_keeps_the_declared_extension_mode_separate() -> anyhow::Result<()>
         let files = [(path.clone(), Arc::new(xml.as_bytes().to_vec()))];
         let context =
             DescriptorContext::with_closed_files(root, version, &files, ConfigurationShape::V76)?;
+        let warning = ibcmd_metadata_model::metadata_model::root::fresh_extension_mode_warning(
+            xml.as_bytes(),
+            &context,
+        )?;
+        assert_eq!(
+            warning.is_some(),
+            expected == "80327" && mode != "Version8_3_27"
+        );
         let fresh = compile_fresh_descriptor("Configuration", &path, xml.as_bytes(), &context)?;
         let patch = compile_patch_descriptor("Configuration", &path, xml.as_bytes(), &context)?;
         for (bytes, value) in [(fresh, expected), (patch, "80327")] {
@@ -236,6 +220,101 @@ fn fresh_root_keeps_the_declared_extension_mode_separate() -> anyhow::Result<()>
             let field = |slot| row.at(&[3, 1, 1, slot]).and_then(Brace::as_atom);
             assert_eq!(field(main), Some("80327"));
             assert_eq!(field(extension), Some(value), "{version} {mode}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_enum_uses_its_value_records_and_rejects_mixed_or_lossy_edits() -> anyhow::Result<()> {
+    use ibcmd_format_schema::ProfileId::{V8_3_27, V8_5_1, V8_5_4};
+    use ibcmd_metadata_model::metadata_model::{
+        DescriptorContext, RecordLayout, compile_target_descriptor,
+    };
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict},
+        descriptor::layout,
+    };
+    let path = Path::new("Enums/Status.xml");
+    let mut cx = DescriptorContext::standalone("2.21");
+    cx.index.compatibility_mode = Some("Version8_3_27".into());
+    let auto = status("2.21", "<Color>auto</Color>");
+    let rgb = status("2.21", "<Color>#123456</Color>");
+    let old = parse_row_strict(&compile_target_descriptor(
+        "Enum",
+        path,
+        auto.as_bytes(),
+        &cx,
+        V8_3_27,
+    )?)?;
+    assert!(compile_target_descriptor("Enum", path, rgb.as_bytes(), &cx, V8_3_27).is_err());
+    let rules = layout("Enum").unwrap();
+    let saved = RecordLayout::stored("Enum", &old)?.unwrap();
+    cx.index.compatibility_mode = Some("Version8_5_1".into());
+    assert_eq!(
+        parse_row_strict(&saved.compile(path, auto.as_bytes(), &cx)?)?,
+        old
+    );
+    rules.initial_enumeration_values(&old, V8_5_1)?;
+    assert!(saved.compile(path, rgb.as_bytes(), &cx).is_err());
+
+    for target in [V8_5_1, V8_5_4] {
+        cx.index.compatibility_mode = Some("DontUse".into());
+        let row = parse_row_strict(&compile_target_descriptor(
+            "Enum",
+            path,
+            rgb.as_bytes(),
+            &cx,
+            target,
+        )?)?;
+        rules.initial_enumeration_values(&row, target)?;
+        assert!(rules.initial_enumeration_values(&row, V8_3_27).is_err());
+        cx.index.compatibility_mode = Some("Version8_3_8".into());
+        let saved = RecordLayout::stored("Enum", &row)?.unwrap();
+        assert_eq!(
+            parse_row_strict(&saved.compile(path, rgb.as_bytes(), &cx)?)?,
+            row
+        );
+
+        let extra = r#"<EnumValue uuid="10000000-0000-4000-8000-000000000011">
+            <Properties><Name>V1</Name><Synonym/><Comment/><Color>web:AliceBlue</Color></Properties>
+            </EnumValue>"#;
+        let edited = rgb.replace("</ChildObjects>", &format!("{extra}</ChildObjects>"));
+        let staged = parse_row_strict(&saved.compile(path, edited.as_bytes(), &cx)?)?;
+        let original =
+            uuid::Uuid::parse_str(rules.initial_enumeration_values(&row, target)?.values[0].uuid)?;
+        let mut projected = row.clone();
+        let added = rules.insert_existing_enumeration_value(&mut projected, &staged, target)?;
+        assert_eq!(projected, staged);
+        rules.permute_existing_enumeration_values(&mut projected, &[added, original])?;
+        assert_eq!(projected.at(&[6, 3]), row.at(&[6, 2]));
+        assert_eq!(
+            rules.remove_existing_enumeration_value(&mut projected, &[original], target)?,
+            added
+        );
+        assert_eq!(projected, row);
+
+        let mut mixed = row.clone();
+        let values = mixed.as_list_mut().unwrap()[6].as_list_mut().unwrap();
+        values[1] = Brace::num(2);
+        values.push(old.at(&[6, 2]).unwrap().clone());
+        assert!(rules.initial_enumeration_values(&mixed, target).is_err());
+        assert!(RecordLayout::stored("Enum", &mixed).is_err());
+        let mut invalid = row.clone();
+        let mut field = &mut invalid;
+        for i in [6, 2, 0, 2, 2, 0] {
+            field = &mut field.as_list_mut().unwrap()[i];
+        }
+        *field = Brace::num(1 << 24);
+        assert!(rules.initial_enumeration_values(&invalid, target).is_err());
+        if target == V8_5_4 {
+            let mut invalid = row;
+            let mut header = &mut invalid;
+            for i in [6, 2, 0, 1] {
+                header = &mut header.as_list_mut().unwrap()[i];
+            }
+            *header.as_list_mut().unwrap().last_mut().unwrap() = Brace::num(99);
+            assert!(rules.initial_enumeration_values(&invalid, target).is_err());
         }
     }
     Ok(())

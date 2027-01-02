@@ -13,7 +13,7 @@ use crate::settings::{
     DatabaseTarget, PlatformHint, SettingSource, Settings, resolve_platform_with_source,
 };
 
-fn named_platform(
+pub(crate) fn named_platform(
     flag: Option<PlatformSpec>,
     legacy: Option<PlatformSpec>,
     target: Option<DatabaseTarget<'_>>,

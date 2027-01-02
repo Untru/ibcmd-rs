@@ -15,6 +15,8 @@ mod accumulation_register_source;
 mod common_attribute_source;
 #[path = "support/defined_type_source.rs"]
 mod defined_type_source;
+#[path = "support/file_descriptors.rs"]
+mod file_descriptors;
 #[path = "support/file_enum_value_removal.rs"]
 mod file_enum_value_removal;
 #[path = "support/file_storage_854.rs"]

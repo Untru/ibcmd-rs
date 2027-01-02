@@ -147,6 +147,7 @@ pub(crate) fn check_tree(platform: PlatformSpec, source_root: &Path, database: &
 struct Load<'a> {
     platform: Option<PlatformSpec>,
     explicit_xml: bool,
+    staging: bool,
     explicit_server: bool,
     source_version: &'a mut Option<InfobaseConfigSourceVersion>,
     server: &'a mut String,
@@ -156,7 +157,8 @@ struct Load<'a> {
     source_root: &'a Path,
 }
 
-fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<()> {
+fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<Option<PlatformSpec>> {
+    let mut target = load.platform;
     crate::platform::clear_export_platform();
     if let Some(platform) = load.platform {
         check_tree(platform, load.source_root, load.database)?;
@@ -164,12 +166,12 @@ fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<()> {
         *load.source_version = Some(platform.xml_version());
     }
     let open = Open {
-        platform: load.platform.is_none() && !load.explicit_xml,
+        platform: load.platform.is_none() && (load.staging || !load.explicit_xml),
         server: !load.explicit_server,
         user: load.user.as_ref().is_some_and(|user| user.is_none()),
     };
     if !open.any() {
-        return Ok(());
+        return Ok(target);
     }
     let settings = read_settings()?;
     let mut no_login = None;
@@ -179,6 +181,16 @@ fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<()> {
         load.server,
         load.user.unwrap_or(&mut no_login),
     );
+    if open.platform && load.explicit_xml {
+        // The explicit selector fixes only the input. Keep the database
+        // binding even when check_tree is intentionally skipped.
+        return crate::dropin::named_platform(
+            None,
+            None,
+            DatabaseTarget::new(Some(load.server.as_str()), load.database),
+            || Ok(settings),
+        );
+    }
     if open.platform {
         let resolved = resolve_platform_with_source(
             None,
@@ -196,12 +208,20 @@ fn prepare_load(load: Load<'_>, read_settings: Loader<'_>) -> Result<()> {
             // A source dialect does not identify an exact native writer.
             // Keep the legacy unprofiled spelling when only the tree chose it.
             if !matches!(resolved.source, SettingSource::SourceTree { .. }) {
+                if matches!(
+                    resolved.source,
+                    SettingSource::Database { .. }
+                        | SettingSource::Environment { .. }
+                        | SettingSource::File { .. }
+                ) {
+                    target = Some(resolved.value);
+                }
                 crate::platform::note_export_platform(resolved.value);
             }
             *load.source_version = Some(resolved.value.xml_version());
         }
     }
-    Ok(())
+    Ok(target)
 }
 
 /// `mssql-stage-source-objects`.
@@ -210,8 +230,9 @@ pub fn prepare_stage_source_objects_with(
     matches: &ArgMatches,
     load: Loader<'_>,
 ) -> Result<()> {
-    prepare_load(
+    args.platform = prepare_load(
         Load {
+            staging: true,
             platform: args.platform,
             explicit_xml: given(matches, "source_version"),
             explicit_server: given(matches, "server"),
@@ -222,7 +243,8 @@ pub fn prepare_stage_source_objects_with(
             source_root: &args.source_root,
         },
         load,
-    )
+    )?;
+    Ok(())
 }
 
 /// `mssql-audit-source-parity` (it takes no login).
@@ -233,6 +255,7 @@ pub fn prepare_audit_source_parity_with(
 ) -> Result<()> {
     prepare_load(
         Load {
+            staging: false,
             platform: args.platform,
             explicit_xml: given(matches, "source_version"),
             explicit_server: given(matches, "server"),
@@ -244,6 +267,7 @@ pub fn prepare_audit_source_parity_with(
         },
         load,
     )
+    .map(|_| ())
 }
 
 /// `mssql-dump-extension`.

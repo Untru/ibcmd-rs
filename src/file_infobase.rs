@@ -362,6 +362,7 @@ pub(crate) fn import(
             &source_root,
             source_version,
             writer_version,
+            config.staging_platform,
             args,
             StageStorage::Objects,
         )?;
@@ -370,7 +371,7 @@ pub(crate) fn import(
             session,
             &identity,
             ObjectConfigSource::Import,
-            config.file_platform,
+            config.staging_platform,
             &mut stage,
             |_| {
                 crate::cancel::check().map_err(|error| {
@@ -388,7 +389,7 @@ pub(crate) fn import(
         (stage, publication)
     } else {
         let storage = session.require_main_config()?;
-        let warning = stage_warning(storage, config.file_platform)?;
+        let warning = stage_warning(storage, config.staging_platform)?;
         let file_854 = session.has_object_tables()? || config.targets_file_854()?;
         if file_854 && purpose == StagePurpose::Creation {
             require_classic_xml(&source_root)?;
@@ -413,6 +414,7 @@ pub(crate) fn import(
             &source_root,
             source_version,
             writer_version,
+            config.staging_platform,
             args,
             staging,
         )?;
@@ -544,6 +546,7 @@ pub(crate) fn plan_stage(
     config_rows: Vec<ConfigRow>,
     source_root: &Path,
     source_version: InfobaseConfigSourceVersion,
+    platform: Option<PlatformSpec>,
     args: &InfobaseConfigImportArgs,
 ) -> Result<Stage> {
     let target = crate::mssql_dump::file_infobase_config(config_rows)?;
@@ -552,6 +555,7 @@ pub(crate) fn plan_stage(
         source_root,
         source_version,
         source_version,
+        platform,
         args,
         StageStorage::Classic,
     )?
@@ -563,6 +567,7 @@ fn plan_target(
     source_root: &Path,
     source_version: InfobaseConfigSourceVersion,
     writer_version: InfobaseConfigSourceVersion,
+    platform: Option<PlatformSpec>,
     args: &InfobaseConfigImportArgs,
     storage: StageStorage,
 ) -> Result<(Stage, CompatibilityMode)> {
@@ -641,6 +646,7 @@ fn plan_target(
         crate::mssql::base_free_cf::file_import_entries(
             source_root,
             writer_version,
+            platform.map(|target| target.xml_version().as_str()),
             &published,
             &mut warnings,
         )?
@@ -767,7 +773,7 @@ fn load_cf_with_check(
     let warning = if objects {
         None
     } else {
-        stage_warning(source.storage, config.file_platform)?
+        stage_warning(source.storage, config.staging_platform)?
     };
     let mut entries = cf_entries(input)?;
     let mut mode = None;
@@ -825,7 +831,7 @@ fn load_cf_with_check(
             session,
             source.source_identity(),
             ObjectConfigSource::CfLoad,
-            config.file_platform,
+            config.staging_platform,
             &mut stage,
             guard,
         )
@@ -1296,7 +1302,7 @@ mod tests {
             ),
             xml_version_given: true,
             file_infobase: Some(path.clone()),
-            file_platform: None,
+            staging_platform: None,
             postgres_snapshot: None,
             trust_server_certificate: false,
         };

@@ -289,15 +289,16 @@ pub fn project_existing_enum_order(input: &EnumOrderRequest<'_>) -> Result<EnumO
     let mut expected = parse_row_strict(&inflate_complete_row(input.active)?)?;
     let staged = parse_row_strict(&inflate_complete_row(input.staged)?)?;
     let layout = layout(ENUM_KIND).context("missing enumeration layout")?;
-    let color = context.compat.since_8_5_1();
+    let profile = ibcmd_format_schema::ProfileId::from_xml_version(&context.version)
+        .context("unknown enumeration target profile")?;
     let (added, removed) = match input.value_change {
         EnumValueChange::Add => (
-            Some(layout.insert_existing_enumeration_value(&mut expected, &staged, color)?),
+            Some(layout.insert_existing_enumeration_value(&mut expected, &staged, profile)?),
             None,
         ),
         EnumValueChange::Remove => (
             None,
-            Some(layout.remove_existing_enumeration_value(&mut expected, &new_ids, color)?),
+            Some(layout.remove_existing_enumeration_value(&mut expected, &new_ids, profile)?),
         ),
         EnumValueChange::Reorder => {
             layout.permute_existing_enumeration_values(&mut expected, &new_ids)?;

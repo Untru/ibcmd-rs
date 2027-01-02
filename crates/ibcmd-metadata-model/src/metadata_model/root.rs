@@ -539,6 +539,41 @@ fn pack_version(text: &str, dialect: &str) -> Option<u32> {
     CompatibilityMode::from_xml_for(text, profile).map(CompatibilityMode::packed)
 }
 
+fn measured_extension_mode(profile: ProfileId, declared: &str) -> Option<u32> {
+    let mode = pack_version(declared, profile.xml_version())?;
+    match (profile, mode) {
+        (ProfileId::V8_5_1 | ProfileId::V8_5_4, 80327 | 80501) | (ProfileId::V8_5_4, 80504) => {
+            Some(mode)
+        }
+        _ => None,
+    }
+}
+
+/// Warn only for an explicit declaration outside the measured V76/V79
+/// combinations. An absent property has no independently measured default.
+pub fn fresh_extension_mode_warning(
+    xml: &[u8],
+    context: &DescriptorContext,
+) -> Result<Option<String>> {
+    use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
+    if context.index.compatibility_mode.as_deref()
+        != Some(ConfigurationRecordLayout::ELEVATED_CONFIGURATION_MODE)
+        || !super::common::stores_layout_8_5_1(context)
+    {
+        return Ok(None);
+    }
+    let document = MetadataXml::parse(xml)?;
+    let properties = document
+        .object()?
+        .child("Properties")
+        .context("missing Configuration properties")?;
+    let declared = text_of(properties, cfg::F_CONFIG_EXT_COMPAT_MODE.0);
+    let profile = super::profile_for_version(&context.version)?;
+    Ok((!declared.is_empty() && measured_extension_mode(profile, declared).is_none()).then(|| {
+        format!("ConfigurationExtensionCompatibilityMode {declared:?} is unsupported for {profile:?}. The stored extension mode follows CompatibilityMode.")
+    }))
+}
+
 fn text_of<'a>(properties: &'a Element, name: &str) -> &'a str {
     properties
         .child_text(name)
@@ -859,12 +894,10 @@ fn properties_tuple(
     } else if fresh && shape == ConfigurationShape::V76 {
         // Fresh 76/79 roots in Version8_3_27 mode retain the declared
         // extension mode. Even 8.5.4 can store 8.5.1 and re-export 8.5.4.
+        // No independent default was measured. Missing, empty and
+        // unrecognized values retain the previous main-mode fallback.
         let declared = text_of(p, cfg::F_CONFIG_EXT_COMPAT_MODE.0);
-        match (schema.profile, pack_version(declared, &context.version)) {
-            (ProfileId::V8_5_1 | ProfileId::V8_5_4, Some(80501)) => 80501,
-            (ProfileId::V8_5_4, Some(80504)) => 80504,
-            _ => compatibility,
-        }
+        measured_extension_mode(schema.profile, declared).unwrap_or(compatibility)
     } else {
         compatibility
     };

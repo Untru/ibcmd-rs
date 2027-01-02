@@ -3347,7 +3347,7 @@ mod tests {
         )
         .unwrap();
         let code = "chart_section_synonym_conflict";
-        let equal = prepare_fresh_import(&tree, "2.20").unwrap();
+        let equal = prepare_fresh_import(&tree, "2.20", None).unwrap();
         let failures = equal.failures().collect::<Vec<_>>();
         assert!(failures.is_empty(), "{failures:#?}");
         assert!(equal.warnings().all(|w| w.code != code));
@@ -3359,7 +3359,7 @@ mod tests {
         fs::write(&second, &other).unwrap();
         for stage in [
             prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
-            prepare_fresh_import(&tree, "2.20").unwrap(),
+            prepare_fresh_import(&tree, "2.20", None).unwrap(),
         ] {
             assert_eq!(stage.warnings().filter(|w| w.code == code).count(), 1);
             for (name, expected) in [("CorpusAccounts.xml", true), ("OtherAccounts.xml", false)] {
@@ -3402,7 +3402,7 @@ mod tests {
         fs::write(&path, &input).unwrap();
         for stage in [
             prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
-            prepare_fresh_import(&tree, "2.20").unwrap(),
+            prepare_fresh_import(&tree, "2.20", None).unwrap(),
         ] {
             let owner = stage.objects.iter().find(|o| o.xml == path).unwrap();
             assert!(owner.failures.is_empty(), "{:?}", owner.failures);
@@ -3442,7 +3442,7 @@ mod tests {
         fs::write(path, xml).unwrap();
         for stage in [
             prepare_cf_bootstrap(&tree, "2.20", Some("2.20"), &BTreeMap::new()).unwrap(),
-            prepare_fresh_import(&tree, "2.20").unwrap(),
+            prepare_fresh_import(&tree, "2.20", None).unwrap(),
         ] {
             let failures = stage.failures().collect::<Vec<_>>();
             assert!(failures.is_empty(), "{failures:#?}");

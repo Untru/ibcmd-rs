@@ -242,6 +242,29 @@ pub(super) fn build(
     context
         .existing_descriptors
         .extend(paths.iter().chain(rebuild).cloned());
+    if !context.extension {
+        for entry in context.descriptors.index.objects.values() {
+            if context.existing_descriptors.contains(&entry.path)
+                && matches!(
+                    entry.kind.as_str(),
+                    ibcmd_schema::metadata_kind::ENUM_KIND
+                        | ibcmd_schema::metadata_kind::REPORT_KIND
+                )
+            {
+                let id = &entry.uuid;
+                let current = match patched(id) {
+                    Some(blob) => blob,
+                    None => super::fetch_config_blob(sql, tree.database, id)?,
+                };
+                if let Some(layout) = ibcmd_metadata_model::metadata_model::RecordLayout::from_blob(
+                    &entry.kind,
+                    &current,
+                )? {
+                    context.retained_layouts.insert(entry.path.clone(), layout);
+                }
+            }
+        }
+    }
     let compiled = map_heaviest_first(root, &paths, |path| compile_descriptor_row(&context, path))?;
     for ((id, relative), compiled) in plan.changed.iter().zip(compiled) {
         let patch_roster = plan.roster_change.as_ref() == Some(id);
