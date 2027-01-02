@@ -1336,6 +1336,41 @@ pub(crate) mod automatic {
                     "Ref",
                 ],
             },
+            "DocumentJournal" if plain_settings => {
+                &["Date", DELETION_MARK, "Number", "Posted", "Ref", "Type"]
+            }
+            "Enum" if plain_settings => &["Order", "Ref"],
+            "BusinessProcess" if plain_settings => {
+                if scalar(&props, "NumberLength")?.parse::<u32>().ok()? == 0 {
+                    return None;
+                }
+                &[
+                    "Completed",
+                    "Date",
+                    DELETION_MARK,
+                    "HeadTask",
+                    "Number",
+                    "Ref",
+                    "Started",
+                ]
+            }
+            "ChartOfCharacteristicTypes" if plain_settings => {
+                declared.code_length = Some(scalar(&props, "CodeLength")?.parse().ok()?);
+                declared.description_length =
+                    Some(scalar(&props, "DescriptionLength")?.parse().ok()?);
+                declared.hierarchical = Some(scalar(&props, "Hierarchical")?.parse().ok()?);
+                &[
+                    "Code",
+                    DELETION_MARK,
+                    "Description",
+                    schema::IS_FOLDER,
+                    schema::PARENT,
+                    "Predefined",
+                    "PredefinedDataName",
+                    "Ref",
+                    "ValueType",
+                ]
+            }
             schema::REGISTER => {
                 let period = scalar(&props, "InformationRegisterPeriodicity")?;
                 declared.periodical = Some(schema::register_period(&period)?);
@@ -1356,7 +1391,7 @@ pub(crate) mod automatic {
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         for (tag, raw) in children(&table, "ChildObjects")? {
-            if !schema::table_member(&tag) {
+            if !(schema::table_member(&tag) || kind == "DocumentJournal" && tag == "Column") {
                 continue;
             }
             let member = direct_children(inner_of(&raw)?).ok()?;
@@ -1931,8 +1966,11 @@ pub(crate) mod available {
         } else {
             let (kind, name) = table.split_once('.')?;
             let supported = match kind {
-                CATALOG | DOCUMENT | schema::REGISTER => true,
-                "DocumentJournal" | "BusinessProcess" | "Task" | "AccumulationRegister" => manual,
+                CATALOG | DOCUMENT | schema::REGISTER | "DocumentJournal" | "BusinessProcess" => {
+                    true
+                }
+                "Task" | "AccumulationRegister" => manual,
+                "ChartOfCharacteristicTypes" | "Enum" => !manual,
                 _ => false,
             };
             if !supported || !identifier(name) {

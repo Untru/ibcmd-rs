@@ -624,6 +624,47 @@ fn a_query_only_union_binds_by_the_first_result_names() {
 }
 
 #[test]
+fn automatic_list_standards_depend_on_the_declared_table_kind() {
+    use super::automatic::table_fields_for_search;
+
+    let fields = |kind: &str, props: &str, child: &str| {
+        let xml = format!(
+            "<MetaDataObject><{kind}><Properties><Name>Probe</Name>{props}</Properties>\
+             <ChildObjects><{child}><Properties><Name>Extra</Name></Properties></{child}>\
+             </ChildObjects></{kind}></MetaDataObject>"
+        );
+        table_fields_for_search(&xml, kind, "Probe", true)
+    };
+    let names = |text: &str| {
+        text.split_whitespace()
+            .map(String::from)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(fields("Enum", "", "EnumValue").unwrap(), names("Order Ref"));
+    assert_eq!(
+        fields("DocumentJournal", "", "Column").unwrap(),
+        names("Date DeletionMark Extra Number Posted Ref Type")
+    );
+    let number = "<NumberLength>9</NumberLength>";
+    assert_eq!(
+        fields("BusinessProcess", number, "Attribute").unwrap(),
+        names("Completed Date DeletionMark Extra HeadTask Number Ref Started")
+    );
+    assert!(fields("BusinessProcess", "", "Attribute").is_none());
+    let kind = "ChartOfCharacteristicTypes";
+    let props = "<CodeLength>9</CodeLength><DescriptionLength>25</DescriptionLength>\
+                 <Hierarchical>true</Hierarchical>";
+    let mut expected =
+        names("Code DeletionMark Description Extra Predefined PredefinedDataName Ref ValueType");
+    assert_eq!(
+        fields(kind, &props.replace("true", "false"), "Attribute").unwrap(),
+        expected
+    );
+    expected.extend(["IsFolder", "Parent"].map(String::from));
+    assert_eq!(fields(kind, props, "Attribute").unwrap(), expected);
+}
+
+#[test]
 fn automatic_search_accounts_for_number_length_and_recorder_fields() {
     use super::automatic::table_fields_for_search;
 
