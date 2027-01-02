@@ -4708,7 +4708,8 @@ fn root_action(properties: &FormXmlBodyProperties, class: &str) -> bool {
     match class {
         FormRootPropertyBagSchema::CATALOG_OBJECT_TYPE
         | ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE => {
-            properties.group_list.is_none() && has_child_action(properties)
+            properties.group_list.is_none()
+                && (has_child_action(properties) || !properties.command_interface_items.is_empty())
         }
         FormRootPropertyBagSchema::REPORT_OBJECT_TYPE => has_child_action(properties),
         class if FormRootPropertyBagSchema::uses_fixed_object_storage(class) => {
@@ -31571,6 +31572,41 @@ mod tests {
             let fresh = super::RootPatchDefaults::for_new_form(xml.as_bytes());
             assert_eq!(bag(fresh)?, [("1", super::EMPTY_GROUP_LIST.to_owned())]);
             assert!(bag(super::RootPatchDefaults::default())?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interface_items_activate_catalog_storage_and_group_list() -> anyhow::Result<()> {
+        for panel in ["", "CommandBar", "NavigationPanel"] {
+            let interface = if panel.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<CommandInterface><{panel}><Item><Command>Form.Command.Action</Command>\
+                     <Type>Added</Type><DefaultVisible>true</DefaultVisible></Item></{panel}>\
+                     </CommandInterface>"
+                )
+            };
+            let xml = format!(
+                "{FORM_XML_HEAD}<Commands><Command name='Action' id='1'><Action>Run</Action>\
+                 </Command></Commands>{interface}</Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            for class in ["cfg:DynamicList", "cfg:CatalogObject"] {
+                let bag = |defaults| {
+                    super::native_root_property_bag(
+                        &props,
+                        &[],
+                        &Default::default(),
+                        class,
+                        defaults,
+                    )
+                };
+                let fresh = bag(super::RootPatchDefaults::for_new_form(xml.as_bytes()))?;
+                assert_eq!(fresh.is_empty(), panel.is_empty());
+                assert!(bag(Default::default())?.is_empty());
+            }
         }
         Ok(())
     }
