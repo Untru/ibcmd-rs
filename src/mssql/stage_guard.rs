@@ -3614,10 +3614,14 @@ mod tests {
         fs::write(&module, format!("{source}\r\n// edited\r\n"))?;
         let info = tree.join("ConfigDumpInfo.xml");
         let original = fs::read(&info)?;
-        fs::write(
-            &info,
-            format!(r#"<Metadata id="{}" configVersion="stale"/>"#, keys[MODULE]),
-        )?;
+        let mut stale = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&original)?;
+        let entry = stale
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == keys[MODULE])
+            .ok_or_else(|| anyhow!("missing inventory entry for {MODULE}"))?;
+        entry.config_version = "stale".to_owned();
+        fs::write(&info, stale.to_native_bytes()?)?;
         let report = crate::load::load_onto_base(&tree, &base, &work.join("module.cf"), version)
             .map_err(|error| anyhow!("{error}"))?;
         assert_eq!(report.modules, 1);
