@@ -637,13 +637,25 @@ impl LoadReport {
     ) -> Vec<String> {
         if self.stored_forms.contains_key(path) {
             let projected = ibcmd_xml::source_defaults::project_managed_form_load(mine, theirs);
-            crate::mssql::stored_form_details(
+            let details = crate::mssql::stored_form_details(
                 path,
                 theirs,
                 projected.as_deref().unwrap_or(mine),
                 package_root,
                 ibcmd_xml::form_readback_differences,
-            )
+            );
+            if !details.is_empty() {
+                return details;
+            }
+            // SQL import can omit an explicit default that file verification
+            // requires. Explain the original pair if projection hid the refusal.
+            let raw = ibcmd_xml::form_readback_differences(mine, theirs)
+                .unwrap_or_else(|error| vec![format!("Form.xml: {error}")]);
+            if raw.is_empty() && mine != theirs {
+                let offset = mine.iter().zip(theirs).take_while(|(a, b)| a == b).count();
+                return vec![format!("xml-lexical node=/ source_byte={offset}")];
+            }
+            raw
         } else {
             ibcmd_form_writer::form_readback_differences(mine, theirs)
                 .unwrap_or_else(|error| vec![format!("{error:#}")])
@@ -1706,6 +1718,21 @@ mod tests {
         let details = report.form_details(path, source.as_bytes(), back.as_bytes(), None);
         assert_eq!(details.len(), 1, "{details:?}");
         assert!(details[0].ends_with("/Title"));
+
+        let no_color = source.replace("<BackColor>auto</BackColor>", "");
+        assert!(!edited_source_matches_export(
+            path,
+            source.as_bytes(),
+            no_color.as_bytes(),
+        ));
+        let details = report.form_details(path, source.as_bytes(), no_color.as_bytes(), None);
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert!(details[0].ends_with("/BackColor"));
+
+        let lexical = no_color.replace(r#"id="1""#, "id='1'");
+        let details = report.form_details(path, no_color.as_bytes(), lexical.as_bytes(), None);
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert!(details[0].contains("source_byte="));
 
         let tree = crate::test_scratch::TestScratch::new("stored-file-refusal");
         let error = verify_loaded(
