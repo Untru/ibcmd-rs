@@ -8548,7 +8548,7 @@ fn appearance_fields(subtree: &str, include_values: bool) -> Result<Vec<String>>
 fn object_appearance_binding(
     objects: Option<&dyn ConfigurationObjects>,
     ty: &str,
-    id: &str,
+    attribute: &FormXmlAttribute,
     rest: &str,
 ) -> Option<String> {
     use ibcmd_form_schema::appearance::{ATTRIBUTE, SECTION};
@@ -8566,6 +8566,7 @@ fn object_appearance_binding(
         return None;
     }
     let object = objects?.object(&owner.owner_reference())?;
+    let id = &attribute.id;
     let (name, child) = rest.split_once('.').unwrap_or((rest, ""));
     let [field] = object.fields.get(name)?.as_slice() else {
         return None;
@@ -8577,16 +8578,35 @@ fn object_appearance_binding(
     if child.is_empty() {
         return (field.tag == ATTRIBUTE).then(|| format!("{{2,{{{id}}},{segment}}},{{0}}"));
     }
-    let [column] = object.sections.get(name)?.get(child)?.as_slice() else {
-        return None;
-    };
-    if field.tag != SECTION
-        || column.tag != ATTRIBUTE
-        || !is_uuid_like_ascii(column.uuid.as_bytes())
-    {
+    if field.tag != SECTION || child.contains('.') {
         return None;
     }
-    let column = format!("{{0,{}}}", column.uuid);
+    let column = if let Some(columns) = object.sections.get(name)?.get(child) {
+        let [column] = columns.as_slice() else {
+            return None;
+        };
+        if column.tag != ATTRIBUTE || !is_uuid_like_ascii(column.uuid.as_bytes()) {
+            return None;
+        }
+        format!("{{0,{}}}", column.uuid)
+    } else {
+        let path = format!("{}.{name}", attribute.name);
+        let mut blocks = attribute
+            .additional_columns
+            .iter()
+            .filter(|block| block.table == path);
+        let block = blocks.next()?;
+        let mut columns = block.columns.iter().filter(|column| column.name == child);
+        let column = columns.next()?;
+        if blocks.next().is_some()
+            || columns.next().is_some()
+            || column.id.is_empty()
+            || !column.id.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        ibcmd_form_native::additional_column_segment(&column.id)
+    };
     Some(format!(
         "{{3,{{{id}}},{segment},{column}}},{{2,{{{id}}},{segment}}}"
     ))
@@ -8650,7 +8670,7 @@ fn declared_appearance_bindings(
                 continue;
             }
             if !ibcmd_form_schema::is_declared_form_column_collection_type(ty) {
-                let Some(binding) = object_appearance_binding(objects, ty, id, rest) else {
+                let Some(binding) = object_appearance_binding(objects, ty, attribute, rest) else {
                     return Ok(None);
                 };
                 bindings.push_str(&format!(",{path},{path},{binding}"));
@@ -29496,8 +29516,21 @@ mod tests {
             )]),
             ..Default::default()
         });
+        let xml = format!(
+            "{FORM_XML_HEAD}<Attributes><Attribute name='Object' id='7'><Columns>\
+             <AdditionalColumns table='Object.Lines'><Column id='91' name='Local'/></AdditionalColumns>\
+             <AdditionalColumns table='Object.Other'><Column id='94' name='Missing'/></AdditionalColumns>\
+             </Columns></Attribute></Attributes></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes()).unwrap();
+        let attribute = &properties.attributes[0];
         let bind = |path| {
-            super::object_appearance_binding(Some(&source), "cfg:DocumentObject.Probe", "7", path)
+            super::object_appearance_binding(
+                Some(&source),
+                "cfg:DocumentObject.Probe",
+                attribute,
+                path,
+            )
         };
         assert_eq!(
             bind("Lines.Cost"),
@@ -29511,6 +29544,25 @@ mod tests {
         );
         assert_eq!(bind("Lines.Missing"), None);
         assert_eq!(bind("Lines"), None);
+        assert_eq!(
+            bind("Lines.Local"),
+            Some(format!(
+                "{{3,{{7}},{{0,{section}}},{{91,5bdad865-f2c5-434b-8041-ba4aad3b6687}}}},{{2,{{7}},{{0,{section}}}}}"
+            ))
+        );
+        let mut ambiguous = attribute.clone();
+        ambiguous
+            .additional_columns
+            .push(attribute.additional_columns[0].clone());
+        assert_eq!(
+            super::object_appearance_binding(
+                Some(&source),
+                "cfg:DocumentObject.Probe",
+                &ambiguous,
+                "Lines.Local"
+            ),
+            None
+        );
     }
 
     #[test]

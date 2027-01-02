@@ -5670,6 +5670,11 @@ const DATA_PATH_INDEX_UUID: &str = "e67e2953-cebe-4d97-bb93-12b17e6384f8";
 /// carries; 3 835 segments of the corpus need it.
 const DATA_PATH_ADDITIONAL_COLUMN_UUID: &str = "5bdad865-f2c5-434b-8041-ba4aad3b6687";
 
+/// A form-declared column uses the same segment in data paths and appearance filters.
+pub fn additional_column_segment(id: &str) -> String {
+    format!("{{{id},{DATA_PATH_ADDITIONAL_COLUMN_UUID}}}")
+}
+
 /// `<Object>.SettingsComposer` -- a platform uuid, not a configuration one.
 const DATA_PATH_SETTINGS_COMPOSER_UUID: &str = "b9754f01-29e9-11d6-a3c7-0050bae0a776";
 
@@ -6539,7 +6544,7 @@ fn resolve_data_path_tokens<'a>(
                     DataPathContext::Meta { .. } | DataPathContext::DynamicList
                 )
             }) {
-                let segment = format!("{{{},{DATA_PATH_ADDITIONAL_COLUMN_UUID}}}", extra.id);
+                let segment = additional_column_segment(&extra.id);
                 note_data_path_step(|| {
                     let parent = attribute.and_then(|entry| entry.types.first())?;
                     Some((segment.clone(), parent.clone()))
@@ -6829,7 +6834,7 @@ fn resolve_metadata_data_path_part(
     }
     if let Some(extra) = extra {
         return Some((
-            format!("{{{},{DATA_PATH_ADDITIONAL_COLUMN_UUID}}}", extra.id),
+            additional_column_segment(&extra.id),
             data_path_context_for_types(&extra.types),
         ));
     }
