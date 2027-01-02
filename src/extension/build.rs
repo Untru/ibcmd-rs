@@ -329,8 +329,7 @@ fn append_empty_subsystem_interfaces(
     Ok(())
 }
 
-/// Extension descriptors retain the ordinary kind's representation; only the
-/// metadata header and the configuration's extension coordinates differ.
+/// Compile an extension descriptor without a reference archive.
 #[cfg(test)]
 pub(crate) fn compile_descriptor(
     kind: &str,
@@ -551,6 +550,9 @@ pub(crate) fn compile_descriptor_with_reference(
     let mut headers = BTreeMap::new();
     collect_headers(original, context, &inherited, &mut headers)?;
     let mut row = crate::metadata_model::compile_object(&object, context)?;
+    if kind == ibcmd_format_schema::functional_options_parameter::KIND && is_adopted(original) {
+        count_adopted_parameter_use(&mut row)?;
+    }
     if kind == "Configuration" {
         let module = original
             .child("InternalInfo")
@@ -568,6 +570,28 @@ pub(crate) fn compile_descriptor_with_reference(
     replace_headers(&mut row, &headers)?;
     let row = crate::metadata_model::descriptor_for_dialect(row, &context.version);
     Ok((serialize_row(&row), warnings))
+}
+
+// The ordinary compact encoder emits {0} for an empty Use. The extension
+// reader on all three profiles consumes a count even when there are no IDs.
+fn count_adopted_parameter_use(row: &mut Brace) -> Result<()> {
+    use ibcmd_format_schema::{SlotAccounting, functional_options_parameter as parameter};
+
+    let Some([_, Brace::List(fields), _]) = row.as_list_mut().map(Vec::as_mut_slice) else {
+        bail!("invalid FunctionalOptionsParameter descriptor")
+    };
+    let revision = parameter::BASE.revision;
+    let list = revision
+        .slots
+        .iter()
+        .zip(fields)
+        .find(|(slot, _)| **slot == SlotAccounting::Field(parameter::F_USE))
+        .and_then(|(_, field)| field.as_list_mut())
+        .context("missing FunctionalOptionsParameter.Use list")?;
+    if matches!(list.as_slice(), [tag] if tag.as_atom() == Some("0")) {
+        list.push(Brace::num(0));
+    }
+    Ok(())
 }
 
 fn normalize_values(e: &mut Element) {
@@ -2366,6 +2390,27 @@ mod tests {
         let auto_payload = auto_tree.at(&[1]).and_then(|n| n.as_list()).unwrap();
         assert_eq!(auto_payload[0].as_atom(), Some("5"));
         assert_eq!(auto_payload[3].as_atom(), Some("3"));
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_parameter_writes_the_count_of_an_empty_use_list() -> Result<()> {
+        for version in ["2.20", "2.21", "2.22"] {
+            let xml = format!(
+                r#"<MetaDataObject version="{version}"><FunctionalOptionsParameter uuid="6ef83805-3daf-5a88-ac48-abff296e3963">
+                <InternalInfo/><Properties><ObjectBelonging>Adopted</ObjectBelonging>
+                <Name>Scope</Name><Comment/>
+                <ExtendedConfigurationObject>3f5d000b-bbaf-5b54-bfcb-a37961d90739</ExtendedConfigurationObject>
+                </Properties></FunctionalOptionsParameter></MetaDataObject>"#
+            );
+            let bytes = compile_descriptor(
+                "FunctionalOptionsParameter",
+                Path::new("FunctionalOptionsParameters/Scope.xml"),
+                xml.as_bytes(),
+                &DescriptorContext::standalone(version),
+            )?;
+            assert!(bytes.ends_with(b"{0,0}\r\n},0}"), "{version}");
+        }
         Ok(())
     }
 
