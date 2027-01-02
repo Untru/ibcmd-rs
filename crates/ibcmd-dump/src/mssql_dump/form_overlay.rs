@@ -498,7 +498,7 @@ impl Batch<'_> {
             let (path, _) = render(context, name, stored, &self.files, true)
                 .with_context(|| failure_context(name))?;
             let original = self.files.xml(&path)?;
-            if original == xml || ibcmd_xml::equal_ignoring_source_formatting(&original, xml) {
+            if ibcmd_form_writer::overlay_form_xml_equal(&original, xml) {
                 let packed = stored.to_vec();
                 self.result.rows.insert(name.to_owned(), packed);
             } else {

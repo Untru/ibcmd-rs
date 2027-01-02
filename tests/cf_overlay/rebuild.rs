@@ -462,6 +462,36 @@ fn with_configuration_tuple(input: &Path, output: &Path, id: &str, tag: &str, le
 }
 
 #[test]
+fn lf_multiline_title_keeps_the_row_or_matches_fresh_import() {
+    let dir = common::Scratch::new("overlay-lf");
+    let src = dir.join("src");
+    let fresh = dir.join("fresh.cf");
+    let stored = dir.join("stored.cf");
+    let back = dir.join("export");
+    let platform = "8.3.27";
+    tree(&src, "2.20", "Version8_3_27");
+    let file = src.join(FORM);
+    let xml = fs::read_to_string(&file).unwrap();
+    fs::write(&file, xml.replace("BeforeTitle", "First\r\nSecond")).unwrap();
+    bootstrap(&src, &fresh, platform);
+    mark(&fresh, &stored);
+    export(&stored, &back, platform);
+    let original = fs::read_to_string(back.join(FORM)).unwrap();
+    assert!(original.contains("First\r\nSecond"));
+    let lf = original.replace("\r\n", "\n");
+    fs::write(&file, &lf).unwrap();
+    let noop = dir.join("noop.cf");
+    unchanged(overlay(&stored, &noop, &file, KEY, platform));
+    assert_retained(&stored, &noop, KEY);
+    fs::write(&file, lf.replace("First\nSecond", "First\nChanged")).unwrap();
+    let expected = dir.join("expected.cf");
+    let edited = dir.join("edited.cf");
+    bootstrap(&src, &expected, platform);
+    success(overlay(&stored, &edited, &file, KEY, platform));
+    assert_eq!(body(&edited, KEY), body(&expected, KEY));
+}
+
+#[test]
 fn classic_edits_do_not_require_the_strict_configuration_decoder() {
     let dir = common::Scratch::new("overlay-prefix");
     let src = dir.join("src");

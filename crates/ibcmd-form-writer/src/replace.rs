@@ -119,6 +119,25 @@ fn promote(xml: &[u8], profile: ibcmd_format_schema::ProfileId) -> Result<Vec<u8
     Ok(XmlWriter::to_vec(&document, LexicalPolicy::Preserve)?)
 }
 
+// Normalize physical CRLF before XML decoding. A character reference
+// such as &#13; must still be a distinct character after decoding.
+fn comparison_xml(xml: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if xml.contains(&b'\r')
+        && let Ok(text) = std::str::from_utf8(xml)
+    {
+        return std::borrow::Cow::Owned(text.replace("\r\n", "\n").into_bytes());
+    }
+    std::borrow::Cow::Borrowed(xml)
+}
+
+pub fn overlay_form_xml_equal(left: &[u8], right: &[u8]) -> bool {
+    left == right
+        || ibcmd_xml::equal_ignoring_source_formatting(
+            &comparison_xml(left),
+            &comparison_xml(right),
+        )
+}
+
 pub fn replace_form_body_for_target(
     stored: &[u8],
     xml: &[u8],
@@ -133,7 +152,7 @@ pub fn replace_form_body_for_target(
         "Form.xml requires a supported Form version (2.20, 2.21 or 2.22)"
     );
     let original = export(stored).context("cannot export stored Form.xml")?;
-    if original == xml || ibcmd_xml::equal_ignoring_source_formatting(&original, xml) {
+    if overlay_form_xml_equal(&original, xml) {
         return match module {
             FormModule::Keep => Ok(PackedRawDeflatedBlob {
                 blob: stored.to_vec(),
@@ -200,25 +219,18 @@ pub fn replace_form_body_for_target(
     };
     let candidate = splice(fresh.blob, &token)?;
     let actual = export(&candidate.blob).context("cannot export rebuilt Form.xml")?;
-    if !ibcmd_xml::equal_ignoring_source_formatting(xml, &actual) {
-        // Never equate different multiline values. The storage writer alone
-        // chooses the line endings of quoted strings.
-        let normalized = |text: &[u8]| -> Result<String> {
-            Ok(std::str::from_utf8(text)?.replace("\r\n", "\n"))
-        };
-        let line_breaks = ibcmd_xml::equal_ignoring_source_formatting(
-            normalized(xml)?.as_bytes(),
-            normalized(&actual)?.as_bytes(),
-        );
+    let request = comparison_xml(xml);
+    let back = comparison_xml(&actual);
+    if !ibcmd_xml::equal_ignoring_source_formatting(&request, &back) {
         use ibcmd_xml::source_defaults::overlay_form_readback_equal;
-        let matches = overlay_form_readback_equal(xml, &actual)
+        let matches = overlay_form_readback_equal(&request, &back)
             || project_form_handler_slots_with_losses(xml, target.adopted).is_some_and(
                 |projection| {
                     !projection.dropped.is_empty()
-                        && overlay_form_readback_equal(&projection.xml, &actual)
+                        && overlay_form_readback_equal(&comparison_xml(&projection.xml), &back)
                 },
             );
-        if !line_breaks && matches {
+        if matches {
             // Explicit defaults may disappear only if the omitted spelling
             // produces precisely the same fresh body, before module splicing.
             let implicit = compile(&actual).context("cannot verify implicit Form.xml defaults")?;
@@ -226,16 +238,13 @@ pub fn replace_form_body_for_target(
             anyhow::ensure!(
                 inflate_raw(&candidate.blob)? == inflate_raw(&expected.blob)?,
                 "Form.xml defaults changed the rebuilt body: {}",
-                ibcmd_xml::readback_difference(xml, &actual)
+                ibcmd_xml::readback_difference(&request, &back)
                     .unwrap_or_else(|| "invalid Form.xml".to_owned())
             );
             return Ok(candidate);
         }
-        let difference = ibcmd_xml::readback_difference(xml, &actual)
+        let difference = ibcmd_xml::readback_difference(&request, &back)
             .unwrap_or_else(|| "invalid Form.xml".to_owned());
-        if line_breaks {
-            anyhow::bail!("Form.xml line ending differs after rebuilding: {difference}");
-        }
         anyhow::bail!("Form.xml differs after rebuilding: {difference}");
     }
     Ok(candidate)
