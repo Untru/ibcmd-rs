@@ -1095,6 +1095,9 @@ fn prepare_stage(
     let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
     context.reference_cfe = reference_cfe;
     context.fresh_import = matches!(origin, Origin::FreshImport) && !context.extension;
+    if context.fresh_import && context.version == "2.21" {
+        context.descriptors.source.enable_fresh_import_2_21();
+    }
     if matches!(origin, Origin::Edt) {
         context.descriptors.source.enable_edt_form_projection();
     }

@@ -367,6 +367,7 @@ pub struct MetadataSourceContext {
     external_form_sources: Arc<BTreeMap<String, PathBuf>>,
     external_common_form_types: Arc<BTreeMap<String, &'static str>>,
     edt_form_projection: bool,
+    fresh_import_2_21: bool,
     external_metadata_source: Option<Arc<MetadataSourceContext>>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
     ///
@@ -451,6 +452,7 @@ impl MetadataSourceContext {
             external_form_sources: Arc::default(),
             external_common_form_types: Arc::default(),
             edt_form_projection: false,
+            fresh_import_2_21: false,
             external_metadata_source: None,
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
@@ -578,6 +580,16 @@ impl MetadataSourceContext {
 
     pub fn uses_edt_form_projection(&self) -> bool {
         self.edt_form_projection
+    }
+
+    /// A new infobase stores 8.5 primitives on XML 2.21 even when the
+    /// source tree still carries explicit 8.3 form defaults.
+    pub fn enable_fresh_import_2_21(&mut self) {
+        self.fresh_import_2_21 = true;
+    }
+
+    pub fn is_fresh_import_2_21(&self) -> bool {
+        self.fresh_import_2_21
     }
 
     pub fn external_form_source(&self, uuid: &str) -> std::io::Result<Option<Vec<u8>>> {
