@@ -90,6 +90,15 @@ pub mod appearance {
     pub const LEFT: &[u8] = b"left";
     pub const RIGHT: &[u8] = b"right";
 
+    /// The zero in a stored reference is an index. A removed style item
+    /// can retain this spelling in the form XML, including the UUID's case.
+    pub fn physical_reference_uuid(value: &str) -> Option<&str> {
+        value
+            .trim()
+            .strip_prefix("0:")
+            .filter(|id| ibcmd_format_schema::form::is_canonical_uuid(id))
+    }
+
     pub fn field_type(ns: &[u8], local: &[u8]) -> Option<bool> {
         match (ns, local) {
             (DCS_CORE_NS, b"Field") => Some(true),

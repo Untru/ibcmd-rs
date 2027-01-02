@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::edits::{XmlEditError, borrowed_span};
 use ibcmd_form_schema::appearance::{
     DATA_UI_NS, DCS_CORE_NS, DCS_SETTINGS_NS, FONT_REF, FORM_NS, LEFT, RIGHT, SECTION_NAME, TYPE,
-    VALUE_NAME, XS_NS, XSI_NS,
+    VALUE_NAME, XS_NS, XSI_NS, physical_reference_uuid,
 };
 use ibcmd_form_schema::embedded_spreadsheet::{STYLE_COLOR_NAMESPACE, canonical_color_prefix};
 use quick_xml::NsReader;
@@ -158,6 +158,9 @@ fn read(form: &str, mut comparison: Option<&mut Comparison>) -> ReadResult<Vec<R
             _ => continue,
         };
         let value = quick_xml::escape::unescape(raw)?;
+        if physical_reference_uuid(&value).is_some() {
+            continue;
+        }
         let Some((prefix, name)) = value.split_once(':') else {
             continue;
         };
@@ -285,6 +288,29 @@ pub fn settings_body(section: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_physical_style_reference_can_bypass_prefix_resolution() {
+        let form = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"
+            xmlns:c="http://v8.1c.ru/8.1/data-composition-system/core"
+            xmlns:t="http://www.w3.org/2001/XMLSchema-instance"
+            xmlns:ui="http://v8.1c.ru/8.1/data/ui">
+            <Attributes><ConditionalAppearance>
+            <c:value t:type="ui:Color">REF</c:value>
+            <c:value t:type="ui:Font" ref="REF"/>
+            </ConditionalAppearance></Attributes></Form>"#;
+        let physical = form.replace("REF", "0:12345678-9abc-4def-8012-3456789abcde");
+        assert!(references(&physical).unwrap().is_empty());
+        for invalid in [
+            "0:Missing",
+            "0:123456789abc4def80123456789abcde",
+            "0:12345678-9abc-4def-8012-3456789abcdg",
+            "1:12345678-9abc-4def-8012-3456789abcde",
+            "unknown:Accent",
+        ] {
+            assert!(references(&form.replace("REF", invalid)).is_err());
+        }
+    }
 
     #[test]
     fn native_prefix_and_literal_filter_text_compare_independently() {

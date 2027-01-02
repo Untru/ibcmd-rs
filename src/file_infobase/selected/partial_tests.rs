@@ -979,6 +979,25 @@ fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
     let pack = |xml: &str, context: &crate::module_blob::MetadataSourceContext| {
         crate::module_blob::pack_native_form_body_blob(xml.as_bytes(), None, Some(context), None)
     };
+    let physical = "0:12345678-9abc-4def-8012-3456789abcde";
+    let colors = layout.replace("web:Red", physical);
+    let fonts = layout.replace(
+        r#"xsi:type="v8ui:Color">web:Red</dcscor:value>"#,
+        &format!(r#"xsi:type="v8ui:Font" ref="{physical}"/>"#),
+    );
+    for xml in [&colors, &fonts] {
+        assert_eq!(xml.matches(physical).count(), 2);
+        assert!(partial::previous_form_styles(xml.as_bytes())?.is_empty());
+        let body = String::from_utf8(crate::module_blob::inflate_raw(&pack(xml, &context)?.blob)?)?;
+        let settings = body
+            .split("{#base64:")
+            .filter_map(|part| ibcmd_1c_text::decode_base64_mime(part.split_once('}')?.0))
+            .filter_map(|bytes| String::from_utf8(bytes).ok())
+            .find(|text| text.contains("<conditionalAppearance>"))
+            .context("missing form settings")?;
+        let value = xml.lines().rfind(|line| line.contains(physical)).unwrap();
+        assert!(settings.contains(value.trim()), "{settings}");
+    }
     let standard = layout.replace("web:Red", "style:NegativeTextColor");
     pack(&standard, &context)?;
     let (list, form) = standard.split_once("<ConditionalAppearance>").unwrap();
