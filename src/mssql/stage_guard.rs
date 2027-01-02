@@ -926,6 +926,9 @@ impl FileSink for TreeComparer {
             // The patch comparison may omit an empty-language section synonym.
             // A fresh chart must retain it when the translation has content.
             let leaves = if descriptor && relative.starts_with("ChartsOfAccounts/") {
+                if ibcmd_xml::equal_ignoring_source_formatting(bytes, source) {
+                    return None;
+                }
                 compare_xml(&relative, bytes, source)?
             } else {
                 compare_import_content(&relative, bytes, source, &mut warning)?
@@ -2086,12 +2089,18 @@ mod tests {
         let empty = "<v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>";
         let keep = "<v8:item><v8:lang/><v8:content>Keep</v8:content></v8:item>";
         let xml = format!(
-            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChartOfAccounts><Properties><StandardTabularSections><xr:StandardTabularSection name="ExtDimensionTypes"><xr:Synonym>{empty}{keep}</xr:Synonym></xr:StandardTabularSection></StandardTabularSections></Properties></ChartOfAccounts></MetaDataObject>"#
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:v8="http://v8.1c.ru/8.1/data/core"><ChartOfAccounts><Properties><Comment></Comment><StandardTabularSections><xr:StandardTabularSection name="ExtDimensionTypes"><xr:Synonym>{empty}{keep}</xr:Synonym></xr:StandardTabularSection></StandardTabularSections></Properties></ChartOfAccounts></MetaDataObject>"#
         );
-        let expected = xml.replace(empty, "");
+        let expected = xml
+            .replace(empty, "")
+            .replace("<Comment></Comment>", "<Comment/>");
         for (output, accepted) in [
             (expected.clone(), true),
             (expected.replace(keep, ""), false),
+            (
+                expected.replace("<Comment/>", "<Comment>Edit</Comment>"),
+                false,
+            ),
         ] {
             let (_root, mut target) = comparer(&[(path, xml.as_bytes())], &[]);
             target.comparison = Comparison::FreshImport;
