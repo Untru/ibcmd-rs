@@ -817,6 +817,7 @@ fn convert_block(
             } else if key == ibcmd_form_schema::appearance::FONT_REF
                 && typed(UI, "Font")
                 && value.contains(':')
+                && ibcmd_form_schema::appearance::physical_reference_uuid(value).is_none()
             {
                 let (namespace, local) = scope_in.expand(value)?;
                 let fixed = match namespace.as_str() {
@@ -2821,6 +2822,27 @@ mod tests {
                 lines - usize::from(!final_break)
             );
         }
+    }
+
+    #[test]
+    fn list_preserves_physical_style_values_in_storage() -> Result<()> {
+        let configuration = ListConfiguration {
+            type_id: &|_, _| unreachable!(),
+            style_item: &|name| Err(anyhow!("unexpected style lookup: {name}")),
+            object: &|_| unreachable!(),
+        };
+        let id = "0:12345678-9abc-4def-8012-3456789abcde";
+        let raw = format!(
+            r#"<dcscor:value xsi:type="v8ui:Color">{id}</dcscor:value><dcscor:value xsi:type="v8ui:Font" ref="{id}"/>"#
+        );
+        let open = format!(r#"<value xmlns="{DCSCOR}" xmlns:d2p1="{UI}""#);
+        assert_eq!(
+            convert_block(&raw, &configuration, DCSSET, 0, false)?,
+            format!(
+                r#"{open} xsi:type="d2p1:Color">{id}</value>{open} xsi:type="d2p1:Font" ref="{id}"/>"#
+            )
+        );
+        Ok(())
     }
 
     #[test]

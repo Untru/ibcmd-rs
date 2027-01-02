@@ -19,6 +19,9 @@ use ibcmd_core::diagnostic::{MetadataSourceFailureClass, ObjectPath};
 use ibcmd_core::opaque::OpaqueFacets;
 use ibcmd_core::provenance::{CanonicalAnchor, SourceProvenance};
 use ibcmd_core::value::{CanonicalText, EnumToken};
+use ibcmd_form_schema::appearance::{
+    COLOR_TYPE, VALUE_NAME, is_filter_value, physical_reference_uuid,
+};
 use ibcmd_xml::{
     DcsChildParseOutcome, DcsInlineSettingsFragment, DcsInnerSchemaError, DcsSchemaTemplateError,
     DcsSettingsChildrenError, DcsSettingsChildrenParts, DcsSettingsDocumentAnalysisError,
@@ -861,20 +864,20 @@ fn data_composition_xsi_type_is(
     Some(false)
 }
 
-fn serialized_data_composition_color_ref_uuid(text: &str) -> Option<String> {
-    let uuid = text.trim().strip_prefix("0:")?;
-    if uuid.len() != 36 {
-        return None;
-    }
-    let canonical = uuid::Uuid::parse_str(uuid).ok()?.hyphenated().to_string();
-    canonical.eq_ignore_ascii_case(uuid).then_some(canonical)
-}
-
 fn data_composition_style_item_name(
     text: &str,
     object_refs: &BTreeMap<String, String>,
 ) -> Option<String> {
     data_composition_object_ref_name(text, object_refs, "StyleItem.")
+}
+
+fn data_composition_target<'a>(
+    uuid: &str,
+    object_refs: &'a BTreeMap<String, String>,
+) -> Option<&'a String> {
+    object_refs
+        .get(&uuid.to_ascii_lowercase())
+        .or_else(|| object_refs.get(uuid))
 }
 
 /// The name a stored `0:<uuid>` reference denotes, under one object kind.
@@ -883,11 +886,8 @@ fn data_composition_object_ref_name(
     object_refs: &BTreeMap<String, String>,
     kind: &str,
 ) -> Option<String> {
-    let uuid = serialized_data_composition_color_ref_uuid(text)?;
-    let reference = object_refs.get(&uuid).or_else(|| {
-        let source_uuid = text.trim().strip_prefix("0:")?;
-        object_refs.get(source_uuid)
-    })?;
+    let uuid = physical_reference_uuid(text)?;
+    let reference = data_composition_target(uuid, object_refs)?;
     let name = reference.strip_prefix(kind)?;
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -1692,7 +1692,6 @@ struct DcsElementFrame {
     xsi_type_local: Option<String>,
     xsi_type_namespace: Option<Vec<u8>>,
     dynamic_namespaces: Vec<DcsDynamicNamespace>,
-    is_data_ui_color_value: bool,
     /// The element's `xsi:type` is `{data/core}Type` or `{data/core}TypeSet`,
     /// which makes its character data a QName. A settings `right` value spells
     /// a type this way, where the element's own name says nothing about it.
@@ -2272,14 +2271,19 @@ impl<'a> DataCompositionXmlWriter<'a> {
                 // standalone `Settings` documents carry the same storage
                 // spelling and the same `style:ВажнаяНадписьШрифт` export.
                 // Both positions declare `style` at their root, so the
-                // prefix is in scope wherever the value lands. A UUID that
-                // resolves to no style item is refused rather than passed
-                // through, since the raw form is not a spelling the platform
-                // ever writes.
-                format!(
-                    "style:{}",
-                    data_composition_style_item_name(&value, self.object_refs)?
-                )
+                // prefix is in scope wherever the value lands. Only form
+                // fonts may keep a missing target through import verification.
+                if let Some(name) = data_composition_style_item_name(&value, self.object_refs) {
+                    format!("style:{name}")
+                } else if *mode == DataCompositionDocumentMode::FormListSettingsChild
+                    && data_composition_xsi_type_is(reader, event, DATA_UI_NS, b"Font")?
+                    && let Some(id) = physical_reference_uuid(&value)
+                    && data_composition_target(id, self.object_refs).is_none()
+                {
+                    value
+                } else {
+                    return None;
+                }
             } else {
                 value
             };
@@ -2485,10 +2489,13 @@ impl<'a> DataCompositionXmlWriter<'a> {
                 return None;
             }
         }
-        if self
-            .element_stack
-            .last()
-            .is_some_and(|frame| frame.is_data_ui_color_value)
+        if let Some(frame) = self.element_stack.last()
+            && frame.xsi_type_namespace.as_deref() == Some(DATA_UI_NS)
+            && frame.xsi_type_local.as_deref().map(str::as_bytes) == Some(COLOR_TYPE)
+            && let Some(ns) = frame.namespace.as_deref()
+            && ((ns == DCS_CORE_NS && frame.local.as_slice() == VALUE_NAME)
+                || (*mode == DataCompositionDocumentMode::FormListSettingsChild
+                    && is_filter_value(ns, &frame.local)))
         {
             let value = text.trim();
             let value_start = text.find(value)?;
@@ -2573,7 +2580,7 @@ impl<'a> DataCompositionXmlWriter<'a> {
             // only `0:<uuid>` colour on the whole stand.
             if *mode == DataCompositionDocumentMode::FormListSettingsChild
                 && value.contains(':')
-                && serialized_data_composition_color_ref_uuid(value).is_none()
+                && physical_reference_uuid(value).is_none()
             {
                 return None;
             }
@@ -3100,7 +3107,6 @@ fn data_composition_element_frame(
 ) -> Option<DcsElementFrame> {
     let mut xsi_type_local = None;
     let mut xsi_type_namespace = None;
-    let mut is_data_ui_color_value = false;
     let mut is_data_core_type_value = false;
     for attribute in event.attributes().with_checks(false) {
         let attribute = attribute.ok()?;
@@ -3108,10 +3114,6 @@ fn data_composition_element_frame(
         if namespace_ref(&attr_namespace) == Some(XSI_NS) && attr_local.as_ref() == b"type" {
             let value = attribute.decode_and_unescape_value(reader.decoder()).ok()?;
             let expanded = resolve_data_composition_qname(reader, &value)?;
-            is_data_ui_color_value = namespace == Some(DCS_CORE_NS)
-                && local == b"value"
-                && expanded.namespace.as_deref() == Some(DATA_UI_NS)
-                && expanded.local == "Color";
             is_data_core_type_value = expanded.namespace.as_deref() == Some(DATA_CORE_NS)
                 && matches!(expanded.local.as_str(), "Type" | "TypeSet");
             xsi_type_namespace = expanded.namespace;
@@ -3126,7 +3128,6 @@ fn data_composition_element_frame(
         xsi_type_local,
         xsi_type_namespace,
         dynamic_namespaces: written_start.dynamic_namespaces,
-        is_data_ui_color_value,
         is_data_core_type_value,
         output_namespace_offset: written_start.output_namespace_offset,
         // Set by `write_document`'s `Event::Start` arm, the only caller
@@ -3959,6 +3960,58 @@ mod tests {
 
     use super::*;
     use ibcmd_xml::parse_dcs_settings_children;
+
+    #[test]
+    fn form_settings_keep_an_unnamed_font_for_import_verification() {
+        let id = "12345678-9abc-4def-8012-3456789abcde";
+        let storage = format!(
+            "<Settings xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
+             xmlns:c=\"http://v8.1c.ru/8.1/data-composition-system/core\" \
+             xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+             xmlns:ui=\"http://v8.1c.ru/8.1/data/ui\">\r\n\
+             \t<conditionalAppearance><item><appearance><c:item>\
+             <c:value xsi:type=\"ui:Font\" ref=\"0:{id}\"/>\
+             </c:item></appearance></item></conditionalAppearance>\r\n</Settings>"
+        );
+        let render = |xml: &str, refs: &BTreeMap<String, String>| {
+            transliterate_form_attributes_conditional_appearance_document(xml.as_bytes(), refs, "")
+        };
+        let empty = BTreeMap::new();
+        let xml = render(&storage, &empty).expect("physical font");
+        assert!(xml.contains(&format!(r#"ref="0:{id}""#)));
+        let named = BTreeMap::from([(id.to_owned(), "StyleItem.Caption".to_owned())]);
+        let xml = render(&storage, &named).expect("named font");
+        assert!(xml.contains(r#"ref="style:Caption""#));
+        let other = BTreeMap::from([(id.to_owned(), "Catalog.Other".to_owned())]);
+        assert!(render(&storage, &other).is_none());
+        assert!(render(&storage.replace(id, "bad"), &empty).is_none());
+        assert!(render(&storage.replace("ui:Font", "ui:Border"), &empty).is_none());
+    }
+
+    #[test]
+    fn form_filter_colors_resolve_style_ids_in_scalar_and_list_operands() {
+        let id = "12345678-9abc-4def-8012-3456789abcde";
+        let storage = format!(
+            "<Settings xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
+             xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+             xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+             xmlns:ui=\"http://v8.1c.ru/8.1/data/ui\">\r\n\
+             \t<conditionalAppearance><item><filter>\
+             <item><right xsi:type=\"ui:Color\">0:{id}</right></item>\
+             <item><right xsi:type=\"v8:ValueListType\">\
+             <v8:value xsi:type=\"ui:Color\">0:{id}</v8:value>\
+             </right></item></filter></item></conditionalAppearance>\r\n</Settings>"
+        );
+        let refs = BTreeMap::from([(id.to_owned(), "StyleItem.Accent".to_owned())]);
+        let xml = transliterate_form_attributes_conditional_appearance_document(
+            storage.as_bytes(),
+            &refs,
+            "",
+        )
+        .expect("form filter");
+        assert!(xml.contains(r#"<dcsset:right xsi:type="v8ui:Color">style:Accent</dcsset:right>"#));
+        assert!(xml.contains(r#"<v8:value xsi:type="v8ui:Color">style:Accent</v8:value>"#));
+    }
 
     #[test]
     fn form_attributes_account_type_uses_the_enterprise_prefix_from_the_form_root() {

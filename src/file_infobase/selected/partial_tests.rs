@@ -411,6 +411,7 @@ fn selected_template_is_typed_by_the_retained_child() -> Result<()> {
     let key = format!("{id}.0");
     let rows = partial(&root, &[body], &before)?;
     assert_eq!(rows.len(), 5);
+    check_inferred_template(&root, body, &before, &rows)?;
     assert_eq!(rows[id], *before[id]);
     assert_eq!(
         crate::module_blob::inflate_raw(&rows[&key])?,
@@ -957,7 +958,14 @@ fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
     let root = fixture()?;
     let published = compile(&root)?;
     let version = InfobaseConfigSourceVersion::V2_20;
-    let files = partial::export_before(&published, version)?;
+    let mut files = partial::export_before(&published, version)?;
+    let style = include_bytes!(
+        "../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-area-style-item-uuid/seed/StyleItems-CorpusAccent.xml"
+    );
+    files.insert(
+        "StyleItems/CorpusAccent.xml".into(),
+        Arc::new(style.to_vec()),
+    );
     let held = Arc::new(HeldSourceRoot::open_compiler_operation(&root)?);
     let source = SelectedSource {
         selection: select_native_file(held.canonical_root(), &[FORM.to_owned()], true)?,
@@ -980,6 +988,25 @@ fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
     let pack = |xml: &str, context: &crate::module_blob::MetadataSourceContext| {
         crate::module_blob::pack_native_form_body_blob(xml.as_bytes(), None, Some(context), None)
     };
+    let physical = "0:12345678-9abc-4def-8012-3456789abcde";
+    let colors = layout.replace("web:Red", physical);
+    let fonts = layout.replace(
+        r#"xsi:type="v8ui:Color">web:Red</dcscor:value>"#,
+        &format!(r#"xsi:type="v8ui:Font" ref="{physical}"/>"#),
+    );
+    for xml in [&colors, &fonts] {
+        assert_eq!(xml.matches(physical).count(), 2);
+        assert!(partial::previous_form_styles(xml.as_bytes())?.is_empty());
+        let body = String::from_utf8(crate::module_blob::inflate_raw(&pack(xml, &context)?.blob)?)?;
+        let settings = body
+            .split("{#base64:")
+            .filter_map(|part| ibcmd_1c_text::decode_base64_mime(part.split_once('}')?.0))
+            .filter_map(|bytes| String::from_utf8(bytes).ok())
+            .find(|text| text.contains("<conditionalAppearance>"))
+            .context("missing form settings")?;
+        let value = xml.lines().rfind(|line| line.contains(physical)).unwrap();
+        assert!(settings.contains(value.trim()), "{settings}");
+    }
     let standard = layout.replace("web:Red", "style:NegativeTextColor");
     pack(&standard, &context)?;
     let (list, form) = standard.split_once("<ConditionalAppearance>").unwrap();
@@ -1005,6 +1032,23 @@ fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
         pack(&literal, &context)?.blob,
         pack(&standard, &context)?.blob
     );
+    let operand = |value: &str| {
+        let right = r#"<dcsset:right xsi:type="xs:string">A</dcsset:right>"#;
+        assert!(form.contains(right));
+        format!(
+            "{list}<ConditionalAppearance>{}",
+            form.replace(right, value)
+        )
+    };
+    let named = operand(r#"<dcsset:right xsi:type="v8ui:Color">style:CorpusAccent</dcsset:right>"#);
+    let stored = named.replace(
+        "style:CorpusAccent",
+        "0:4a9d8536-ff59-4a90-a1cf-646d241dc53c",
+    );
+    assert_eq!(
+        pack(&alias(&named), &context)?.blob,
+        pack(&stored, &context)?.blob
+    );
     let shadowed = form.replace(
         r#"<dcscor:value xsi:type="v8ui:Color">style:NegativeTextColor"#,
         r#"<dcscor:value xmlns:style="http://v8.1c.ru/8.1/data/ui/colors/web" xsi:type="v8ui:Color">style:Red"#,
@@ -1014,6 +1058,19 @@ fn partial_appearance_requires_known_styles_in_form_and_list() -> Result<()> {
     assert!(!partial::previous_form_styles(shadowed.as_bytes())?.contains("Red"));
     pack(&shadowed, &context)?;
     for (missing, xml) in [
+        ("FilterColor", named.replace("CorpusAccent", "FilterColor")),
+        (
+            "FilterFont",
+            alias(&operand(
+                r#"<dcsset:right xsi:type="v8ui:Font" ref="style:FilterFont"/>"#,
+            )),
+        ),
+        (
+            "ListColor",
+            operand(
+                r#"<dcsset:right xsi:type="v8:ValueListType"><v8:value xsi:type="v8ui:Color">style:ListColor</v8:value></dcsset:right>"#,
+            ),
+        ),
         (
             "AliasedList",
             alias(&standard.replacen("NegativeTextColor", "AliasedList", 1)),
@@ -1528,11 +1585,86 @@ fn sparse_report_form_initializes_the_same_hidden_state_as_a_complete_tree() -> 
 
 const SCHEMA: &str = "Reports/FilterProbeReport/Templates/MainSchema/Ext/Template.xml";
 
+fn check_inferred_template(
+    root: &Path,
+    body: &str,
+    before: &Rows,
+    expected: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let inferred = plan_file_import(root, &[body], before, None)?;
+    assert_eq!(inferred.rows.len(), 5);
+    for row in inferred.rows {
+        if row.file_name != "versions" {
+            assert_eq!(row.binary, expected[&row.file_name]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inferred_template_layout_checks_the_stored_service_records() -> Result<()> {
+    let root = fixture()?;
+    let mut before = compile(&root)?;
+    edit(&root, SCHEMA, "web:Red", "web:Blue")?;
+    let expected = partial(&root, &[SCHEMA], &before)?;
+    check_inferred_template(&root, SCHEMA, &before, &expected)?;
+    before.insert(
+        "version".into(),
+        Arc::new(crate::module_blob::deflate_raw(b"{{217,0,{80327,0}}}")?),
+    );
+    let error = plan_file_import(&root, &[SCHEMA], &before, None)
+        .err()
+        .context("accepted a mismatched template storage format")?;
+    assert!(error.to_string().contains("version format"), "{error:#}");
+    Ok(())
+}
+
+const SHARED_TEMPLATE: &str = "CommonTemplates/Shared.xml";
+const SHARED_ID: &str = "80366ff3-9f21-40c0-baca-ae1fb560bef0";
+
+fn add_common_template(root: &Path, kind: &str) -> Result<()> {
+    let sample =
+        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
+    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
+    edit(
+        root,
+        "Configuration.xml",
+        "</ChildObjects>",
+        "<CommonTemplate>Shared</CommonTemplate></ChildObjects>",
+    )?;
+    fs::create_dir_all(root.join("CommonTemplates/Shared/Ext"))?;
+    fs::write(
+        root.join(SHARED_TEMPLATE),
+        sample
+            .replace(&old, SHARED_ID)
+            .replace("MainSchema", "Shared")
+            .replace("DataCompositionSchema", kind)
+            .replace("<Template ", "<CommonTemplate ")
+            .replace("</Template>", "</CommonTemplate>"),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn inferred_common_text_template_keeps_the_scalar_reimport_contract() -> Result<()> {
+    let root = fixture()?;
+    add_common_template(&root, "TextDocument")?;
+    let body = "CommonTemplates/Shared/Ext/Template.txt";
+    fs::write(root.join(body), "\u{feff}before\r\n")?;
+    let before = compile(&root)?;
+    let unchanged = plan_file_import(&root, &[body], &before, None)?;
+    assert!(unchanged.rows.is_empty());
+    edit(&root, body, "before", "after")?;
+    let expected = partial(&root, &[body], &before)?;
+    check_inferred_template(&root, body, &before, &expected)
+}
+
 #[test]
 fn partial_templates_require_measured_kind_target_and_stored_shape() -> Result<()> {
     use crate::compiler::bodies::template::TemplateKind::*;
     use crate::metadata_model::root::ConfigurationShape::{V68, V76};
     for (build, shape) in [
+        ("8.3.27", (V68, false)),
         ("8.3.27.2214", (V68, false)),
         ("8.5.1.1621", (V68, false)),
         ("8.5.1.1621", (V76, false)),
@@ -1558,6 +1690,14 @@ fn partial_templates_require_measured_kind_target_and_stored_shape() -> Result<(
         let error =
             partial::template_layout(AddIn, target, shape, target.xml_version()).unwrap_err();
         assert!(error.to_string().contains("AddIn"));
+    }
+    let release = crate::platform::for_xml_version(InfobaseConfigSourceVersion::V2_20)?;
+    for (shape, dialect) in [
+        ((V76, false), InfobaseConfigSourceVersion::V2_20),
+        ((V76, true), InfobaseConfigSourceVersion::V2_20),
+        ((V68, false), InfobaseConfigSourceVersion::V2_21),
+    ] {
+        assert!(partial::template_layout(TextDocument, release, shape, dialect).is_err());
     }
     let target = crate::platform::parse("8.5.1.1621")?;
     let error = partial::template_layout(
@@ -1632,34 +1772,18 @@ fn graphical_template_uses_the_target_layout_despite_a_stale_configuration() -> 
 #[test]
 fn partial_common_schema_rebuilds_the_stored_role_on_both_85_targets() -> Result<()> {
     let root = fixture()?;
-    let descriptor = "CommonTemplates/Shared.xml";
+    add_common_template(&root, "DataCompositionSchema")?;
     let body = "CommonTemplates/Shared/Ext/Template.xml";
-    let id = "80366ff3-9f21-40c0-baca-ae1fb560bef0";
-    let sample =
-        fs::read_to_string(root.join("Reports/FilterProbeReport/Templates/MainSchema.xml"))?;
-    let old = crate::module_blob::parse_simple_metadata_xml_properties(sample.as_bytes())?.uuid;
-    edit(
-        &root,
-        "Configuration.xml",
-        "</ChildObjects>",
-        "<CommonTemplate>Shared</CommonTemplate></ChildObjects>",
-    )?;
-    fs::create_dir_all(root.join(body).parent().unwrap())?;
-    fs::write(
-        root.join(descriptor),
-        sample
-            .replace(&old, id)
-            .replace("MainSchema", "Shared")
-            .replace("<Template ", "<CommonTemplate ")
-            .replace("</Template>", "</CommonTemplate>"),
-    )?;
     fs::copy(root.join(SCHEMA), root.join(body))?;
     let before = compile(&root)?;
-    let key = format!("{id}.0");
+    edit(&root, body, "web:Red", "web:Blue")?;
+    let expected = partial(&root, &[body], &before)?;
+    check_inferred_template(&root, body, &before, &expected)?;
+    let key = format!("{SHARED_ID}.0");
     for build in ["8.5.1.1621", "8.5.4.2145"] {
         let target = crate::platform::parse(build)?;
         let files = partial::export_before(&before, target.xml_version())?;
-        for path in [descriptor, body] {
+        for path in [SHARED_TEMPLATE, body] {
             fs::write(root.join(path), files[path].as_slice())?;
         }
         edit(&root, body, "web:Red", "web:Blue")?;
