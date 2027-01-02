@@ -805,3 +805,60 @@ fn catalog_zero_with_description_is_not_missing() {
         );
     }
 }
+
+#[test]
+fn unstamped_empty_help_is_audited_but_native_base_free_import_omits_it() {
+    use ibcmd_rs::mssql::{EmptyStageAuditOptions, audit_empty_stage};
+
+    let temp = TempDirectory::new();
+    let source = temp.path().join("input");
+    let catalog = "CovCodeLength_0__InputByStringDescription";
+    let xml = catalog_source::write(&source, "8.3.27.2214", catalog);
+    let owner = xml
+        .split_once("<Catalog uuid=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let id = format!("{owner}.1");
+    fs::write(
+        source.join("ConfigDumpInfo.xml"),
+        format!(
+            r#"<ConfigDumpInfo format="Hierarchical" version="2.20"><ConfigVersions>
+<Metadata name="Catalog.{catalog}.Help" id="{id}"/>
+</ConfigVersions></ConfigDumpInfo>"#
+        ),
+    )
+    .unwrap();
+    let stored = temp.path().join("rows");
+    fs::create_dir(&stored).unwrap();
+    fs::write(stored.join(format!("{id}__part0.txt")), "\u{feff}{5,0,0}").unwrap();
+    let audit = audit_empty_stage(
+        &source,
+        &stored,
+        Some("2.20"),
+        &EmptyStageAuditOptions {
+            max_samples: 0,
+            diff_dir: None,
+            manifest: None,
+            rows_out: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(audit.by_family["stub"].identical, 1);
+
+    let cf = temp.path().join("out.cf");
+    let after = temp.path().join("after");
+    for (command, input, output) in [("bootstrap", &source, &cf), ("export", &cf, &after)] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        cmd.args(["cf", command, "--platform", "8.3.27.2214"]);
+        if command == "bootstrap" {
+            cmd.arg("--base-free");
+        }
+        let result = cmd.arg(input).arg(output).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    let info = fs::read_to_string(after.join("ConfigDumpInfo.xml")).unwrap();
+    assert!(info.contains(owner) && !info.contains(&id));
+}
