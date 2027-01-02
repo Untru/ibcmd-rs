@@ -74,6 +74,19 @@ pub(super) struct Evidence {
     pub(super) base_diagnostics: Vec<FormSourceAssetDiagnostic>,
 }
 
+pub(super) fn diagnostic_names(diagnostics: &[FormSourceAssetDiagnostic]) -> String {
+    diagnostics
+        .iter()
+        .map(|d| {
+            format!(
+                "{} {} id={} property {}",
+                d.code, d.form_item_tag, d.form_item_id, d.property
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl Evidence {
     pub(super) fn collect_items(
         &mut self,
@@ -162,13 +175,8 @@ impl Evidence {
             for diagnostic in current {
                 let found = remaining.iter().position(|&old| old == diagnostic);
                 if tags.contains(diagnostic.property) || found.is_none() {
-                    bail!(
-                        "{}: {owner} {} id={} property {}",
-                        diagnostic.code,
-                        diagnostic.form_item_tag,
-                        diagnostic.form_item_id,
-                        diagnostic.property
-                    );
+                    let reason = diagnostic_names(std::slice::from_ref(diagnostic));
+                    bail!("{owner}: {reason}");
                 }
                 if let Some(index) = found {
                     remaining.swap_remove(index);
@@ -554,6 +562,7 @@ impl Batch<'_> {
                         };
                         let (old, baseline) = modern(self.entry(name)?.packed_payload())?;
                         let (new, after) = modern(blob)?;
+                        baseline.check_diagnostics(&baseline, xml)?;
                         after.check_diagnostics(&baseline, xml)?;
                         warnings.extend(reset_warnings(name, &old, &original, &new)?);
                     }
@@ -760,6 +769,11 @@ fn render(
                 }
             }
             Ok((path, evidence))
+        }
+        WrittenSourceAsset::OpaqueNotEmitted { diagnostics, .. }
+        | WrittenSourceAsset::RejectedNotEmitted { diagnostics, .. } => {
+            let reason = diagnostic_names(&diagnostics);
+            bail!("cannot export Form.xml for {name}: {reason}");
         }
         _ => bail!("cannot export Form.xml for {name}"),
     }

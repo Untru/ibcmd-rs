@@ -3077,6 +3077,10 @@ pub(super) fn write_source_asset_inner(
                     diagnostics: extraction_diagnostics,
                     error,
                 } => {
+                    if overlay.is_some() && !extraction_diagnostics.is_empty() {
+                        let reason = super::form_overlay::diagnostic_names(&extraction_diagnostics);
+                        bail!("form {file_name} was rejected: {error:?}, {reason}");
+                    }
                     if context.collect_all_source_asset_diagnostics
                         && !extraction_diagnostics.is_empty()
                     {
