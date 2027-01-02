@@ -380,7 +380,7 @@ fn plan_members(
         .iter()
         .cloned()
         .collect::<BTreeSet<_>>();
-    let mut before = partial
+    let before = partial
         .then(|| partial::export_before(&published, source.version))
         .transpose()?;
     let mut originals = BTreeMap::new();
@@ -621,6 +621,36 @@ fn plan_members(
         &active_versions.generation,
         partial,
     )?;
+    let verification = verify_selection(source, &published, &delta, before, originals)?;
+    source.held.require_unchanged()?;
+    crate::cancel::check()?;
+    // A body-only import has no deletion row, with or without --partial.
+    // The descriptor case above rejects any deletion of a stored role.
+    let mut rows = super::stage_rows(&delta, &[])?;
+    rows.retain(|row| row.file_name != "deleted");
+    let expected_stage = super::stage_identity(&rows)?;
+    Ok(Stage {
+        rows,
+        expected_stage,
+        base_free: false,
+        reason: if delta.is_empty() {
+            "selected template text already agrees with active metadata".into()
+        } else {
+            "selected existing ordinary metadata roles".into()
+        },
+        target_rows: names.len(),
+        verification: Some(verification),
+    })
+}
+
+fn verify_selection(
+    source: &SelectedSource,
+    published: &BTreeMap<String, Arc<Vec<u8>>>,
+    delta: &BTreeMap<String, Vec<u8>>,
+    mut before: Option<BTreeMap<String, Arc<Vec<u8>>>>,
+    originals: BTreeMap<String, Arc<Vec<u8>>>,
+) -> Result<crate::mssql::StageVerification> {
+    let partial = before.is_some();
     let rows = delta
         .iter()
         .map(|(name, bytes)| crate::mssql_dump::StagedRow {
@@ -653,7 +683,7 @@ fn plan_members(
             path_prefix: if partial { &[] } else { &checked },
             source_version: Some(source.version),
         },
-        crate::mssql_dump::StateBase::Memory(&published),
+        crate::mssql_dump::StateBase::Memory(published),
         &rows,
     )?;
     verification.warnings.extend(warnings);
@@ -661,25 +691,7 @@ fn plan_members(
         verification.checked_files == expected_files,
         "selected export did not verify every selected file"
     );
-    source.held.require_unchanged()?;
-    crate::cancel::check()?;
-    // A body-only import has no deletion row, with or without --partial.
-    // The descriptor case above rejects any deletion of a stored role.
-    let mut rows = super::stage_rows(&delta, &[])?;
-    rows.retain(|row| row.file_name != "deleted");
-    let expected_stage = super::stage_identity(&rows)?;
-    Ok(Stage {
-        rows,
-        expected_stage,
-        base_free: false,
-        reason: if delta.is_empty() {
-            "selected template text already agrees with active metadata".into()
-        } else {
-            "selected existing ordinary metadata roles".into()
-        },
-        target_rows: names.len(),
-        verification: Some(verification),
-    })
+    Ok(verification)
 }
 
 fn plan_eds_table_stage(
@@ -743,6 +755,7 @@ fn plan_eds_table_stage(
         path,
         xml: &xml,
     })?;
+    let mut verification = None;
     let rows = if let Some(edit) = edit {
         let table = edit.table.to_string();
         let versions = crate::module_blob::patch_versions_blob_bytes(
@@ -770,6 +783,15 @@ fn plan_eds_table_stage(
                     .clone(),
             ),
         ]);
+        if source.partial {
+            verification = Some(verify_selection(
+                source,
+                &published,
+                &delta,
+                Some(partial::export_before(&published, source.version)?),
+                BTreeMap::from([(path.to_owned(), xml)]),
+            )?);
+        }
         let mut rows = super::stage_rows(&delta, &[])?;
         rows.retain(|row| row.file_name != service::DELETED);
         rows
@@ -790,7 +812,7 @@ fn plan_eds_table_stage(
             base_free: false,
             reason: reason.into(),
             target_rows: names.len(),
-            verification: None,
+            verification,
         },
         build,
     ))
