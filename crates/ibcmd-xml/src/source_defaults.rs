@@ -46,8 +46,8 @@ pub use adopted_form_titles::project_inherited_base_form_titles;
 pub use extension_readback::extension_readback_equal;
 pub use inherited_form_bindings::project_inherited_form_bindings;
 pub use structural_forms::{
-    managed_form_load_equal, project_form_bound_write_events, project_form_structural_readback,
-    project_managed_form_load,
+    managed_form_load_equal, partial_form_title_order_equal, project_form_bound_write_events,
+    project_form_structural_readback, project_managed_form_load,
 };
 pub(crate) use table_bars::project_table_bars;
 pub use table_bars::{
@@ -742,6 +742,103 @@ fn identified_service(kind: &str, name: &str, id: u64, body: Vec<XmlNode>) -> Op
         ],
         body,
     )))
+}
+
+/// The 2.20 usual-group probe has an empty ChildItems and an automatic
+/// list without ListSettings. Complete only those defaults on the input
+/// side, so the writer and the export comparison see the same service ID.
+pub fn partial_form_defaults(xml: &[u8]) -> Option<Vec<u8>> {
+    let document = XmlReader::from_slice(xml).ok()?;
+    let root = document.root();
+    if root.name().raw() != "Form"
+        || namespace(root) != Some("http://v8.1c.ru/8.3/xcf/logform")
+        || attr(root, "version") != Some("2.20")
+    {
+        return None;
+    }
+    let mut next_id = max_item_id(root, false)?;
+    let mut changed = false;
+    let mut sections = root.children().to_vec();
+    for section in &mut sections {
+        let XmlNode::Element(container) = section else {
+            continue;
+        };
+        if !matches!(container.name().raw(), "ChildItems" | "Attributes") {
+            continue;
+        }
+        let mut items = container.children().to_vec();
+        for item in &mut items {
+            let XmlNode::Element(node) = item else {
+                continue;
+            };
+            let mut children = node.children().to_vec();
+            match (container.name().raw(), node.name().raw()) {
+                ("ChildItems", "UsualGroup")
+                    if !elements(node).any(|e| e.name().raw() == "ExtendedTooltip") =>
+                {
+                    let Some(last) = children
+                        .iter_mut()
+                        .rev()
+                        .find(|n| matches!(n, XmlNode::Element(_)))
+                    else {
+                        continue;
+                    };
+                    if !matches!(last, XmlNode::Element(e) if e.name().raw() == "ChildItems"
+                        && e.attributes().is_empty() && e.children().is_empty())
+                    {
+                        continue;
+                    }
+                    let name = attr(node, "name").filter(|s| !s.is_empty())?;
+                    attr(node, "id")?;
+                    *last = service(
+                        "ExtendedTooltip",
+                        &format!("{name}РасширеннаяПодсказка"),
+                        &mut next_id,
+                        Vec::new(),
+                    )?;
+                }
+                ("Attributes", "Attribute")
+                    if elements(node).any(|e| {
+                        e.name().raw() == "Type" && scalar(e, "v8:Type") == Some("cfg:DynamicList")
+                    }) =>
+                {
+                    let Some(XmlNode::Element(settings)) = children.iter_mut().find(|n| {
+                        matches!(n,
+                            XmlNode::Element(e) if e.name().raw() == "Settings"
+                        )
+                    }) else {
+                        continue;
+                    };
+                    if attr(settings, "xsi:type") != Some("DynamicList")
+                        || scalar(settings, "ManualQuery") != Some("false")
+                        || scalar(settings, "MainTable").is_none()
+                        || elements(settings).any(|e| e.name().raw() == "ListSettings")
+                    {
+                        continue;
+                    }
+                    let mut fields = settings.children().to_vec();
+                    fields.push(XmlNode::Element(XmlElement::with_parts(
+                        QName::new("ListSettings").ok()?,
+                        Vec::new(),
+                        Vec::new(),
+                    )));
+                    *settings = settings.with_children(fields);
+                }
+                _ => continue,
+            }
+            *node = node.with_children(children);
+            changed = true;
+        }
+        *container = container.with_children(items);
+    }
+    if !changed {
+        return None;
+    }
+    crate::XmlWriter::to_vec(
+        &document.with_root(root.with_children(sections)),
+        crate::LexicalPolicy::Preserve,
+    )
+    .ok()
 }
 
 pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>> {

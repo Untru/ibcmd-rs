@@ -313,8 +313,23 @@ impl ConfigurationSnapshot {
     /// schema, not the apply planner's stricter counted `versions` dialect.
     /// The source compiler validates the native inventory it actually stages.
     pub fn validate_selected_storage(&self) -> Result<()> {
+        self.validate_selected_storage_for(storage::SchemaUse::Standard)
+    }
+
+    // Only the classic File reader can opt in, on a settled main configuration.
+    // The caller rejects existing stages separately before planning any edits.
+    fn validate_partial_file_storage(&self) -> Result<()> {
+        if !self.active.is_empty() && self.staged.is_empty() && self.schema_storage.len() == 1 {
+            self.validate_selected_storage_for(storage::SchemaUse::PartialFileStage)
+        } else {
+            self.validate_selected_storage()
+        }
+    }
+
+    fn validate_selected_storage_for(&self, usage: storage::SchemaUse) -> Result<()> {
         self.fingerprint()?;
-        crate::config_reset::require_ordinary_stage_context(self)?;
+        self.validate_schema_for(usage)?;
+        crate::config_reset::require_ordinary_params(self)?;
         ensure!(
             self.active
                 .iter()
@@ -459,6 +474,10 @@ impl ConfigurationSnapshot {
     }
 
     pub(crate) fn validate_schema(&self) -> Result<()> {
+        self.validate_schema_for(storage::SchemaUse::Standard)
+    }
+
+    fn validate_schema_for(&self, usage: storage::SchemaUse) -> Result<()> {
         let mut ids = BTreeSet::new();
         let mut main = None;
         for row in &self.schema_storage {
@@ -470,14 +489,7 @@ impl ConfigurationSnapshot {
                 new_gen_created: row.new_generation_created.clone(),
                 new_gen_dropped: row.new_generation_dropped.clone(),
             };
-            ensure!(
-                state.is_idle(),
-                "SchemaStorage {} has an unfinished generation",
-                row.id
-            );
-            // Parse each schema as well as comparing bytes: two identical
-            // damaged copies must not be mistaken for a settled schema.
-            crate::restructure::schema::DbSchema::parse(&row.current_schema)?;
+            state.validate_idle(usage)?;
             if row.id == 0 {
                 main = Some(row);
             }

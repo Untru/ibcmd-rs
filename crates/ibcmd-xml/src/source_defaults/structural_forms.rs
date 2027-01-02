@@ -254,6 +254,50 @@ fn write_extension(form: &XmlElement) -> Result<Option<(WriteExtension, &XmlElem
     Ok(Some((extension, attribute)))
 }
 
+/// Partial import accepts a localized Title immediately after the catalog
+/// item scope. The writer emits Title first. Move just those two unique
+/// root properties and compare the entire document, including both values.
+pub fn partial_form_title_order_equal(expected: &[u8], actual: &[u8]) -> bool {
+    let (Ok(source), Ok(back)) = (
+        XmlReader::from_slice(expected),
+        XmlReader::from_slice(actual),
+    ) else {
+        return false;
+    };
+    let root = source.root();
+    if root.name().raw() != "Form"
+        || namespace(root) != Some(FORM_NS)
+        || !matches!(attr(root, "version"), Some("2.20" | "2.21" | "2.22"))
+        || attr(root, "xml:space").is_some()
+        || !declares(root, "v8", CORE_NS)
+        || super::scalar(root, "UseForFoldersAndItems") != Some("Items")
+        || unique_element(root, "UseForFoldersAndItems", |_| true).is_none()
+        || unique_element(root, "Title", |_| true).is_none()
+        || elements(root).any(|e| e.name().local() == "BaseForm")
+    {
+        return false;
+    }
+    let mut nodes =
+        root.children().iter().enumerate().filter(
+            |(_, node)| !matches!(node, XmlNode::Text(text) if text.value().trim().is_empty()),
+        );
+    let (Some((scope, XmlNode::Element(first))), Some((title, XmlNode::Element(second)))) =
+        (nodes.next(), nodes.next())
+    else {
+        return false;
+    };
+    if first.name().raw() != "UseForFoldersAndItems"
+        || second.name().raw() != "Title"
+        || !second.attributes().is_empty()
+        || !elements(second).any(|e| e.name().raw() == "v8:item")
+    {
+        return false;
+    }
+    let mut children = root.children().to_vec();
+    children.swap(scope, title);
+    super::documents_equal(&source.with_root(root.with_children(children)), &back)
+}
+
 fn project_catalog_item_scope(source: &XmlElement, native: &XmlElement) -> Option<XmlElement> {
     const PROPERTY: &str = "UseForFoldersAndItems";
     const DEFAULT: &str = "Items";

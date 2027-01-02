@@ -68,6 +68,23 @@ impl DbSchema {
     }
 
     fn from_parsed_row(root: &Brace) -> Result<Self> {
+        let (tables, generation) = Self::checked_parts(root, false)?;
+        Ok(Self {
+            tables: tables.to_vec(),
+            generation,
+        })
+    }
+
+    /// Verify a serialized File schema without exposing it as an apply model.
+    /// A native partial import preserves the entire schema byte for byte.
+    pub fn validate_extended_file_stage(text: &[u8]) -> Result<()> {
+        let root = parse_row_strict(text).context("DBSchema has invalid framing")?;
+        let (_, generation) = Self::checked_parts(&root, true)?;
+        ensure!(generation.is_some(), "missing schema generation");
+        Ok(())
+    }
+
+    fn checked_parts(root: &Brace, allow_file_indexes: bool) -> Result<(&[Brace], Option<u64>)> {
         let outer = root.as_list().context("DBSchema is not a list")?;
         let (zero, body, generation) = match outer {
             [zero, body] => (zero, body, None),
@@ -92,11 +109,17 @@ impl DbSchema {
             ensure!(serial > 0 || tables.is_empty(), "invalid schema generation");
             for table in tables {
                 let t = table.as_list().context("missing table")?;
-                ensure!(
-                    t.len() == storage::EXTENDED_TABLE_LENGTH
-                        && t[storage::TABLE_CORE_LENGTH] == brace_list![Brace::num(0)],
-                    "unsupported extended table"
-                );
+                if t.len() == storage::EXTENDED_TABLE_LENGTH {
+                    ensure!(
+                        t[storage::TABLE_CORE_LENGTH] == brace_list![Brace::num(0)]
+                            && (!allow_file_indexes
+                                || t[storage::TABLE_PROPERTY_COUNT].as_atom() == Some("0")),
+                        "unsupported extended table"
+                    );
+                } else {
+                    ensure!(allow_file_indexes, "unsupported extended table");
+                    TableView::validate_file_stage_index(table)?;
+                }
                 for index in t[storage::TABLE_INDEX_LIST]
                     .as_list()
                     .context("missing indexes")?
@@ -112,10 +135,7 @@ impl DbSchema {
                 }
             }
         }
-        Ok(Self {
-            tables: tables.to_vec(),
-            generation,
-        })
+        Ok((tables, generation))
     }
 
     /// Parses the live main schema for planning an apply. On 8.3.27.2342 a
@@ -664,7 +684,11 @@ impl<'a> TableView<'a> {
 
     /// The owner's name for a sub-table.
     pub fn owner_name(&self) -> &'a str {
-        self.items[3].as_str().unwrap_or_default()
+        self.owner_field().unwrap_or_default()
+    }
+
+    fn owner_field(&self) -> Option<&'a str> {
+        self.items[3].as_str()
     }
 
     pub fn is_subtable(&self) -> bool {
@@ -728,10 +752,50 @@ impl<'a> TableView<'a> {
     }
 
     fn index_manifest(&self) -> Result<(Vec<&'a str>, usize)> {
+        self.index_manifest_with_tail(
+            &self.items[storage::TABLE_PROPERTY_COUNT..],
+            self.items.len() == storage::EXTENDED_TABLE_LENGTH,
+        )
+    }
+
+    // The extra {0} follows the counted properties. Both the catalog and
+    // register observations had one local declaration and no sections.
+    fn validate_file_stage_index(table: &'a Brace) -> Result<()> {
+        let items = Self::checked_core(table)?;
+        let view = Self {
+            items,
+            shared_with_sections: false,
+            has_owner: false,
+        };
+        let [properties @ .., extra] = &items[storage::TABLE_PROPERTY_COUNT..] else {
+            bail!("missing extended table properties")
+        };
+        ensure!(
+            extra == &brace_list![Brace::num(0)]
+                && !view.name().is_empty()
+                && view.number()? > 0
+                && view.kind() == "N"
+                && view.owner_field() == Some("")
+                && items[storage::TABLE_SEPARATOR] == brace_list![Brace::num(0)],
+            "unsupported extended index owner"
+        );
+        let (names, declared) = view.index_manifest_with_tail(properties, true)?;
+        ensure!(
+            names.len() == 1 && declared == 1,
+            "expected one local additional index"
+        );
+        view.indexes()?;
+        Ok(())
+    }
+
+    fn index_manifest_with_tail(
+        &self,
+        tail: &'a [Brace],
+        extended: bool,
+    ) -> Result<(Vec<&'a str>, usize)> {
         use ibcmd_schema::metadata_child_storage_facts::{
             ADDITIONAL_INDEX_SCHEMA_KEY, additional_index_schema_name,
         };
-        let tail = &self.items[metadata_child_storage_facts::TABLE_PROPERTY_COUNT..];
         let tail = match tail {
             [zero, extra]
                 if extra == &brace_list![Brace::num(0)] && zero.as_atom() == Some("0") =>
@@ -782,7 +846,7 @@ impl<'a> TableView<'a> {
                 [fields @ .., extra]
                     if fields.len() == storage::INDEX_CORE_LENGTH
                         && extra.as_str() == Some("")
-                        && self.items.len() == storage::EXTENDED_TABLE_LENGTH =>
+                        && extended =>
                 {
                     fields
                 }
@@ -810,6 +874,10 @@ impl<'a> TableView<'a> {
                     "ordinary index overlaps or follows the deferred block"
                 ),
                 (Some("1"), Some("1")) => {
+                    ensure!(
+                        !extended || included == &brace_list![Brace::num(0)],
+                        "unsupported extended covering index"
+                    );
                     ensure!(
                         names.get(ordinal).copied() == Some(name),
                         "deferred declaration lacks its ordered new-generation property"

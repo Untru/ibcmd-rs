@@ -19,7 +19,7 @@
 //! rows in document order and writes the root the way every freshly numbered
 //! tree of the corpora stores it.
 
-use std::fs;
+use ibcmd_metadata_blob::MetadataSource;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -69,7 +69,10 @@ pub fn predefined_row(
     if predefined_suffix(kind).is_none() || !path.is_file() {
         return Ok(None);
     }
-    let bytes = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let bytes = context
+        .source
+        .read_source(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
     let document = parse_element_tree(&bytes)
         .with_context(|| format!("failed to parse {}", path.display()))?;
     let items = document.children_named("Item").collect::<Vec<_>>();

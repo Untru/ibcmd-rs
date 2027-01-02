@@ -2612,7 +2612,23 @@ pub(crate) fn compile_dcs_template_body(
 ) -> std::result::Result<Vec<u8>, crate::compiler::bodies::template::TemplateCodecError> {
     match source {
         Some(source) => {
-            let resolver = |name: &str| source.dcs_generated_type_id(name);
+            struct Resolver<'a>(&'a MetadataSourceContext);
+
+            impl ibcmd_xml::DcsStorageTypeResolver for Resolver<'_> {
+                fn generated_type_id(&self, name: &str) -> Option<String> {
+                    self.0.dcs_generated_type_id(name)
+                }
+
+                fn allow_unresolved_type(&self) -> bool {
+                    !self.0.requires_resolved_names()
+                }
+
+                fn allow_literal_style(&self, name: &str) -> bool {
+                    !self.0.requires_resolved_names()
+                        || ibcmd_1c_vocab::style_item::by_name(name).is_some()
+                }
+            }
+            let resolver = Resolver(source);
             // Only the new readable picture spelling needs the full picture
             // index; leave other template compilation independent of that scan.
             let readable_ns = b"http://v8.1c.ru/8.3/xcf/readable";
@@ -6553,7 +6569,7 @@ fn palette_namespace_dropped(bytes: Vec<u8>) -> Vec<u8> {
 /// A spreadsheet written in dialect 2.21 (its root declares the palette
 /// namespace, as every 8.5 spreadsheet template does) is a platform 8.5 one:
 /// 8.5 stores its colours and fonts in its own spelling.
-fn spreadsheet_template_for_platform(
+pub(crate) fn spreadsheet_template_for_platform(
     xml: &[u8],
     packed: Vec<u8>,
     source: Option<&MetadataSourceContext>,
@@ -6571,6 +6587,10 @@ fn spreadsheet_template_for_platform(
     {
         return Ok(packed);
     }
+    modern_spreadsheet_template(packed)
+}
+
+pub(crate) fn modern_spreadsheet_template(packed: Vec<u8>) -> Result<Vec<u8>> {
     let plain = crate::module_blob::inflate_raw(&packed)
         .context("failed to inflate a compiled spreadsheet template")?;
     let Some(text_start) = plain

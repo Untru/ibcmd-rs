@@ -377,6 +377,8 @@ pub struct MetadataSourceWithReader<'reader> {
     external_common_form_types: Arc<BTreeMap<String, &'static str>>,
     edt_form_projection: bool,
     fresh_import_2_21: bool,
+    partial_descriptors: bool,
+    previous_form_styles: Arc<BTreeSet<String>>,
     external_metadata_source: Option<Arc<MetadataSourceContext>>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
     ///
@@ -464,6 +466,8 @@ impl<'reader> MetadataSourceWithReader<'reader> {
             external_common_form_types: Arc::default(),
             edt_form_projection: false,
             fresh_import_2_21: false,
+            partial_descriptors: false,
+            previous_form_styles: Arc::default(),
             external_metadata_source: None,
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
@@ -691,6 +695,51 @@ impl<'reader> MetadataSourceWithReader<'reader> {
             original_source: Some(source.clone()),
             ..Self::new(source.canonical_root().to_owned())
         }
+    }
+
+    /// Build the auxiliary indexes from the same closed descriptor census
+    /// used for generated types and form data paths. No directory scans.
+    #[doc(hidden)]
+    pub fn with_partial_descriptors(
+        source: Arc<dyn OriginalSourceTree>,
+        kind_of_collection: impl Fn(&str) -> Option<&'static str>,
+    ) -> Result<Self> {
+        use ibcmd_schema::metadata_kind::{COMMON_PICTURE_KIND, STYLE_ITEM_KIND};
+        let mut files = HashMap::new();
+        let mut styles = BTreeMap::new();
+        let mut refs = BTreeMap::new();
+        for (name, _) in source
+            .original_digests()
+            .context("missing partial descriptor census")?
+        {
+            let path = source.canonical_root().join(name);
+            let xml = source.read_original_path(&path)?;
+            if let Some((folder, _)) = name.split_once('/')
+                && let Some(kind @ (STYLE_ITEM_KIND | COMMON_PICTURE_KIND)) =
+                    kind_of_collection(folder)
+            {
+                let props = parse_simple_metadata_xml_properties(&xml)?;
+                ensure!(props.kind == kind, "unexpected descriptor kind at {name}");
+                if kind == STYLE_ITEM_KIND {
+                    styles.insert(props.uuid.to_ascii_lowercase(), props.name.clone());
+                }
+                refs.insert(props.uuid, format!("{}.{}", props.kind, props.name));
+            }
+            files.insert(path, xml);
+        }
+        let mut context = Self::from_container(source.canonical_root().to_owned(), files);
+        context.original_source = Some(source);
+        context.partial_descriptors = true;
+        context.style_items = Arc::new(std::sync::OnceLock::from(styles));
+        context.moxel_object_refs = Arc::new(std::sync::OnceLock::from(Ok(refs)));
+        Ok(context)
+    }
+
+    /// Limit the literal-style exception to one partial form rebuild.
+    pub fn with_previous_form_styles(&self, styles: BTreeSet<String>) -> Self {
+        let mut context = self.clone();
+        context.previous_form_styles = Arc::new(styles);
+        context
     }
 
     #[doc(hidden)]
@@ -1474,6 +1523,14 @@ impl<'reader> MetadataSourceWithReader<'reader> {
 /// trait's), so a writer that reads the tree through the trait gets the very
 /// answers, errors and memoised values a call on the context gives.
 impl MetadataSource for MetadataSourceWithReader<'_> {
+    fn requires_resolved_names(&self) -> bool {
+        self.partial_descriptors
+    }
+
+    fn previous_form_style(&self, name: &str) -> bool {
+        self.previous_form_styles.contains(name)
+    }
+
     fn source_root(&self) -> &Path {
         &self.source_root
     }

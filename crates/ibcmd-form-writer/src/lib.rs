@@ -2701,8 +2701,56 @@ fn native_dynamic_list_references(
     out
 }
 
-/// The synthetic field map of every dynamic list of the form, and the ids its
-/// `<UseAlways>` stores in `ReqMapFieldId`.
+fn appearance_style(source: Option<&dyn MetadataSource>, name: &str) -> Result<Option<String>> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    match source.resolve_style_item_uuid(&format!("StyleItem.{name}")) {
+        Ok(uuid) => Ok(Some(uuid)),
+        Err(_)
+            if !source.requires_resolved_names()
+                || ibcmd_1c_vocab::style_item::by_name(name).is_some()
+                || source.previous_form_style(name) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.context(format!(
+            "cannot resolve conditional appearance style:{name}"
+        ))),
+    }
+}
+
+/// A list emits its own UUIDs after the settings subtree is detached.
+/// Give it the canonical prefix even when the alias was declared on Form.
+fn resolve_appearance_styles<'a>(
+    form: &'a str,
+    source: Option<&dyn MetadataSource>,
+) -> Result<std::borrow::Cow<'a, str>> {
+    let mut output = String::new();
+    let mut cursor = 0;
+    for reference in ibcmd_xml::appearance_styles::references(form)? {
+        let replacement = if reference.is_style()
+            && !reference.in_list
+            && let Some(id) = appearance_style(source, &reference.name)?
+        {
+            format!("0:{id}")
+        } else {
+            reference.canonical()
+        };
+        let span = reference.span;
+        if &form[span.clone()] != replacement.as_str() {
+            output.push_str(&form[cursor..span.start]);
+            output.push_str(&replacement);
+            cursor = span.end;
+        }
+    }
+    if cursor == 0 {
+        return Ok(std::borrow::Cow::Borrowed(form));
+    }
+    output.push_str(&form[cursor..]);
+    Ok(std::borrow::Cow::Owned(output))
+}
+
 /// A dynamic list's whole settings bag, with the configuration lookups the
 /// re-spelling needs.
 fn native_dynamic_list_bag(
@@ -2720,11 +2768,7 @@ fn native_dynamic_list_bag(
         })?;
         source.resolve_metadata_type_id(&format!("cfg:{name}"))
     };
-    let style_item = |name: &str| -> Option<String> {
-        source?
-            .resolve_style_item_uuid(&format!("StyleItem.{name}"))
-            .ok()
-    };
+    let style_item = |name: &str| appearance_style(source, name);
     let object = |reference: &str| -> Result<String> {
         let source = source.ok_or_else(|| {
             anyhow!("a dynamic list names {reference} and no configuration is on hand")
@@ -2759,6 +2803,7 @@ fn native_dynamic_list_field_maps(
         if attribute.types.first().map(|value| value.trim()) != Some("cfg:DynamicList") {
             continue;
         }
+        let strict = source.is_some_and(MetadataSource::requires_resolved_names);
         let ordered = form_text.and_then(|text| {
             if fresh && let Some(source) = source {
                 let references = native_dynamic_list_references(
@@ -2774,6 +2819,9 @@ fn native_dynamic_list_field_maps(
                     return Some((references, map));
                 }
             }
+            if strict {
+                return None;
+            }
             let fields = native_query_fields(text, &attribute.name, source)?;
             let references = native_dynamic_list_references(
                 properties,
@@ -2783,6 +2831,18 @@ fn native_dynamic_list_field_maps(
             let map = FieldMap::from_query_fields(fields, &references)?;
             Some((references, map))
         });
+        if strict && ordered.is_none() {
+            let table = attribute
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.main_table.as_deref())
+                .unwrap_or("manual query");
+            let reason = crate::dynamic_list::unresolved_fields_reason(form_text, &attribute.name);
+            return Err(anyhow!(
+                "cannot resolve dynamic list {} for {table}: {reason}",
+                attribute.name
+            ));
+        }
         let (references, mut map) = ordered.unwrap_or_else(|| {
             let references = native_dynamic_list_references(
                 properties,
@@ -3121,39 +3181,40 @@ pub fn constant_flags_override() -> Option<Vec<String>> {
     )
 }
 
-#[derive(Clone, Copy)]
 struct ContainerSettings {
-    constants: fn() -> Vec<String>,
+    constants: std::rc::Rc<dyn Fn() -> Vec<String>>,
     layout_8_3: bool,
 }
 
 /// The current container takes precedence over a standalone database stage.
 pub fn xml_2_21_in_layout_8_3() -> bool {
-    CONTAINER_SETTINGS.get().map_or_else(
-        || XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed),
-        |settings| settings.layout_8_3,
-    )
+    CONTAINER_SETTINGS.with_borrow(|slot| {
+        slot.as_ref().map_or_else(
+            || XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed),
+            |settings| settings.layout_8_3,
+        )
+    })
 }
 
 thread_local! {
-    static CONTAINER_SETTINGS: std::cell::Cell<Option<ContainerSettings>> = const { std::cell::Cell::new(None) };
+    static CONTAINER_SETTINGS: std::cell::RefCell<Option<ContainerSettings>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Compile forms on this worker against the current container, bypassing
 /// the process-wide database cache. Nested base-free objects supply no flags.
 pub fn with_container_settings<T>(
-    constants: fn() -> Vec<String>,
+    constants: impl Fn() -> Vec<String> + 'static,
     layout_8_3: bool,
     work: impl FnOnce() -> T,
 ) -> T {
     struct Restore(Option<ContainerSettings>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            CONTAINER_SETTINGS.set(self.0);
+            CONTAINER_SETTINGS.set(self.0.take());
         }
     }
     let _restore = Restore(CONTAINER_SETTINGS.replace(Some(ContainerSettings {
-        constants,
+        constants: std::rc::Rc::new(constants),
         layout_8_3,
     })));
     work()
@@ -3161,8 +3222,9 @@ pub fn with_container_settings<T>(
 
 #[test]
 fn nested_form_flags_restore_after_unwind() {
+    let flags = vec![String::from("first")];
     with_container_settings(
-        || vec![String::from("first")],
+        move || flags.clone(),
         true,
         || {
             let failure = std::panic::catch_unwind(|| {
@@ -3177,7 +3239,7 @@ fn nested_form_flags_restore_after_unwind() {
             assert_eq!(target_always_used_constants(), ["first"]);
         },
     );
-    assert!(CONTAINER_SETTINGS.get().is_none());
+    assert!(CONTAINER_SETTINGS.with_borrow(Option::is_none));
 }
 
 /// The constants the target database flags always-used: none for an empty
@@ -3185,8 +3247,10 @@ fn nested_form_flags_restore_after_unwind() {
 /// names (a lab override), else what the installed source reads off the
 /// target's rows, else none.
 fn target_always_used_constants() -> Vec<String> {
-    if let Some(flags) = CONTAINER_SETTINGS.get() {
-        return (flags.constants)();
+    if let Some(flags) =
+        CONTAINER_SETTINGS.with_borrow(|slot| slot.as_ref().map(|s| s.constants.clone()))
+    {
+        return flags();
     }
     static FLAGGED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     FLAGGED
@@ -8630,31 +8694,15 @@ fn native_form_body_blockers(properties: &FormXmlBodyProperties) -> Vec<String> 
     blockers
 }
 
-/// The whole body of a form, in the shape the platform stores it.
-/// The form-wide `<ConditionalAppearance>` of a Form.xml, verbatim.
-///
-/// It is the only element of that name without a prefix: a dynamic list's is
-/// `<dcsset:conditionalAppearance>`.
-fn form_attributes_conditional_appearance_source(xml: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(xml).ok()?;
-    let start = text.find("<ConditionalAppearance>")?;
-    let close = "</ConditionalAppearance>";
-    let end = text[start..].find(close)? + start + close.len();
-    Some(text[start..end].to_string())
-}
-
 /// The storage document the attributes section closes with, carrying the
 /// form-wide conditional appearance.
 ///
 /// The rule of `findings/conditional-appearance.md`: the subtree renamed to
 /// `conditionalAppearance`, `dcsset:` dropped from element names and
-/// `xsi:type` values, indentation relative to the subtree, CRLF, and a
-/// `style:<Name>` the configuration declares rewritten to `0:<its uuid>`;
-/// wrapped in the fixed ten-namespace `<Settings>` header.
-fn native_conditional_appearance_settings(
-    subtree: &str,
-    source: Option<&dyn MetadataSource>,
-) -> Result<String> {
+/// `xsi:type` values, indentation relative to the subtree and CRLF inside
+/// the fixed ten-namespace `<Settings>` header. Style references have
+/// already been resolved in the enclosing form's namespace scope.
+fn native_conditional_appearance_settings(subtree: &str) -> Result<String> {
     const HEADER: &str = concat!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
         "<Settings xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" ",
@@ -8684,41 +8732,7 @@ fn native_conditional_appearance_settings(
         };
         lines.push(line);
     }
-    let mut body = lines.join("\r\n");
-    body = body
-        .replace("<ConditionalAppearance>", "<conditionalAppearance>")
-        .replace("</ConditionalAppearance>", "</conditionalAppearance>")
-        .replace("<dcsset:", "<")
-        .replace("</dcsset:", "</")
-        .replace("xsi:type=\"dcsset:", "xsi:type=\"");
-    // `style:<Name>` in a colour's text and in a font's `ref`.
-    let mut out = String::with_capacity(body.len());
-    let mut rest = body.as_str();
-    while let Some(at) = rest.find("style:") {
-        let (before, after) = rest.split_at(at);
-        out.push_str(before);
-        let name_len = after["style:".len()..]
-            .find(['<', '"'])
-            .ok_or_else(|| anyhow!("a conditional appearance style reference does not end"))?;
-        let name = &after["style:".len().."style:".len() + name_len];
-        let declared = source.and_then(|source| {
-            source
-                .resolve_style_item_uuid(&format!("StyleItem.{name}"))
-                .ok()
-        });
-        match declared {
-            Some(uuid) => {
-                out.push_str("0:");
-                out.push_str(&uuid);
-            }
-            None => {
-                out.push_str("style:");
-                out.push_str(name);
-            }
-        }
-        rest = &after["style:".len() + name_len..];
-    }
-    out.push_str(rest);
+    let out = ibcmd_xml::appearance_styles::settings_body(&lines.join("\r\n"));
     let document = format!("{HEADER}{out}\r\n</Settings>");
     Ok(format!(
         "{{#base64:{}}}",
@@ -9447,6 +9461,13 @@ fn format_native_form_body_with_bindings(
         && let Some(configuration) = source.configuration_uuid()
     {
         defaults.initialize_report(properties, &configuration, script);
+    } else if defaults.fresh_ordinary
+        && properties.report_form_type.is_some()
+        && source.is_some_and(MetadataSource::requires_resolved_names)
+    {
+        return Err(anyhow!(
+            "cannot initialize report form from published Configuration.xml"
+        ));
     }
     let root_bag = native_root_property_bag(
         properties,
@@ -9851,7 +9872,7 @@ fn format_native_form_body_with_bindings(
             .attributes_conditional_appearance_source
             .as_deref()
         {
-            Some(subtree) => native_conditional_appearance_settings(subtree, source)?,
+            Some(subtree) => native_conditional_appearance_settings(subtree)?,
             None => NATIVE_EMPTY_SETTINGS.to_string(),
         },
     ))
@@ -9871,6 +9892,8 @@ fn compile_native_form_body_8_3_inner(
     defaults: RootPatchDefaults,
 ) -> Result<String> {
     validate_form_xml_document(form_xml)?;
+    let resolved = resolve_appearance_styles(std::str::from_utf8(form_xml)?, source)?;
+    let form_xml = resolved.as_bytes();
     let properties = if inherited_form.is_some() {
         parse_writable_form(form_xml)?
     } else {
@@ -11249,8 +11272,7 @@ fn parse_form_properties(xml: &[u8], mode: FormReadMode) -> Result<FormXmlBodyPr
             DcsChildParseOutcome::Typed(value) => Some(value),
             DcsChildParseOutcome::Unsupported(_) | DcsChildParseOutcome::Absent => None,
         };
-    let attributes_conditional_appearance_source =
-        form_attributes_conditional_appearance_source(xml);
+    let attributes_conditional_appearance_source = ibcmd_xml::appearance_styles::form_section(xml);
     let mut reader = quick_xml::NsReader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut path = Vec::<String>::new();

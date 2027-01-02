@@ -35,6 +35,16 @@ pub trait MetadataSource: std::fmt::Debug + Send + Sync {
     /// The root of the tree: the folder that holds `Configuration.xml`.
     fn source_root(&self) -> &Path;
 
+    /// A partial write must resolve hidden state against the published graph.
+    fn requires_resolved_names(&self) -> bool {
+        false
+    }
+
+    /// A literal appearance style already exported for the form being rebuilt.
+    fn previous_form_style(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The bytes of a source file, a path under the root: shared when the
     /// source holds them in memory, else read for the caller.
     fn read_source(&self, path: &Path) -> std::io::Result<SourceBytes>;

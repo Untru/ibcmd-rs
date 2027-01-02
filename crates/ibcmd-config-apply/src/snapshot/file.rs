@@ -190,12 +190,23 @@ pub fn read(session: &mut WriteSession) -> Result<FileSnapshot> {
 /// Same descriptor-owned physical preimages for ordinary selected staging.
 /// Its source planner checks native map dialect independently of apply.
 pub fn read_for_selected_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
+    let result = read_classic_stage(session)?;
+    result.configuration.validate_selected_storage()?;
+    Ok(result)
+}
+
+/// A partial ConfigSave edit preserves the existing schema and its indexes.
+pub fn read_for_partial_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
+    let result = read_classic_stage(session)?;
+    result.configuration.validate_partial_file_storage()?;
+    Ok(result)
+}
+
+fn read_classic_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
     session
         .configuration_storage()?
         .require_classic_operation("Частичная загрузка файлов")?;
-    let result = read_physical(session)?;
-    result.configuration.validate_selected_storage()?;
-    Ok(result)
+    read_physical(session)
 }
 
 /// Full physical source for a CF replacement. Unlike an apply, a load
@@ -398,6 +409,143 @@ pub(crate) fn read_services(
 mod tests {
     use super::*;
     use ibcmd_filedb::Field;
+    use ibcmd_restructure_engine::restructure::storage;
+
+    const EXTENDED_EMPTY: &[u8] = b"\xef\xbb\xbf{0,\r\n{0},0}";
+    const INDEXED: &str = concat!(
+        "\u{feff}{0,{1,",
+        r#"{"AccumRg7","N",7,"",{1,{"Fld8",0,{1,{"N",10,0,"",0}},"",0}},{0},"#,
+        r#"{1,{"Additional1",0,{1,"Fld8"},0,0,0,{0},1,1,""}},"#,
+        r#"1,"S",{0},{0},"",0,1,"NewGen.AdditionalIndexes","Additional1",{0}}},9}"#,
+    );
+
+    fn source(schema: &[u8], marker: &[u8]) -> ConfigurationSnapshot {
+        ConfigurationSnapshot {
+            active: vec![StoredRow {
+                name: "version".into(),
+                part: 0,
+                creation: StoredTimestamp::File([0; 7]),
+                modified: StoredTimestamp::File([0; 7]),
+                attributes: 0,
+                data_size: 1,
+                bytes: vec![1],
+            }],
+            staged: vec![],
+            params: vec![],
+            files: vec![],
+            published_schema: schema.to_vec(),
+            schema_storage: vec![SchemaState {
+                id: 0,
+                status: storage::STATUS_IDLE,
+                current_schema: schema.to_vec(),
+                new_generation_created: marker.to_vec(),
+                new_generation_dropped: marker.to_vec(),
+            }],
+        }
+    }
+
+    #[test]
+    fn an_extended_additional_index_is_settled_only_for_partial_file_staging() {
+        let mut s = source(INDEXED.as_bytes(), EXTENDED_EMPTY);
+        s.validate_partial_file_storage().unwrap();
+        assert!(s.validate_selected_storage().is_err());
+        assert!(s.validate_schema().is_err());
+        assert!(crate::config_reset::require_ordinary_stage_context(&s).is_err());
+
+        s.published_schema.push(b' ');
+        assert!(s.validate_partial_file_storage().is_err());
+        s.published_schema.pop().unwrap();
+        s.params = s.active.clone();
+        s.params[0].name = "probe_dynupdate_history".into();
+        assert!(s.validate_partial_file_storage().is_err());
+        s.params.clear();
+        s.active[0].name = "DynamicallyUpdated".into();
+        assert!(s.validate_partial_file_storage().is_err());
+    }
+
+    #[test]
+    fn the_file_exception_needs_a_single_applied_main_and_no_stage() {
+        let mut s = source(INDEXED.as_bytes(), EXTENDED_EMPTY);
+        s.staged = s.active.clone();
+        assert!(s.validate_partial_file_storage().is_err());
+        s.staged.clear();
+        let mut extension = s.schema_storage[0].clone();
+        extension.id = 1;
+        extension.current_schema = EXTENDED_EMPTY.to_vec();
+        s.schema_storage.push(extension);
+        assert!(s.validate_partial_file_storage().is_err());
+        s.schema_storage.truncate(1);
+        s.active.clear();
+        assert!(s.validate_partial_file_storage().is_err());
+    }
+
+    #[test]
+    fn a_matching_published_schema_does_not_prove_a_generation_finished() {
+        let classic = br#"{0,{1,{"T","N",7,"",{0},{0},{0},1,"R",{0},{0},"",0,0}}}"#;
+        let extended = br#"{0,{1,{"T","N",7,"",{0},{0},{0},1,"R",{0},{0},"",0,0,{0}}},1}"#;
+        for (schema, marker) in [
+            (storage::EMPTY_GENERATION, storage::EMPTY_GENERATION),
+            (classic.as_slice(), storage::EMPTY_GENERATION),
+            (extended.as_slice(), EXTENDED_EMPTY),
+            (INDEXED.as_bytes(), EXTENDED_EMPTY),
+        ] {
+            let s = source(schema, marker);
+            s.validate_partial_file_storage().unwrap();
+            for status in [
+                storage::STATUS_CREATED,
+                storage::STATUS_LOADED,
+                storage::STATUS_DROPPED,
+            ] {
+                let mut busy = s.clone();
+                busy.schema_storage[0].status = status;
+                assert!(busy.validate_partial_file_storage().is_err());
+            }
+            for bad in [classic.as_slice(), extended.as_slice(), b"", b"{0,{0},1}"] {
+                let mut busy = s.clone();
+                busy.schema_storage[0].new_generation_created = bad.to_vec();
+                assert!(busy.validate_partial_file_storage().is_err());
+                busy.schema_storage[0].status = storage::STATUS_CREATED;
+                assert!(busy.validate_partial_file_storage().is_err());
+                let mut dropped = s.clone();
+                dropped.schema_storage[0].new_generation_dropped = bad.to_vec();
+                assert!(dropped.validate_partial_file_storage().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn file_staging_refuses_mixed_markers_and_unproven_index_shapes() {
+        for schema in [
+            INDEXED.replace("\"N\",7,\"\"", "\"N\",7,0"),
+            INDEXED.replace("NewGen.AdditionalIndexes", "Unknown"),
+            INDEXED.replace("Additional1", "Additional2"),
+            INDEXED.replace("1,\"NewGen.", "0,\"NewGen."),
+            INDEXED.replace("{1,{\"Additional1\"", "{2,{\"Additional1\""),
+            INDEXED.replace("1,\"Fld8\"", "1,\"Missing\""),
+            INDEXED.replace("{0},1,1,\"\"", "{1,\"Fld8\"},1,1,\"\""),
+            INDEXED.replace(",1,1,\"\"", ",0,0,\"\""),
+            INDEXED.replace(",1,1,\"\"", ",1,1,\"unknown\""),
+            INDEXED.replace(",{0}}},9", ",{1}}},9"),
+            INDEXED.replace("},9}", "},0}"),
+            INDEXED.replace("{0,{1,", "{0,,{1,"),
+        ] {
+            let s = source(schema.as_bytes(), EXTENDED_EMPTY);
+            assert!(s.validate_partial_file_storage().is_err(), "{schema}");
+        }
+        for (schema, wrong) in [
+            (INDEXED.as_bytes(), storage::EMPTY_GENERATION),
+            (storage::EMPTY_GENERATION, EXTENDED_EMPTY),
+        ] {
+            assert!(
+                source(schema, wrong)
+                    .validate_partial_file_storage()
+                    .is_err()
+            );
+        }
+        let mut mixed = source(INDEXED.as_bytes(), EXTENDED_EMPTY);
+        mixed.schema_storage[0].new_generation_dropped = storage::EMPTY_GENERATION.to_vec();
+        assert!(mixed.validate_partial_file_storage().is_err());
+    }
 
     fn table() -> Table {
         let fields = [
