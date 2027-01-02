@@ -2465,12 +2465,9 @@ pub(crate) struct StubRows {
     pub failures: Vec<EmptyStageFailure>,
 }
 
-/// The entries of `ConfigDumpInfo.xml` that may name a content-free row:
-/// top-level entries (they carry a configVersion; the nested ones are
-/// children inside their parent's descriptor) of a part `StubPart` knows.
-/// A tree without the file has none.
+/// Only direct children of ConfigVersions can describe an emptied part.
+/// A nested attribute named Help belongs to the descriptor itself.
 fn dump_info_stub_candidates(root: &Path) -> Result<Vec<(String, String, StubPart)>> {
-    use quick_xml::events::Event;
     let path = root.join("ConfigDumpInfo.xml");
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -2479,39 +2476,16 @@ fn dump_info_stub_candidates(root: &Path) -> Result<Vec<(String, String, StubPar
             return Err(error).with_context(|| format!("failed to read {}", path.display()));
         }
     };
-    let mut reader = quick_xml::Reader::from_reader(bytes.as_slice());
-    let mut buffer = Vec::new();
-    let mut out = Vec::new();
-    loop {
-        let event = reader
-            .read_event_into(&mut buffer)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
-        match event {
-            Event::Start(element) | Event::Empty(element)
-                if element.local_name().as_ref() == b"Metadata" =>
-            {
-                let (mut name, mut id, mut versioned) = (None, None, false);
-                for attribute in element.attributes().flatten() {
-                    let value = || String::from_utf8_lossy(&attribute.value).into_owned();
-                    match attribute.key.local_name().as_ref() {
-                        b"name" => name = Some(value()),
-                        b"id" => id = Some(value().to_ascii_lowercase()),
-                        b"configVersion" => versioned = true,
-                        _ => {}
-                    }
-                }
-                if let (true, Some(name), Some(id)) = (versioned, name, id)
-                    && let Some(part) = StubPart::of_dump_info_name(&name)
-                {
-                    out.push((name, id, part));
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buffer.clear();
-    }
-    Ok(out)
+    let info = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&bytes)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    Ok(info
+        .entries
+        .into_iter()
+        .filter_map(|entry| {
+            let part = StubPart::of_dump_info_name(&entry.name)?;
+            Some((entry.name, entry.id.to_ascii_lowercase(), part))
+        })
+        .collect())
 }
 
 /// The content-free rows `ConfigDumpInfo.xml` lists and nothing produced
@@ -2764,7 +2738,7 @@ mod tests {
              \t\t<Metadata name=\"Catalog.A\" id=\"aaaaaaaa-0000-4000-8000-000000000001\" configVersion=\"01\">\n\
              \t\t\t<Metadata name=\"Catalog.A.Attribute.Help\" id=\"bbbbbbbb-0000-4000-8000-000000000001\"/>\n\
              \t\t</Metadata>\n\
-             \t\t<Metadata name=\"Catalog.A.Help\" id=\"AAAAAAAA-0000-4000-8000-000000000001.0\" configVersion=\"02\"/>\n\
+             \t\t<Metadata name=\"Catalog.A.Help\" id=\"AAAAAAAA-0000-4000-8000-000000000001.1\"/>\n\
              \t\t<Metadata name=\"Catalog.A.Predefined\" id=\"aaaaaaaa-0000-4000-8000-000000000001.1c\" configVersion=\"03\"/>\n\
              \t\t<Metadata name=\"Catalog.A.Form.F\" id=\"cccccccc-0000-4000-8000-000000000001\" configVersion=\"04\"/>\n\
              \t\t<Metadata name=\"Catalog.A.Form.F.Form\" id=\"cccccccc-0000-4000-8000-000000000001.0\" configVersion=\"05\"/>\n\
@@ -2783,7 +2757,7 @@ mod tests {
         assert_eq!(
             found,
             vec![
-                ("aaaaaaaa-0000-4000-8000-000000000001.0", StubPart::Help),
+                ("aaaaaaaa-0000-4000-8000-000000000001.1", StubPart::Help),
                 (
                     "aaaaaaaa-0000-4000-8000-000000000001.1c",
                     StubPart::Predefined

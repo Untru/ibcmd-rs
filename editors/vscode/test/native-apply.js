@@ -164,7 +164,7 @@ const { RpcClient } = require("../out/rpc"),
       ...(
         await fs.readFile(path.join(dir, "ConfigDumpInfo.xml"), "utf8")
       ).matchAll(
-        /<Metadata name="([^"]+)" id="([^"]+)" configVersion="([^"]+)"/g,
+        /^\t\t<Metadata name="([^"]+)" id="([^"]+)"(?: configVersion="([^"]+)")?/gm,
       ),
     ].map((m) => ({ name: m[1], id: m[2], version: m[3] }));
   const a = await inventory(baseline),

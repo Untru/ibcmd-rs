@@ -777,21 +777,16 @@ impl Drop for Scratch {
     }
 }
 
-/// `id` → `configVersion` of every `<Metadata>` line of a ConfigDumpInfo.xml
-/// (empty when there is none: external objects keep no such file).
+/// Top-level IDs and their stamps. Keep an unstamped row distinct from
+/// a missing inventory so it cannot inherit a stale index stamp.
 pub(crate) fn config_versions(path: &Path) -> BTreeMap<String, String> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return BTreeMap::new();
-    };
-    let attribute = |line: &str, name: &str| {
-        let marker = format!(" {name}=\"");
-        let start = line.find(&marker)? + marker.len();
-        let end = start + line[start..].find('"')?;
-        Some(line[start..end].to_owned())
-    };
-    text.lines()
-        .filter(|line| line.trim_start().starts_with("<Metadata "))
-        .filter_map(|line| Some((attribute(line, "id")?, attribute(line, "configVersion")?)))
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(&bytes).ok())
+        .unwrap_or_default()
+        .entries
+        .into_iter()
+        .map(|entry| (entry.id, entry.config_version))
         .collect()
 }
 
@@ -1137,6 +1132,8 @@ fn report_module_edits(
         };
         report.applied.push(path.clone());
         if let (Some(tree), Some(base)) = (tree_versions.get(key), base_versions.get(key))
+            && !tree.is_empty()
+            && !base.is_empty()
             && tree != base
         {
             report.warnings.push(format!(
@@ -1875,6 +1872,22 @@ mod tests {
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn config_versions_keeps_unstamped_owners_without_their_children() {
+        let tree = tmp("unstamped");
+        write(
+            &tree,
+            CONFIG_DUMP_INFO,
+            r#"<ConfigDumpInfo format="Hierarchical" version="2.20"><ConfigVersions>
+<Metadata name="Catalog.A" id="a"><Metadata name="Catalog.A.Attribute.Help" id="b"/></Metadata>
+</ConfigVersions></ConfigDumpInfo>"#,
+        );
+        assert_eq!(
+            config_versions(&tree.join(CONFIG_DUMP_INFO)),
+            BTreeMap::from([("a".to_owned(), String::new())])
+        );
     }
 
     fn diff(changed: &[&str], added: &[&str], removed: &[&str]) -> TreeDiff {

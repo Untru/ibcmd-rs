@@ -35,6 +35,114 @@ pub(crate) use coverage_compare::{
     TempDirectory, cf_export, cf_export_with_selector, decode_base64, read_tree,
 };
 
+// The coverage tree comparison excludes ConfigDumpInfo. Native 8.3.27.2214
+// loads this shorter count with all rows present, but no configVersion on
+// the suffix. The saved database has the same XML and explicit nil stamps.
+#[test]
+fn cf_inventory_keeps_uncounted_catalog_children_and_bodies() {
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_module_blob::{deflate_raw, inflate_raw};
+    use ibcmd_restructure::brace::{Brace, parse_row, serialize_row};
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+    use ibcmd_xml::config_dump_info::ConfigDumpInfo;
+
+    let set = coverage_paths::root().join("coverage/8.3.27.2214/corpus-reference-network");
+    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        std::io::Cursor::new(cf),
+        ResourceLimits::default(),
+        StorageProfileId::parse("storage:cf-cli").unwrap(),
+    )
+    .unwrap();
+    let catalog = "84e6a4df-ddd4-5999-aed4-b44383ba0cf7";
+    let temp = TempDirectory::new();
+    for variant in ["short", "nil"] {
+        let mut elements = Vec::new();
+        for entry in archive.entries() {
+            let mut data = entry.payload().to_vec();
+            if entry.name() == "versions" {
+                let mut row = parse_row(&inflate_raw(&data).unwrap()).unwrap();
+                let fields = row.as_list_mut().unwrap();
+                let count = fields[2..]
+                    .chunks_exact(2)
+                    .position(|pair| pair[0].as_str() == Some(catalog))
+                    .unwrap();
+                assert_eq!(count, 10);
+                if variant == "short" {
+                    fields[1] = Brace::atom(count);
+                } else {
+                    for pair in fields[2..].chunks_exact_mut(2).skip(count) {
+                        pair[1] = Brace::nil_uuid();
+                    }
+                }
+                data = deflate_raw(&serialize_row(&row)).unwrap();
+            }
+            elements.push(Format15Element::named(entry.name(), Some(data)));
+        }
+        let file = temp.0.join(format!("{variant}.cf"));
+        let tree = temp.0.join(variant);
+        let bytes = write_format15_to_vec(&Format15Document::new(7, elements)).unwrap();
+        fs::write(&file, bytes).unwrap();
+        cf_export(&file, &tree, "2.20").unwrap();
+        assert!(tree.join("Catalogs/CovNetworkConsumer.xml").is_file());
+        let bytes = fs::read(tree.join(DUMP_INFO)).unwrap();
+        let info = ConfigDumpInfo::parse(&bytes).unwrap();
+        assert_eq!(info.entries.len(), 20);
+        let xml = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(xml.matches(" configVersion=").count(), 9);
+        let owner = info.entries.iter().find(|e| e.id == catalog).unwrap();
+        assert!(owner.config_version.is_empty());
+        assert_eq!(owner.children.len(), 1);
+        assert_eq!(
+            owner.children[0].name,
+            "Catalog.CovNetworkConsumer.Attribute.Mixed"
+        );
+        assert!(info.entries.iter().any(|e| {
+            e.name == "CommonModule.CovHandlers.Module" && e.config_version.is_empty()
+        }));
+        // Native 8.3.27.2214 create --load --apply, then config export.
+        // Saving and loading again produced the same 3,288 bytes.
+        assert_eq!(
+            sha256_hex(&bytes),
+            "5b84e90a326878f7c275bdb7c477f8e8c61cd4e96ac5d55725c1ceb07bd368c3"
+        );
+        // Native 8.5.1 keeps the same omissions. 8.5.4 derives the
+        // missing stamps from the uncompressed object bodies.
+        for (version, expected) in [
+            (
+                "2.21",
+                "d0b20725354483886b3be0f80b0b1466cd01665397058a80d3bdd4294394fe50",
+            ),
+            (
+                "2.22",
+                "78cdf7e2a83c108194fd12e9e30e0efe9afa529c9f98adf2e34e6a532e43067d",
+            ),
+        ] {
+            let out = temp.0.join(format!("{variant}-{version}"));
+            cf_export(&file, &out, version).unwrap();
+            let bytes = fs::read(out.join(DUMP_INFO)).unwrap();
+            assert_eq!(sha256_hex(&bytes), expected, "{variant} {version}");
+        }
+    }
+}
+
+#[test]
+fn native_archive_with_one_uncounted_form_body_keeps_its_inventory_entry() {
+    let set = coverage_paths::root().join("coverage/8.3.27.2214/corpus-managed-forms");
+    let cf = decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap());
+    let temp = TempDirectory::new();
+    let file = temp.0.join("forms.cf");
+    let tree = temp.0.join("xml");
+    fs::write(&file, cf).unwrap();
+    cf_export(&file, &tree, "2.20").unwrap();
+    // Native 8.3.27.2214 lists all 48 rows and stamps 47 of them.
+    let bytes = fs::read(tree.join(DUMP_INFO)).unwrap();
+    assert_eq!(
+        sha256_hex(&bytes),
+        "a62cfff9eb3cdc8ebab482b2118eaa059ba3aa9e43241e91373dc54e5ab51b5a"
+    );
+}
+
 // A saved process with no child edits takes the base-preserving descriptor
 // path. Compare the stored row as well as its projection: a self-roundtrip
 // alone would miss rewriting an unrelated slot.

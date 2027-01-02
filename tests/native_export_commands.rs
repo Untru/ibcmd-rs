@@ -907,7 +907,7 @@ fn object_root_and_ancestor_links_are_rejected_before_any_target_file_changes() 
 #[test]
 fn sync_with_equal_versions_skips_conversion_and_preserves_local_edits() {
     let (root, db) = lab("sync-edited-descriptor");
-    assert_unchanged_sync(&root, &db, None);
+    assert_unchanged_sync(&root, &db, None, None);
 }
 
 #[test]
@@ -960,11 +960,44 @@ fn check_unknown_tail(id: &str) {
 }
 
 #[test]
+fn sync_matches_a_stored_row_with_a_nil_version_and_keeps_local_edits() {
+    use ibcmd_rs::metadata_model::brace::Brace;
+
+    let (root, db) = lab("sync-nil");
+    let language = "9a236262-c0b7-41e5-a4f6-48c9778f198e";
+    mutate_descriptor(&db, "versions", |versions| {
+        let pair = versions.as_list_mut().unwrap()[2..]
+            .chunks_exact_mut(2)
+            .find(|pair| pair[0].as_str() == Some(language))
+            .unwrap();
+        pair[1] = Brace::nil_uuid();
+    });
+    let out = root.join("tree");
+    ok(&run(&db, &[], &[out.clone().into_os_string()]));
+    let info = fs::read_to_string(out.join("ConfigDumpInfo.xml")).unwrap();
+    let line = info.lines().find(|line| line.contains(language)).unwrap();
+    assert!(!line.contains("configVersion"), "{line}");
+    fs::write(out.join("Languages/English.xml"), "local edit").unwrap();
+    let before = tree(&out);
+    ok(&run(&db, &["--sync"], &[out.clone().into_os_string()]));
+    assert_eq!(tree(&out), before);
+}
+
+#[test]
 fn sync_skips_an_uncounted_versions_tail_when_the_inventory_matches() {
     const LANGUAGE: &str = "9a236262-c0b7-41e5-a4f6-48c9778f198e";
     let (root, db) = lab("sync-tail");
     move_to_uncounted_tail(&db, LANGUAGE);
-    assert_unchanged_sync(&root, &db, Some((LANGUAGE, "Languages/English.xml")));
+    assert_unchanged_sync(
+        &root,
+        &db,
+        Some((LANGUAGE, "Languages/English.xml")),
+        Some("uncounted_config_version"),
+    );
+    let report = fs::read(root.join("sync.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    let warnings = value["warnings"].to_string();
+    assert!(warnings.contains("uncounted_config_version") && warnings.contains(LANGUAGE));
 }
 
 fn move_to_uncounted_tail(db: &Path, id: &str) {
@@ -1006,12 +1039,30 @@ fn sync_skips_the_vendor_file_when_the_inventory_matches() {
         &root,
         &db,
         Some((VENDOR, "Ext/ParentConfigurations/Supplier.cf")),
+        None,
     );
 }
 
-fn assert_unchanged_sync(root: &Path, db: &Path, unlisted_file: Option<(&str, &str)>) {
+fn assert_unchanged_sync(
+    root: &Path,
+    db: &Path,
+    unlisted_file: Option<(&str, &str)>,
+    warning: Option<&str>,
+) {
+    let check = |output: &Output| {
+        if let Some(code) = warning {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert!(
+                stderr.contains(code) && stderr.contains(unlisted_file.unwrap().0),
+                "{stderr}"
+            );
+        } else {
+            ok(output);
+        }
+    };
     let out = root.join("tree");
-    ok(&run(db, &[], &[out.clone().into_os_string()]));
+    check(&run(db, &[], &[out.clone().into_os_string()]));
     assert!(!out.join("manifest.json").exists());
     let info = out.join("ConfigDumpInfo.xml");
     let stamp = fs::metadata(&info).unwrap().modified().unwrap();
@@ -1024,7 +1075,7 @@ fn assert_unchanged_sync(root: &Path, db: &Path, unlisted_file: Option<(&str, &s
     }
     let before = tree(&out);
     let report = root.join("sync.json");
-    ok(&run(
+    check(&run(
         db,
         &[],
         &[
@@ -1046,7 +1097,7 @@ fn assert_unchanged_sync(root: &Path, db: &Path, unlisted_file: Option<(&str, &s
         fs::rename(out.join("Configuration.xml"), root.join("edited.xml")).unwrap();
         let mut expected = before;
         expected.insert("Configuration.xml".to_owned(), original);
-        ok(&run(db, &["--sync"], &[out.clone().into_os_string()]));
+        check(&run(db, &["--sync"], &[out.clone().into_os_string()]));
         assert_eq!(tree(&out), expected);
     }
 }

@@ -642,43 +642,30 @@ fn config_dump_info(root: &Path) -> String {
     String::from_utf8(fs::read(root.join("ConfigDumpInfo.xml")).unwrap()).unwrap()
 }
 
-/// `(name, id)` of every row of a ConfigDumpInfo.xml (its top-level entries:
-/// the lines with a configVersion).
 fn entries(text: &str) -> Vec<(String, String)> {
-    let attribute = |line: &str, name: &str| {
-        let marker = format!(" {name}=\"");
-        let start = line.find(&marker)? + marker.len();
-        let end = start + line[start..].find('"')?;
-        Some(line[start..end].to_owned())
-    };
-    text.lines()
-        .filter(|line| line.contains(" configVersion=\""))
-        .map(|line| {
-            (
-                attribute(line, "name").unwrap(),
-                attribute(line, "id").unwrap(),
-            )
-        })
+    ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(text.as_bytes())
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| (entry.name, entry.id))
         .collect()
 }
 
 /// The ConfigDumpInfo.xml `text` with the configVersion of the row `id`
 /// moved: the base of a configuration where that row changed.
 fn with_version_moved(text: &str, id: &str) -> String {
-    text.lines()
-        .map(|line| {
-            if line.contains(&format!(" id=\"{id}\" ")) {
-                let at = line.find(" configVersion=\"").unwrap() + " configVersion=\"".len();
-                let mut line = line.to_owned();
-                let moved = if &line[at..at + 1] == "0" { "1" } else { "0" };
-                line.replace_range(at..at + 1, moved);
-                line
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut info = ibcmd_xml::config_dump_info::ConfigDumpInfo::parse(text.as_bytes()).unwrap();
+    let entry = info
+        .entries
+        .iter_mut()
+        .find(|entry| entry.id == id)
+        .unwrap();
+    entry.config_version = if entry.config_version.starts_with('1') {
+        "2".repeat(40)
+    } else {
+        "1".repeat(40)
+    };
+    String::from_utf8(info.to_native_bytes().unwrap()).unwrap()
 }
 
 /// Configurations of the fixtures (paths under `tests/fixtures`).
