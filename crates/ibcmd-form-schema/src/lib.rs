@@ -152,6 +152,11 @@ pub use ibcmd_format_schema::form::{
     FormTableMarkRequiredCompleteSchema,
 };
 
+/// Fresh attribute titles with measured UTF-16 escapes.
+pub fn attribute_title_uses_utf16_escapes(types: &[String]) -> bool {
+    matches!(types, [ty] if matches!(ty.as_str(), "xs:string" | "xs:boolean"))
+}
+
 /// Selection's boolean Use member in a settings-composer binding. Both
 /// public deep-binding native records store this member after Settings/Selection.
 pub const FORM_SETTINGS_SELECTION_USE_MEMBER: (&str, &str) = ("Use", "10000");

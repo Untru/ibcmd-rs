@@ -9363,7 +9363,7 @@ fn format_native_form_body_with_bindings(
     let mut attributes = String::new();
     for attribute in &properties.attributes {
         let pattern = format_form_attribute_type_pattern(attribute, source)?;
-        let title = format_form_title_value(&attribute.title);
+        let title = format_form_attribute_title(attribute, fresh_layout);
         // Member 13 is the column count and members 14.. the column records;
         // `format_form_attribute` reads both off this vector.
         let mut columns = Vec::with_capacity(attribute.columns.len());
@@ -19782,12 +19782,27 @@ fn form_text_chunk(text: &quick_xml::events::BytesText<'_>, path: &[String]) -> 
 }
 
 fn format_form_title_value(title: &[LocalizedString]) -> String {
+    format_form_title_with(title, format_1c_string)
+}
+
+fn format_form_attribute_title(attribute: &FormXmlAttribute, fresh: bool) -> String {
+    if fresh
+        && attribute.type_sets.is_empty()
+        && ibcmd_form_schema::attribute_title_uses_utf16_escapes(&attribute.types)
+    {
+        format_form_title_with(&attribute.title, ibcmd_1c_text::format_1c_string_utf16)
+    } else {
+        format_form_title_value(&attribute.title)
+    }
+}
+
+fn format_form_title_with(title: &[LocalizedString], quote: fn(&str) -> String) -> String {
     let mut output = format!("{{1,{}", title.len());
     for value in title {
         output.push_str(",{");
         output.push_str(&format_1c_string(&value.lang));
         output.push(',');
-        output.push_str(&format_1c_string(&value.content));
+        output.push_str(&quote(&value.content));
         output.push('}');
     }
     output.push('}');
@@ -29601,6 +29616,31 @@ mod tests {
         ]);
 
         assert!(form_item_asset_test_owners(&text).is_empty());
+    }
+
+    #[test]
+    fn fresh_attribute_title_escapes_both_utf16_units() -> anyhow::Result<()> {
+        for ty in ["xs:string", "xs:boolean"] {
+            let xml = format!(
+                "{FORM_XML_HEAD}<Attributes><Attribute name='Note' id='1'>\
+                 <Title><v8:item><v8:lang>en</v8:lang><v8:content>A\"🚀,B</v8:content>\
+                 </v8:item></Title><Type><v8:Type>{ty}</v8:Type></Type></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let attribute = &props.attributes[0];
+            let title = super::format_form_attribute_title(attribute, true);
+            assert_eq!(title, r#"{1,1,{"en","A"""\d83d"\de80,B"}}"#);
+            let stored = super::form::load_8_5_1::format_8_3_form_storage(&title)?;
+            assert_eq!(
+                ibcmd_form_body::form_body::parse_form_localized_strings(&stored),
+                [("en".to_owned(), "A\"🚀,B".to_owned())]
+            );
+            assert_eq!(
+                super::format_form_attribute_title(attribute, false),
+                r#"{1,1,{"en","A""🚀,B"}}"#
+            );
+        }
+        Ok(())
     }
 
     #[test]
