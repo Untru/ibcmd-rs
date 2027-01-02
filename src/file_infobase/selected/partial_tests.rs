@@ -583,6 +583,21 @@ fn partial_help_warns_for_a_missing_attachment_directory_only_on_the_rebuilt_row
     fs::create_dir_all(sparse.join(&image).parent().unwrap())?;
     let error = partial(&sparse, &[&page], &before).unwrap_err();
     assert!(error.to_string().contains(&image), "{error:#}");
+    for build in ["8.5.1.1621", "8.5.4.2145"] {
+        let target = crate::platform::parse(build)?;
+        let files = partial::export_before(&before, target.xml_version())?;
+        assert!(files.contains_key(&image));
+        let sparse = TestScratch::new("partial-help");
+        fs::create_dir_all(sparse.join(folder))?;
+        let index = format!("{folder}.xml");
+        for path in [DESCRIPTOR, &index, &page] {
+            fs::write(sparse.join(path), files[path].as_slice())?;
+        }
+        let stage = partial_on(&sparse, &[&index], &before, target)?;
+        let check = stage.verification.unwrap();
+        assert_eq!(check.checked_files + 1, files.len());
+        assert!(check.warnings.iter().any(|w| w.contains(&image)), "{build}");
+    }
     Ok(())
 }
 
