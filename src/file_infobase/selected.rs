@@ -491,6 +491,7 @@ fn plan_stage(
             kind: crate::mssql::StageKind::SparsePatch,
             source_root: source.held.canonical_root(),
             tree: crate::mssql::TreeFiles::Held(&originals),
+            added_forms: &[],
             removed: &[],
             path_prefix: source.selection.files(),
             source_version: Some(source.version),

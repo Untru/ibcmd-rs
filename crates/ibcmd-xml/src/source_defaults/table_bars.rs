@@ -1,5 +1,6 @@
 //! Source-side projection of revision 73 table command bars.
 use super::{QName, XmlElement, XmlNode, attr, elements, namespace, scalar};
+use crate::metadata::PackageIntent;
 use crate::{LexicalPolicy, XmlReader, XmlWriter};
 use ibcmd_form_schema::{FormFieldSchema, TableCommandBar, is_form_child_item_xml_tag};
 use ibcmd_schema::metadata_record_upgrades::ConfigurationScriptVariant;
@@ -20,35 +21,56 @@ fn modern_form_version(root: &XmlElement) -> Option<&str> {
 }
 
 pub(crate) fn project_table_bars(root: &XmlElement) -> Option<XmlElement> {
-    project(root, "", modern_form_version(root)?, 0, &mut |_, _| None)
+    project(root, "", modern_form_version(root)?, 0, &mut |_| None)
 }
 
-fn script_variant(bytes: &[u8]) -> Option<ConfigurationScriptVariant> {
+/// A local table name needs only the script language. No configuration
+/// identity or inherited declarations are inferred from an extension.
+pub fn table_bar_script(bytes: &[u8]) -> Option<(PackageIntent, ConfigurationScriptVariant)> {
     let xml = XmlReader::from_slice(bytes).ok()?;
-    if crate::metadata::inspect_package_intent(&xml).ok()??
-        != crate::metadata::PackageIntent::Configuration
-    {
+    let intent = crate::metadata::inspect_package_intent(&xml).ok()??;
+    if !matches!(
+        intent,
+        PackageIntent::Configuration | PackageIntent::Extension
+    ) {
         return None;
     }
     let configuration = elements(xml.root()).next()?;
     let properties = elements(configuration).find(|e| e.name().raw() == "Properties")?;
-    ConfigurationScriptVariant::from_metadata_name(scalar(properties, "ScriptVariant")?)
+    Some((
+        intent,
+        ConfigurationScriptVariant::from_metadata_name(scalar(properties, "ScriptVariant")?)?,
+    ))
 }
 
-/// Fresh ordinary imports alone can synthesize an anonymous bar. Use the
-/// source configuration and control IDs, never the proposed output.
+/// Derive anonymous bars solely from the fresh source and its configuration.
 pub fn project_generated_table_bars(
     expected: &[u8],
     configuration: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    generated_bars(expected, configuration, PackageIntent::Configuration)
+}
+
+/// The caller verifies that the extension owns the form.
+pub fn project_extension_table_bars(
+    expected: &[u8],
+    configuration: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    generated_bars(expected, configuration, PackageIntent::Extension)
+}
+
+fn generated_bars(
+    expected: &[u8],
+    configuration: impl FnOnce() -> Option<Vec<u8>>,
+    package: PackageIntent,
 ) -> Option<Vec<u8>> {
     let xml = XmlReader::from_slice(expected).ok()?;
     let root = xml.root();
     let version = modern_form_version(root)?;
     let mut configuration = Some(configuration);
     let mut numbering = None;
-    let mut generate = |table: &XmlElement, parent: &str| {
-        if !FormFieldSchema::has_common_header(parent)
-            || elements(table).any(|e| e.name().local() == "AutoCommandBar")
+    let mut generate = |table: &XmlElement| {
+        if elements(table).any(|e| e.name().local() == "AutoCommandBar")
             || !elements(table).any(|e| {
                 e.name().raw() == "ContextMenu" && namespace(e).is_none_or(|ns| ns == FORM)
             })
@@ -58,7 +80,11 @@ pub fn project_generated_table_bars(
         let table_name = attr(table, "name").filter(|s| !s.is_empty())?;
         attr(table, "id")?.parse::<u64>().ok()?;
         if let Some(read) = configuration.take() {
-            numbering = Some((script_variant(&read()?)?, super::max_item_id(root)?));
+            let (intent, script) = table_bar_script(&read()?)?;
+            if intent != package {
+                return None;
+            }
+            numbering = Some((script, super::max_item_id(root, true)?));
         }
         let (script, id) = numbering.as_mut()?;
         let name = ibcmd_schema::form_source_defaults::implicit_table_bar_name(table_name, *script);
@@ -76,7 +102,7 @@ fn project(
     parent: &str,
     version: &str,
     depth: usize,
-    generate: &mut impl FnMut(&XmlElement, &str) -> Option<XmlNode>,
+    generate: &mut impl FnMut(&XmlElement) -> Option<XmlNode>,
 ) -> Option<XmlElement> {
     if depth > 100 || namespace(e).is_some_and(|ns| ns != FORM) || attr(e, "xml:space").is_some() {
         return None;
@@ -87,11 +113,7 @@ fn project(
         tag => tag,
     };
     // Reserve the bar's ID before descending into columns.
-    let generated = if tag == "Table" {
-        generate(e, parent)
-    } else {
-        None
-    };
+    let generated = if tag == "Table" { generate(e) } else { None };
     let mut children = None;
     for (i, node) in e.children().iter().enumerate() {
         let XmlNode::Element(child) = node else {
@@ -185,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_bars_require_a_fresh_field_table_and_a_known_ordinary_script() {
+    fn generated_bars_require_a_menu_and_a_known_ordinary_script() {
         let project = |source: &str, properties: &str| {
             project_generated_table_bars(source.as_bytes(), || {
                 Some(format!(
@@ -226,9 +248,26 @@ mod tests {
             )
             .is_none()
         );
+        for version in ["2.21", "2.22"] {
+            for id in ["0", "2"] {
+                let plain = form(
+                    version,
+                    &grid.replace(r#"id="2""#, &format!(r#"id="{id}""#)),
+                );
+                let output = plain.replace(
+                    "</Table>",
+                    r#"<AutoCommandBar name="GridCommandBar" id="4"/></Table>"#,
+                );
+                assert!(crate::equal_ignoring_source_formatting(
+                    &project(&plain, english).unwrap(),
+                    output.as_bytes()
+                ));
+            }
+        }
+        assert!(project(&source.replace(r#"id="3""#, r#"id="0""#), english).is_none());
         for invalid in [
             form("2.20", &field),
-            form("2.21", grid),
+            form("2.21", &grid.replace("ContextMenu", "ExtendedTooltip")),
             source.replace("<GanttChartField ", "<GanttChartField xmlns='urn:foreign' "),
             source.replace("</Form>", "<BaseForm/></Form>"),
             source.replace("ContextMenu", "AutoCommandBar"),

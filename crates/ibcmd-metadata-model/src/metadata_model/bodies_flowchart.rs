@@ -3,9 +3,9 @@
 //! `Ext/Template.xml` (with the pictures under `Ext/Template/Items`) -> its
 //! `<uuid>.0` row. Both are stored in one grammar.
 //!
-//! `{5,{<scheme>},N,<code>,<item>...,N}`: the scheme (background, grid, print
+//! `{5,{<scheme>},N,<code>,<item>...,counter}`: the scheme (background, grid, print
 //! parameters), then each item as its kind code and record, in document
-//! order, then the item count again. The grammar is the one the exporter
+//! order, then the allocation counter. The grammar is the one the exporter
 //! reads (`mssql_dump::parse_business_process_flowchart_text_with_types`);
 //! what the XML does not spell -- the outline points of a shape, the kind
 //! constants of each record, the true-branch mark of a line -- is measured
@@ -26,9 +26,8 @@
 //! - an inline picture (`<Abs>`) is the file beside the scheme, stored as
 //!   base64 in lines of 64 separated by CR CR LF.
 //!
-//! The record closes with a counter the XML does not carry: the item count
-//! for a scheme never edited after deletions (18 of 20 flowcharts, 29 of 64
-//! templates of ERP УХ); the others count deleted items too.
+//! Import allocates a number before installing each item's XML id. An id
+//! already installed can therefore make a later allocation skip a number.
 
 mod picture;
 mod route;
@@ -37,6 +36,7 @@ mod stored;
 
 pub use stored::{GraphicalLayout, validate_graphical_template};
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -131,10 +131,33 @@ fn scheme_row(
     let pictures = path.with_extension("").join("Items");
     let mut row = Flowchart::new(&schema, context, owner, pictures)?.to_brace()?;
     flowchart_strings(&mut row);
-    if stores_layout_8_5_1(context) {
+    if stores_layout_8_5_1(context) || context.source.is_fresh_import_2_21() {
         up_convert_primitives_8_5_1(&mut row);
     }
     Ok(Some(row))
+}
+
+#[derive(Default)]
+struct ItemCounter {
+    seen: BTreeSet<i64>,
+    value: i64,
+}
+
+impl ItemCounter {
+    fn register(&mut self, id: i64) -> bool {
+        self.value += 1;
+        while self.seen.contains(&self.value) {
+            self.value += 1;
+        }
+        self.seen.insert(id)
+    }
+
+    fn accepts(&self, trailer: usize) -> bool {
+        let count = self.seen.len();
+        trailer == count
+            || count.checked_add(1) == Some(trailer)
+            || usize::try_from(self.value) == Ok(trailer)
+    }
 }
 
 struct Flowchart<'a> {
@@ -248,12 +271,21 @@ impl<'a> Flowchart<'a> {
             brace_list![self.scheme()?],
             Brace::num(self.items.len() as i64),
         ];
+        let mut counter = ItemCounter::default();
         for item in &self.items {
-            let (kind_code, body) = self.item(item)?;
+            let id = number(item.attr("id").unwrap_or_default(), "item id")?;
+            let (kind_code, body) = self.item(item, id)?;
+            counter.register(id);
             top.push(Brace::num(kind_code));
             top.push(body);
         }
-        top.push(Brace::num(self.items.len() as i64));
+        let unique = counter.seen.len() == self.items.len();
+        let trailer = if unique && counter.seen.first().is_none_or(|&id| id >= 0) {
+            counter.value
+        } else {
+            self.items.len() as i64
+        };
+        top.push(Brace::num(trailer));
         Ok(Brace::List(top))
     }
 
@@ -537,11 +569,10 @@ impl<'a> Flowchart<'a> {
     }
 
     /// `{<code>,<record>}` of one item.
-    fn item(&self, item: &Element) -> Result<(i64, Brace)> {
+    fn item(&self, item: &Element, id: i64) -> Result<(i64, Brace)> {
         let properties = item
             .child("Properties")
             .ok_or_else(|| anyhow!("flowchart item without <Properties>"))?;
-        let id = number(item.attr("id").unwrap_or_default(), "item id")?;
         let base = brace_list![
             Brace::num(4),
             Brace::num(id),
@@ -990,6 +1021,50 @@ fn base64_lines(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    const DECORATION: &str = include_str!(
+        "../../../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/native/Catalogs/СхемыПроцессов/Templates/ШаблонЭлементаДекорация/Ext/Template.xml"
+    );
+
+    #[test]
+    fn route_only_accepts_larger_counters_explained_by_the_order() {
+        let mut ids = ItemCounter::default();
+        for id in [2, 4, 6, 8, 1] {
+            assert!(ids.register(id));
+        }
+        assert!(ids.accepts(5));
+        assert!(ids.accepts(6));
+        assert!(!ids.accepts(7));
+        assert!(ids.accepts(9));
+        assert!(!ids.accepts(10));
+        assert!(!ids.register(4));
+    }
+
+    #[test]
+    fn scheme_counter_skips_ids_already_seen_in_document_order() {
+        let context = DescriptorContext::with_files(Path::new("."), "2.20", &[]).unwrap();
+        let (head, rest) = DECORATION.split_once("<Items>").unwrap();
+        let (item, tail) = rest.split_once("</Items>").unwrap();
+        for (ids, expected) in [([1, 2, 3, 4], 4), ([1, 2, 4, 3], 5), ([2, 4, 1, 3], 6)] {
+            let items = ids
+                .map(|id| {
+                    item.replace("id=\"0\"", &format!("id=\"{id}\""))
+                        .replace("<Name>Декорация</Name>", &format!("<Name>Shape{id}</Name>"))
+                        .replace("<TabOrder>0", &format!("<TabOrder>{id}"))
+                })
+                .concat();
+            let xml = format!("{head}<Items>{items}</Items>{tail}");
+            let schema = parse_element_tree_raw_line_breaks(xml.as_bytes()).unwrap();
+            for owner in [SchemeOwner::BusinessProcess, SchemeOwner::Template] {
+                let row = Flowchart::new(&schema, &context, owner, PathBuf::new())
+                    .unwrap()
+                    .to_brace()
+                    .unwrap();
+                assert_eq!(row.at(&[2]).unwrap(), &Brace::num(4));
+                assert_eq!(row.as_list().unwrap().last(), Some(&Brace::num(expected)));
+            }
+        }
+    }
+
     #[test]
     fn graphical_schema_stores_a_common_picture_by_identity() {
         let root = std::env::temp_dir().join(format!("ibcmd-flowchart-{}", uuid::Uuid::new_v4()));
@@ -997,9 +1072,7 @@ mod tests {
         let template = root.join("CommonTemplates/T.xml");
         let body = template_body_path(&template);
         fs::create_dir_all(body.parent().unwrap()).unwrap();
-        let seed = include_str!(
-            "../../../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/native/Catalogs/СхемыПроцессов/Templates/ШаблонЭлементаДекорация/Ext/Template.xml"
-        );
+        let seed = DECORATION;
         let uuid = "11111111-2222-4222-8222-444444444444";
         let mut context = DescriptorContext::with_files(&root, "2.20", &[]).unwrap();
         let write = |reference: &str| {
@@ -1031,9 +1104,7 @@ mod tests {
         let template = root.join("CommonTemplates/T.xml");
         let body = template_body_path(&template);
         fs::create_dir_all(body.parent().unwrap()).unwrap();
-        let seed = include_str!(
-            "../../../../tests/fixtures/native-evidence/8.3.27.2214/graphical-scheme-do/native/Catalogs/СхемыПроцессов/Templates/ШаблонЭлементаДекорация/Ext/Template.xml"
-        );
+        let seed = DECORATION;
         for (shape, stored) in [
             ("None", 0),
             ("File", 1),
@@ -1080,6 +1151,22 @@ mod tests {
             assert_eq!(colour, &literal(expected_colour).unwrap());
             assert!(super::super::brace::serialize(&row).contains("first\r\nsecond"));
         }
+        let mut context = DescriptorContext::with_files(&root, "2.21", &[]).unwrap();
+        assert!(!context.source.cached_tree_layout_8_5_1(|| false));
+        context.source.enable_fresh_import_2_21();
+        let row = scheme_row(&body, SchemeOwner::BusinessProcess, &context)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.at(&[1, 0, 1]).unwrap(),
+            &literal("{4,4,{0},4}").unwrap()
+        );
+        let carried = graphical_schema_row(&template, &context).unwrap().unwrap();
+        assert_eq!(
+            carried.at(&[1, 0, 1]).unwrap(),
+            &literal("{4,4,{0},4}").unwrap()
+        );
+        assert!(super::super::brace::serialize(&carried).contains("{8,3,0,1,100}"));
     }
 
     #[test]

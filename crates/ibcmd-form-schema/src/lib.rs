@@ -154,6 +154,11 @@ pub use ibcmd_format_schema::form::{
 pub use ibcmd_format_schema::form_v85_rules::TableCommandBar;
 pub use ibcmd_format_schema::form_xml_order::child_order_2_21;
 
+/// Fresh attribute titles with measured UTF-16 escapes.
+pub fn attribute_title_uses_utf16_escapes(types: &[String]) -> bool {
+    matches!(types, [ty] if matches!(ty.as_str(), "xs:string" | "xs:boolean"))
+}
+
 /// Selection's boolean Use member in a settings-composer binding. Both
 /// public deep-binding native records store this member after Settings/Selection.
 pub const FORM_SETTINGS_SELECTION_USE_MEMBER: (&str, &str) = ("Use", "10000");
@@ -7026,6 +7031,9 @@ impl FormConditionalGroupSchema {
 }
 
 impl FormConditionalTableSchema {
+    pub const MARKER_SLOT: usize = 4;
+    pub const PREFIX_SLOT: usize = 5;
+
     pub fn from_raw_layout(
         wrapper: &str,
         field_count: usize,
@@ -7048,7 +7056,9 @@ impl FormConditionalTableSchema {
             ("55", field_count, Some(false) | Some(true), Some("1"))
                 if field_count >= 100 && (field_count - 100) % 2 == 0 =>
             {
-                Some(Self { prefix_slot: 5 })
+                Some(Self {
+                    prefix_slot: Self::PREFIX_SLOT,
+                })
             }
             _ => None,
         }
@@ -7591,6 +7601,7 @@ impl FormRootPropertyBagSchema {
     ];
     pub const CATALOG_USE_FOR_FOLDERS_KEY: &'static str = "0";
     pub const CATALOG_OBJECT_TYPE: &'static str = "cfg:CatalogObject";
+    pub const EXCHANGE_PLAN_OBJECT_TYPE: &'static str = "cfg:ExchangePlanObject";
     pub const DOCUMENT_AUTO_TIME_KEY: &'static str = "2";
     pub const DOCUMENT_POSTING_MODE_KEY: &'static str = "3";
     pub const DOCUMENT_REPOST_ON_WRITE_KEY: &'static str = "4";
@@ -7599,6 +7610,11 @@ impl FormRootPropertyBagSchema {
         Self::AUTO_FILL_CHECK_KEY,
         Self::CATALOG_STORAGE_UNDEFINED_KEY,
         Self::CATALOG_STORAGE_FLAG_KEY,
+    ];
+    pub const DOCUMENT_PROPERTY_KEYS: [&'static str; 3] = [
+        Self::DOCUMENT_AUTO_TIME_KEY,
+        Self::DOCUMENT_POSTING_MODE_KEY,
+        Self::DOCUMENT_REPOST_ON_WRITE_KEY,
     ];
     pub const DOCUMENT_KEYS: [&'static str; 6] = [
         Self::DOCUMENT_AUTO_TIME_KEY,
@@ -7686,7 +7702,7 @@ impl FormRootPropertyBagSchema {
         matches!(
             class,
             "cfg:TaskObject"
-                | "cfg:ExchangePlanObject"
+                | Self::EXCHANGE_PLAN_OBJECT_TYPE
                 | "cfg:BusinessProcessObject"
                 | "cfg:ChartOfAccountsObject"
                 | "cfg:ChartOfCalculationTypesObject"
@@ -7735,7 +7751,9 @@ impl FormRootPropertyBagSchema {
                         .all(|key| keys.contains(key))
             }
             "cfg:DynamicList" => exact(&[FormRootItemReferenceSchema::GROUP_LIST_KEY]),
-            "cfg:DocumentObject" => exact(&Self::DOCUMENT_KEYS),
+            "cfg:DocumentObject" => {
+                exact(&Self::DOCUMENT_PROPERTY_KEYS) || exact(&Self::DOCUMENT_KEYS)
+            }
             class if Self::uses_fixed_object_storage(class) => {
                 exact(&[Self::AUTO_FILL_CHECK_KEY]) || exact(&Self::CATALOG_STORAGE_KEYS)
             }
@@ -11480,6 +11498,81 @@ impl FormTableRootPropertyBagKey {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum FormTableUseRestrictions {
+    Fields,
+    Parameters,
+}
+
+impl FormTableUseRestrictions {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Fields => "0",
+            Self::Parameters => "1",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        [Self::Fields, Self::Parameters]
+            .into_iter()
+            .find(|entry| entry.key() == key)
+    }
+
+    /// Relative to the settings composer, including a report's composer.
+    pub fn for_composer(path: &str) -> Option<Self> {
+        match path {
+            "Settings.Filter.FilterAvailableFields"
+            | "Settings.Order.OrderAvailableFields"
+            | "Settings.Selection.SelectionAvailableFields"
+            | "FixedSettings.Selection.SelectionAvailableFields" => Some(Self::Fields),
+            "Settings.DataParameters"
+            | "Settings.OutputParameters"
+            | "Settings.ConditionalAppearance[0].Appearance" => Some(Self::Parameters),
+            _ => None,
+        }
+    }
+
+    pub fn for_current_row(parent: &str, path: &str) -> Option<Self> {
+        if parent != "Settings" {
+            return None;
+        }
+        match path {
+            "ItemSelection.SelectionAvailableFields"
+            | "ItemGroupFields.GroupFieldsAvailableFields" => Some(Self::Fields),
+            "ItemOutputParameters" => Some(Self::Parameters),
+            _ => None,
+        }
+    }
+
+    fn document_type(self) -> &'static str {
+        match self {
+            Self::Fields => "54ea12c9-d306-418f-93c0-586cb80d41a5",
+            Self::Parameters => "f33178f9-6060-48d3-bcd4-3f8682618c3f",
+        }
+    }
+
+    /// Skip unrelated subtrees. The counted bag still has to match exactly.
+    pub fn may_be_present(record: &str) -> bool {
+        [Self::Fields, Self::Parameters]
+            .iter()
+            .any(|kind| record.contains(kind.document_type()))
+    }
+
+    /// Stored property key, document type UUID and empty settings XML.
+    pub fn empty_document(self) -> (&'static str, &'static str, String) {
+        let root = match self {
+            Self::Fields => "AvailableFieldUseRestrictions",
+            Self::Parameters => "AvailableParameterUseRestrictions",
+        };
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+             <{root} xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
+             xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"
+        );
+        (self.key(), self.document_type(), xml)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum FormTablePropertyBagKey {
     AutoRefresh,
     AutoRefreshPeriod,
@@ -12986,8 +13079,12 @@ mod vertical_scroll_use_tests {
 
 /// Metadata selectors of the measured automatic dynamic-list queries.
 pub mod automatic_list {
+    pub const TYPED_VALUE_TAG: &str = "\"#\"";
     pub const COMMON_ATTRIBUTE: &str = "CommonAttribute";
     pub const CONTENT_ITEM: &str = "xr:Item";
+    pub const JOURNAL_COLUMN: &str = "Column";
+    pub const POINT_IN_TIME: &str = "PointInTime";
+    pub const POINT_IN_TIME_RU: &str = "МоментВремени";
     pub const REGISTER: &str = "InformationRegister";
     pub const RUSSIAN_SCRIPT: &str = "Russian";
     pub const INDEPENDENT: &str = "Independent";

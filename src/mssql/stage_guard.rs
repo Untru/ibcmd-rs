@@ -186,6 +186,8 @@ pub(crate) struct GuardRequest<'a> {
     /// The rows of the target the stage deletes (its `deleted` row): not in
     /// the state the apply leaves.
     pub removed: &'a [String],
+    /// Form sources absent from the target before this patch.
+    pub added_forms: &'a [String],
     /// The path prefixes the stage was asked to import (empty: all).
     pub path_prefix: &'a [String],
     /// The XML version asked for; the tree's own when absent.
@@ -236,9 +238,15 @@ pub(super) fn verify_patch_stage(
     manifest: &SourceManifest,
     original: Option<&MetadataSourceContext>,
     rows: &[super::BulkStageRow<'_>],
-    removed: &[String],
+    changes: (&[String], &[String]),
 ) -> Result<StageVerification> {
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
+    let (removed, added) = changes;
+    let added_forms = added
+        .iter()
+        .filter_map(|descriptor| descriptor.strip_suffix(".xml"))
+        .map(|stem| format!("{stem}/Ext/Form.xml"))
+        .collect::<Vec<_>>();
     verify_staged_state(
         &GuardRequest {
             kind,
@@ -246,6 +254,7 @@ pub(super) fn verify_patch_stage(
             tree: TreeFiles::Scanned(manifest),
             original,
             removed,
+            added_forms: &added_forms,
             // A partial import of files (#363) is checked on those files:
             // the directory need not hold the rest of the objects' files.
             path_prefix: if args.files.is_empty() {
@@ -275,6 +284,7 @@ enum Comparison {
     Live(Arc<Bindings>),
     /// Verify the export of the finished stage, including native import rewrites.
     Verify,
+    Patch(HashSet<String>),
     BaseFree,
     FreshImport,
     Retained(Arc<Bindings>),
@@ -299,6 +309,7 @@ pub(super) fn verify_base_free_stage(
             tree: TreeFiles::Listed(tree_files),
             original: None,
             removed: &[],
+            added_forms: &[],
             path_prefix: &args.path_prefix,
             source_version: args.source_version,
         },
@@ -322,6 +333,7 @@ pub(super) fn live_tree_differences(
         tree: TreeFiles::Listed(tree_files),
         original: None,
         removed: &[],
+        added_forms: &[],
         path_prefix: &[],
         source_version: version,
     };
@@ -370,7 +382,8 @@ pub(crate) fn verify_staged_state_locked(
     let comparison = match request.kind {
         StageKind::FreshImport => Comparison::FreshImport,
         StageKind::BaseFree => Comparison::BaseFree,
-        StageKind::Patch | StageKind::SparsePatch => Comparison::Verify,
+        StageKind::Patch => Comparison::Patch(request.added_forms.iter().cloned().collect()),
+        StageKind::SparsePatch => Comparison::Verify,
     };
     verify_comparison(request, base, staged, comparison)
 }
@@ -444,6 +457,7 @@ pub(super) fn compare_tree_with_target(
         tree: TreeFiles::Scanned(manifest),
         original,
         removed: &[],
+        added_forms: &[],
         path_prefix: &args.path_prefix,
         source_version: args.source_version,
     };
@@ -898,10 +912,13 @@ impl FileSink for TreeComparer {
         let mut warning = None;
         let mut compare = |source: &[u8]| {
             let generated = if relative.ends_with("/Ext/Form.xml")
-                && matches!(
-                    self.comparison,
-                    Comparison::BaseFree | Comparison::FreshImport | Comparison::Retained(_)
-                ) {
+                && match &self.comparison {
+                    Comparison::BaseFree | Comparison::FreshImport | Comparison::Retained(_) => {
+                        true
+                    }
+                    Comparison::Patch(added) => added.contains(&relative),
+                    Comparison::Verify | Comparison::Select | Comparison::Live(_) => false,
+                } {
                 ibcmd_xml::source_defaults::project_generated_table_bars(source, || {
                     self.configuration_for_form()
                 })
@@ -938,7 +955,10 @@ impl FileSink for TreeComparer {
                         leaves: compare_content(&relative, bytes, source).unwrap_or_default(),
                     });
                 }
-                Comparison::Verify | Comparison::BaseFree | Comparison::FreshImport => {}
+                Comparison::Verify
+                | Comparison::Patch(_)
+                | Comparison::BaseFree
+                | Comparison::FreshImport => {}
             }
 
             let fresh = matches!(self.comparison, Comparison::FreshImport);
@@ -2628,6 +2648,36 @@ mod tests {
     }
 
     #[test]
+    fn only_fresh_forms_receive_an_ordinary_generated_bar() {
+        const PATH: &str = "CommonForms/Test/Ext/Form.xml";
+        let config = xml(
+            "<MetaDataObject><Configuration><Properties><ScriptVariant>English</ScriptVariant></Properties></Configuration></MetaDataObject>",
+        );
+        let form = |bar: &str| {
+            xml(&format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.21"><ChildItems><Table name="Grid" id="0"><ContextMenu name="Menu" id="3"/>{bar}</Table></ChildItems></Form>"#
+            ))
+        };
+        let input = form("");
+        let bar = r#"<AutoCommandBar name="GridCommandBar" id="4"/>"#;
+        for (mode, accepted) in [
+            (Comparison::BaseFree, true),
+            (Comparison::Retained(Arc::new(Bindings::default())), true),
+            (Comparison::Patch(HashSet::from([PATH.to_owned()])), true),
+            (Comparison::Patch(HashSet::new()), false),
+            (Comparison::Select, false),
+            (Comparison::Verify, false),
+        ] {
+            let (_root, mut target) =
+                comparer(&[("Configuration.xml", &config), (PATH, &input)], &[]);
+            target.comparison = mode;
+            produce(&target, "Configuration.xml", &config);
+            produce(&target, PATH, &form(bar));
+            assert_eq!(target.finish().unwrap().differences.is_empty(), accepted);
+        }
+    }
+
+    #[test]
     fn fresh_form_import_checks_the_derived_table_bar_in_both_guards() {
         const PATH: &str = "CommonForms/Test/Ext/Form.xml";
         let form = |show: &str| {
@@ -3246,6 +3296,7 @@ mod tests {
             tree: TreeFiles::Unlisted,
             original: None,
             removed: &[],
+            added_forms: &[],
             path_prefix: &[],
             source_version: Some(InfobaseConfigSourceVersion::V2_20),
         }

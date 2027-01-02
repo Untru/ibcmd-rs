@@ -300,6 +300,45 @@ pub fn core_role_right_uuid(name: &str) -> Option<&'static str> {
     ROLE_RIGHT_UUIDS_BY_NAME.get(name).copied()
 }
 
+/// Dependent denials stored after the explicit rights of a restricted
+/// register. Only the measured prefixes have an unambiguous append order.
+pub fn register_dependent_denials(
+    kind: &str,
+    rights: &[(&str, bool)],
+) -> impl Iterator<Item = &'static str> {
+    const HISTORY: &[&str] = &[
+        "ReadDataHistory",
+        "ReadDataHistoryOfMissingData",
+        "UpdateDataHistory",
+        "UpdateDataHistoryOfMissingData",
+        "UpdateDataHistoryVersionComment",
+        "ViewDataHistory",
+        "EditDataHistoryVersionComment",
+        "SwitchToDataHistoryVersion",
+    ];
+    let (missing, read_denied): (&[&str], bool) = match (kind, rights) {
+        ("InformationRegister" | "AccumulationRegister", [("Read", false)]) => {
+            (&["Update", "View", "Edit"], true)
+        }
+        ("InformationRegister" | "AccumulationRegister", [("Read", false), ("Update", false)]) => {
+            (&["View", "Edit"], true)
+        }
+        (
+            "InformationRegister" | "AccumulationRegister",
+            [("Update", false)]
+            | [("Read", true), ("Update", false)]
+            | [("Read", true), ("Update", false), ("View", true)],
+        ) => (&["Edit"], false),
+        _ => (&[], false),
+    };
+    let history = if read_denied && kind == "InformationRegister" {
+        HISTORY
+    } else {
+        &[]
+    };
+    missing.iter().chain(history).copied()
+}
+
 static ROLE_RIGHT_NAMES_BY_UUID: LazyLock<HashMap<&'static str, &'static str>> =
     LazyLock::new(|| ROLE_RIGHT_NAMES.iter().copied().collect());
 
@@ -496,6 +535,28 @@ pub const ROLE_RIGHT_NAMES: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_denials_stop_at_explicit_or_unmeasured_rights() {
+        let missing = |kind: &str, rights: &[(&str, bool)]| {
+            register_dependent_denials(kind, rights).collect::<Vec<_>>()
+        };
+        let register = "AccumulationRegister";
+        let both = [("Read", false), ("Update", false)];
+        assert_eq!(missing(register, &both), ["View", "Edit"]);
+        assert!(missing("Catalog", &both).is_empty());
+        let update = [("Read", true), ("Update", false), ("View", true)];
+        assert_eq!(missing(register, &update), ["Edit"]);
+        for kind in ["InformationRegister", "AccumulationRegister"] {
+            assert_eq!(
+                missing(kind, &[("Read", true), ("Update", false)]),
+                ["Edit"]
+            );
+        }
+        let mut explicit = update.to_vec();
+        explicit.push(("Edit", true));
+        assert!(missing(register, &explicit).is_empty());
+    }
 
     #[test]
     fn right_names_and_uuids_answer_each_other() {

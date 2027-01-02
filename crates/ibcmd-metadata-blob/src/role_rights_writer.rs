@@ -10,7 +10,8 @@
 //!
 //! * **Rights of an object** are the ones the XML names, in XML order, `1`
 //!   for true and `-1` for false. БСП stores exactly that on 2,744 of 2,745
-//!   objects; the one exception is the Configuration root below. (ERP УХ was
+//!   objects. A restricted register can also store dependent denials equal
+//!   to the role default, which the exporter omits. (ERP УХ was
 //!   saved by Designer, which writes an object's whole right list with `-1`
 //!   for every right not granted -- a list the XML cannot carry, since the
 //!   export hides a right equal to `setForNewObjects`.)
@@ -71,7 +72,9 @@ use ibcmd_1c_vocab::{
     role_standard_tabular_section_slot,
 };
 use ibcmd_format_schema::ProfileId;
-use ibcmd_format_schema::role_rights::restriction_standard_attribute_slot;
+use ibcmd_format_schema::role_rights::{
+    register_dependent_denials, restriction_standard_attribute_slot,
+};
 use ibcmd_schema::configuration_rights::{
     CONFIGURATION_MODE_RIGHT_NAMES, CONFIGURATION_RIGHT_ORDER, CONFIGURATION_RIGHTS_222,
 };
@@ -706,6 +709,28 @@ fn write_object_rights(
                 format!("{}: {detail}", object.name),
             )
         })?;
+    } else if !adopted
+        && !document.set_for_new_objects
+        && document.set_for_attributes_by_default
+        && !document.independent_rights_of_child_objects
+        && is_top_level_object(&object.name)
+        && let Some((kind, _)) = object.name.split_once('.')
+        && rights
+            .iter()
+            .any(|(_, _, value, restrictions)| !*value && !restrictions.is_empty())
+    {
+        // Native import stores the implied false values as plain pairs.
+        // Conditions belong solely to the rights that carry them in XML.
+        let explicit = rights
+            .iter()
+            .map(|(name, _, value, _)| (*name, *value))
+            .collect::<Vec<_>>();
+        for name in register_dependent_denials(kind, &explicit) {
+            let uuid = role_right_uuid(name).ok_or_else(|| {
+                RoleRightsRefusal::new("unknown dependent right", name.to_owned())
+            })?;
+            rights.push((name, uuid, false, &[]));
+        }
     }
 
     let mut pairs = String::with_capacity(rights.len() * 40);
@@ -1887,6 +1912,61 @@ mod tests {
             [
                 0xecc0ac05, 0xab1efcef, 0x83e30f0b, 0x440ecfe8, 0x7406da96, 0x041c364f
             ]
+        );
+    }
+
+    #[test]
+    fn restricted_register_denials_keep_the_condition_on_the_explicit_right() {
+        let document = RightsDocument {
+            set_for_attributes_by_default: true,
+            ..RightsDocument::default()
+        };
+        let mut object = RightsObject {
+            name: "AccumulationRegister.Stock".into(),
+            rights: vec![RightsRight {
+                name: "Read".into(),
+                value: false,
+                restrictions: vec![RightsRestriction {
+                    condition: "Allowed".into(),
+                    fields: Vec::new(),
+                }],
+            }],
+        };
+        let write = |doc: &RightsDocument, obj: &RightsObject, adopted| {
+            write_object_rights(doc, obj, adopted, &Fixed, &mut BTreeMap::new()).unwrap()
+        };
+        let uuid = |name: &str| role_right_uuid(name).unwrap();
+        let read = uuid("Read");
+        let update = uuid("Update");
+        let view = uuid("View");
+        let edit = uuid("Edit");
+        let prefix = format!("{read},-1,{update},-1,{view},-1,{edit},-1");
+        let row = write(&document, &object, false);
+        assert!(row.starts_with(&format!("{{1,4,{prefix},1,\r\n{{{read},")));
+        assert_eq!(row.matches("Allowed").count(), 1);
+        assert!(write(&document, &object, true).starts_with("{1,1,"));
+        let allow = RightsDocument {
+            set_for_new_objects: true,
+            ..document.clone()
+        };
+        assert!(write(&allow, &object, false).starts_with("{1,1,"));
+
+        object.name = "InformationRegister.Rates".into();
+        let row = write(&document, &object, false);
+        assert!(row.starts_with(&format!("{{1,12,{prefix},{},-1,", uuid("ReadDataHistory"))));
+        assert!(row.contains(&format!(
+            ",{},-1,1,\r\n{{{read},",
+            uuid("SwitchToDataHistoryVersion")
+        )));
+        object.rights[0].name = "Update".into();
+        assert!(
+            write(&document, &object, false)
+                .starts_with(&format!("{{1,2,{update},-1,{edit},-1,1,"))
+        );
+        object.rights[0].restrictions.clear();
+        assert_eq!(
+            write(&document, &object, false),
+            format!("{{0,{update},-1}}")
         );
     }
 

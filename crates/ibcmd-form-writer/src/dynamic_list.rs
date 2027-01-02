@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow};
-use ibcmd_1c_text::{format_1c_string as quoted, platform_base64, platform_base64_token};
+use ibcmd_1c_text::{
+    asset_base64_token, format_1c_string as quoted, grouped_base64, platform_base64_token,
+};
 use ibcmd_metadata_source::MetadataSource;
 
 #[cfg(test)]
@@ -1161,7 +1163,12 @@ pub(crate) mod automatic {
         parse_form_dynamic_list_query_selection_diagnostic,
     };
     use ibcmd_form_schema::automatic_list as schema;
+    use ibcmd_format_schema::{
+        business_process, chart_of_characteristic_types as characteristics, document_journal,
+        enum_object,
+    };
     use ibcmd_metadata_source::{FormConfiguration, MetadataSource};
+    use ibcmd_schema::accumulation_register as accumulation;
     use std::sync::Arc;
 
     use super::{
@@ -1336,6 +1343,61 @@ pub(crate) mod automatic {
                     "Ref",
                 ],
             },
+            document_journal::KIND if plain_settings => {
+                &["Date", DELETION_MARK, "Number", "Posted", "Ref", "Type"]
+            }
+            enum_object::KIND if plain_settings => &["Order", "Ref"],
+            accumulation::KIND if plain_settings => {
+                match scalar(&props, "RegisterType")?.as_str() {
+                    accumulation::BALANCE => &[
+                        "Active",
+                        "LineNumber",
+                        "Period",
+                        schema::POINT_IN_TIME,
+                        "Recorder",
+                        "RecordType",
+                    ],
+                    accumulation::TURNOVERS => &[
+                        "Active",
+                        "LineNumber",
+                        "Period",
+                        schema::POINT_IN_TIME,
+                        "Recorder",
+                    ],
+                    _ => return None,
+                }
+            }
+            business_process::KIND if plain_settings => {
+                if scalar(&props, "NumberLength")?.parse::<u32>().ok()? == 0 {
+                    return None;
+                }
+                &[
+                    "Completed",
+                    "Date",
+                    DELETION_MARK,
+                    "HeadTask",
+                    "Number",
+                    "Ref",
+                    "Started",
+                ]
+            }
+            characteristics::KIND if plain_settings => {
+                declared.code_length = Some(scalar(&props, "CodeLength")?.parse().ok()?);
+                declared.description_length =
+                    Some(scalar(&props, "DescriptionLength")?.parse().ok()?);
+                declared.hierarchical = Some(scalar(&props, "Hierarchical")?.parse().ok()?);
+                &[
+                    "Code",
+                    DELETION_MARK,
+                    "Description",
+                    schema::IS_FOLDER,
+                    schema::PARENT,
+                    "Predefined",
+                    "PredefinedDataName",
+                    "Ref",
+                    "ValueType",
+                ]
+            }
             schema::REGISTER => {
                 let period = scalar(&props, "InformationRegisterPeriodicity")?;
                 declared.periodical = Some(schema::register_period(&period)?);
@@ -1356,7 +1418,9 @@ pub(crate) mod automatic {
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         for (tag, raw) in children(&table, "ChildObjects")? {
-            if !schema::table_member(&tag) {
+            if !(schema::table_member(&tag)
+                || kind == document_journal::KIND && tag == schema::JOURNAL_COLUMN)
+            {
                 continue;
             }
             let member = direct_children(inner_of(&raw)?).ok()?;
@@ -1528,7 +1592,12 @@ pub(crate) mod available {
         parse_form_dynamic_list_query_selection_diagnostic,
     };
     use ibcmd_form_schema::automatic_list as schema;
+    use ibcmd_format_schema::{
+        business_process, chart_of_characteristic_types as characteristics, document_journal,
+        enum_object, exchange_plan, task,
+    };
     use ibcmd_metadata_source::MetadataSource;
+    use ibcmd_schema::accumulation_register as accumulation;
 
     use super::automatic::{
         children, configuration, extend_common_fields, identifier, object, table_fields,
@@ -1681,8 +1750,29 @@ pub(crate) mod available {
                     }
                 }
             }
-            DOCUMENT if projected.contains(REFERENCE) => {
+            exchange_plan::KIND | characteristics::KIND if projected.contains(REFERENCE) => {
+                keys.insert(DELETION_MARK.to_owned());
+                if kind == characteristics::KIND
+                    && scalar(&props, "Hierarchical")?.parse::<bool>().ok()?
+                {
+                    keys.extend([schema::PARENT, schema::IS_FOLDER].map(String::from));
+                }
+            }
+            DOCUMENT | document_journal::KIND if projected.contains(REFERENCE) => {
                 keys.extend([DELETION_MARK, "Date", "Posted"].map(String::from));
+            }
+            business_process::KIND | task::KIND if projected.contains(REFERENCE) => {
+                keys.extend([DELETION_MARK, "Date"].map(String::from));
+            }
+            accumulation::KIND => {
+                let register_type = scalar(&props, "RegisterType")?;
+                if !matches!(
+                    register_type.as_str(),
+                    accumulation::BALANCE | accumulation::TURNOVERS
+                ) {
+                    return None;
+                }
+                keys.extend(["Period", "Recorder", "LineNumber"].map(String::from));
             }
             schema::REGISTER if scalar(&props, "WriteMode")? == schema::INDEPENDENT => {
                 let projected = projected
@@ -1696,7 +1786,10 @@ pub(crate) mod available {
                         if projected.contains(&name.to_lowercase()) {
                             continue;
                         }
-                        if query.has_extensions() {
+                        // A selection extension can change the available
+                        // dimensions. Braced filters and joins leave them
+                        // in the search even when they are not projected.
+                        if query.extension().is_some() {
                             return None;
                         }
                         keys.insert(name);
@@ -1710,6 +1803,36 @@ pub(crate) mod available {
         }
         keys.retain(|key| !projected.contains(key));
         Some(keys)
+    }
+
+    // In a document query a plain member of the joined physical register
+    // keeps its result name. Only the main table contributes omitted keys.
+    fn joined_register_member(
+        query: &FormDynamicListQuerySelection,
+        reference: &str,
+        decl: &Declarations,
+        owner: &str,
+        field: &str,
+    ) -> bool {
+        let [_, (Some(table), Some(alias))] = query.sources().as_slice() else {
+            return false;
+        };
+        let Some((schema::REGISTER, name)) = table.split_once('.') else {
+            return false;
+        };
+        matches!(reference.split_once('.'), Some((DOCUMENT, _)))
+            && identifier(name)
+            && alias.to_lowercase() == owner.to_lowercase()
+            && !query.has_extensions()
+            && decl.calculated.is_empty()
+            && decl.hidden.is_empty()
+            && [DOCUMENT, schema::REGISTER].into_iter().all(|kind| {
+                form_dynamic_list_std_attribute_pairs(kind).is_some_and(|pairs| {
+                    pairs.iter().all(|(ru, en)| {
+                        !field.eq_ignore_ascii_case(en) && field.to_lowercase() != ru.to_lowercase()
+                    })
+                })
+            })
     }
 
     pub(super) fn projection(
@@ -1764,6 +1887,11 @@ pub(crate) mod available {
             if kind == schema::REGISTER && query.has_extensions() && !decl.calculated.is_empty() {
                 return None;
             }
+            if !matches!(kind, CATALOG | DOCUMENT | schema::REGISTER)
+                && (!decl.calculated.is_empty() || !decl.hidden.is_empty())
+            {
+                return None;
+            }
             let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
             if pairs
                 .iter()
@@ -1788,7 +1916,7 @@ pub(crate) mod available {
             }
             let unassigned = implicit.contains(result) && !decl.named.contains(result);
             if alias.as_ref() != Some(&owner.to_lowercase()) {
-                if unassigned {
+                if unassigned && !joined_register_member(query, reference, decl, owner, field) {
                     return None;
                 }
                 continue;
@@ -1910,12 +2038,26 @@ pub(crate) mod available {
             None
         } else {
             let (kind, name) = table.split_once('.')?;
-            if !matches!(kind, CATALOG | DOCUMENT | schema::REGISTER) || !identifier(name) {
+            let supported = match kind {
+                CATALOG
+                | DOCUMENT
+                | schema::REGISTER
+                | document_journal::KIND
+                | business_process::KIND
+                | accumulation::KIND
+                | characteristics::KIND => true,
+                task::KIND | exchange_plan::KIND => manual,
+                enum_object::KIND => !manual,
+                _ => false,
+            };
+            if !supported || !identifier(name) {
                 return None;
             }
+            let folder =
+                ibcmd_format_schema::metadata_kind::configuration_object_source_folder(kind)?;
             let path = source
                 .source_root()
-                .join(format!("{kind}s"))
+                .join(folder)
                 .join(format!("{name}.xml"));
             Some(source.read_source(&path).ok()?)
         };
@@ -1924,6 +2066,16 @@ pub(crate) mod available {
             return manual_map(&query, &table, xml, &decl, parameter, references);
         }
         let (kind, name) = table.split_once('.')?;
+        // PointInTime consumes a rank. The movement reader does not
+        // expose the corresponding secondary spelling for direct paths.
+        if kind == accumulation::KIND
+            && references.iter().any(|(_, path)| {
+                path.rest.eq_ignore_ascii_case(schema::POINT_IN_TIME)
+                    || path.rest.to_lowercase() == schema::POINT_IN_TIME_RU.to_lowercase()
+            })
+        {
+            return None;
+        }
         let mut fields = table_fields_for_search(xml, kind, name, decl.calculated.is_empty())?;
         extend_common_fields(source, &table, &mut fields)?;
         let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
@@ -2073,10 +2225,15 @@ pub(crate) fn catalog_query_fields(xml: &str, name: &str) -> Option<BTreeSet<Str
     Some(fields)
 }
 
-fn document_field(kind: &str, document: &str) -> String {
+pub(super) fn document_field(kind: &str, document: &str) -> String {
     let mut payload = vec![0xEF, 0xBB, 0xBF];
     payload.extend_from_slice(document.as_bytes());
-    format!("{{\"#\",{kind},{}}}", platform_base64_token(&payload))
+    let token = if kind == KIND_APPEARANCE {
+        asset_base64_token(&payload)
+    } else {
+        platform_base64_token(&payload)
+    };
+    format!("{{\"#\",{kind},{token}}}")
 }
 
 const DOCUMENT_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
@@ -2157,7 +2314,7 @@ fn server_state(
         position += size;
     }
     raw.extend_from_slice(b"  ");
-    Ok(format!("{{\"S\",\"{}\"}}", platform_base64(&raw)))
+    Ok(format!("{{\"S\",\"{}\"}}", grouped_base64(&raw)))
 }
 
 use ibcmd_format_schema::form_commands::{
@@ -2620,6 +2777,22 @@ mod tests {
             manual_query_fields(&children).unwrap(),
             BTreeSet::from(["Flag".to_owned()])
         );
+    }
+
+    #[test]
+    fn list_appearance_omits_the_final_break_after_sixteen_lines_and_one() {
+        for lines in [16, 17, 18, 32, 33, 34, 48, 49, 50] {
+            // A line encodes 48 bytes. The writer prepends a three-byte BOM.
+            let text = "x".repeat(48 * lines - 3);
+            let appearance = document_field(KIND_APPEARANCE, &text);
+            let final_break = !matches!(lines, 17 | 33 | 49);
+            assert_eq!(appearance.ends_with("\r\r\n}}"), final_break);
+            let stored = crate::form::load_8_5_1::format_8_3_form_storage(&appearance).unwrap();
+            assert_eq!(
+                stored.matches("\r\r\n").count(),
+                lines - usize::from(!final_break)
+            );
+        }
     }
 
     #[test]

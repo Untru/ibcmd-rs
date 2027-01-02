@@ -1729,8 +1729,30 @@ pub(crate) fn format_8_3_form_storage(body: &str) -> Result<String> {
     Ok(out)
 }
 
+// List appearance uses the grouped line endings of its own document writer.
+// Only preserve that representation on the typed, validated binary payload.
+fn grouped_list_appearance(members: &[Node]) -> bool {
+    let [Node::Leaf(tag), Node::Leaf(kind), Node::List(data)] = members else {
+        return false;
+    };
+    if tag != ibcmd_form_schema::automatic_list::TYPED_VALUE_TAG
+        || kind != ibcmd_format_schema::form_commands::DYNAMIC_LIST_KIND_APPEARANCE_UUID
+    {
+        return false;
+    }
+    let [Node::Leaf(text)] = data.as_slice() else {
+        return false;
+    };
+    let Some(payload) = text.strip_prefix("#base64:") else {
+        return false;
+    };
+    ibcmd_1c_text::decode_base64_mime(payload)
+        .is_some_and(|bytes| payload == ibcmd_1c_text::grouped_base64(&bytes))
+}
+
 fn normalize_8_3_storage_leaves(node: &mut Node) -> Result<()> {
     match node {
+        Node::List(members) if grouped_list_appearance(members) => {}
         Node::List(members) => {
             for member in members {
                 normalize_8_3_storage_leaves(member)?;
@@ -2061,6 +2083,9 @@ pub fn up_convert_form_body_8_5_1(body: &str, facts: &FormLoadFactsV8_5_1) -> Re
 ///   documents that declare the style namespace.
 fn up_convert_leaves(node: &mut Node) {
     match node {
+        // A list's Appearance is a separate document. Native 8.5 keeps
+        // its original namespaces and grouped base64 line endings.
+        Node::List(members) if grouped_list_appearance(members) => {}
         Node::List(members) => {
             for member in members.iter_mut() {
                 up_convert_leaves(member);
@@ -2819,6 +2844,27 @@ mod tests {
             }
         }
         assert_eq!((checked, aliases), (33, 2));
+    }
+
+    #[test]
+    fn list_appearance_keeps_its_own_namespaces_in_8_5() {
+        // A lone style declaration never gets a palette, even in an ordinary
+        // document. Include a second prefix to exercise the typed exception.
+        let xml = r#"<?xml version="1.0"?><ConditionalAppearance xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:style="http://v8.1c.ru/8.1/data/ui/style"/>"#;
+        let kind = ibcmd_format_schema::form_commands::DYNAMIC_LIST_KIND_APPEARANCE_UUID;
+        let token = ibcmd_1c_text::asset_base64_token(xml.as_bytes());
+        let mut node = parse_raw(&format!("{{\"#\",{kind},{token}}}")).unwrap();
+        let original = node.clone();
+        up_convert_leaves(&mut node);
+        assert_eq!(node, original);
+        let mut other = parse_raw(&format!("{{{token}}}")).unwrap();
+        up_convert_leaves(&mut other);
+        let with_palette = xml.replace(
+            " xmlns:style=",
+            r#" xmlns:pal="http://v8.1c.ru/8.1/data/ui/colors/palette" xmlns:style="#,
+        );
+        let expected = ibcmd_1c_text::platform_base64_token(with_palette.as_bytes());
+        assert_eq!(other, parse_raw(&format!("{{{expected}}}")).unwrap());
     }
 
     #[test]

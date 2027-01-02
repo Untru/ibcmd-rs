@@ -53,16 +53,19 @@ pub enum FormRootPropertyKind {
 }
 impl FormRootPropertyKind {
     pub fn accepts_enum_code(self, raw: &str) -> bool {
+        use crate::FormRootPropertyBagSchema as Bag;
         use FormRootPropertyKind::*;
-        match self {
-            AutoTime | PostingMode => matches!(raw.trim(), "0" | "3"),
-            FoldersAndItems | ReportFormType | ReportResultViewMode => {
-                matches!(raw.trim(), "0" | "1" | "2")
-            }
-            AutoShowState => matches!(raw.trim(), "0" | "1" | "3"),
-            ViewModeApplication => raw.trim() == "0",
-            _ => false,
-        }
+        let codes: &[(&str, &str)] = match self {
+            AutoTime => &Bag::DOCUMENT_AUTO_TIME_VALUES,
+            PostingMode => &Bag::DOCUMENT_POSTING_MODE_VALUES,
+            ReportFormType => &Bag::REPORT_FORM_TYPE_VALUES,
+            ReportResultViewMode => &Bag::REPORT_RESULT_VIEW_MODE_VALUES,
+            AutoShowState => &Bag::REPORT_AUTO_SHOW_STATE_VALUES,
+            ViewModeApplication => &Bag::REPORT_RESULT_APPLICATION_MODE_VALUES,
+            FoldersAndItems => return matches!(raw.trim(), "0" | "1" | "2"),
+            _ => return false,
+        };
+        codes.iter().any(|&(_, code)| code == raw.trim())
     }
     pub fn from_key(key: &str) -> Option<Self> {
         use FormRootPropertyKind::*;

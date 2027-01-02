@@ -4705,7 +4705,7 @@ fn stage_source_objects_patch(
                     &manifest,
                     original,
                     &staged,
-                    &additions.deleted_names,
+                    (&additions.deleted_names, &plan.added),
                 )
             });
             match verified {
@@ -6512,7 +6512,7 @@ fn prepare_spreadsheet_template_body_row(
             body_path.display()
         )
     })?;
-    let packed = spreadsheet_template_for_platform(&xml, packed)?;
+    let packed = spreadsheet_template_for_platform(&xml, packed, source)?;
     let packed = if base_free(sql) {
         packed
     } else {
@@ -6550,7 +6550,11 @@ fn palette_namespace_dropped(bytes: Vec<u8>) -> Vec<u8> {
 /// A spreadsheet written in dialect 2.21 (its root declares the palette
 /// namespace, as every 8.5 spreadsheet template does) is a platform 8.5 one:
 /// 8.5 stores its colours and fonts in its own spelling.
-fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<u8>> {
+fn spreadsheet_template_for_platform(
+    xml: &[u8],
+    packed: Vec<u8>,
+    source: Option<&MetadataSourceContext>,
+) -> Result<Vec<u8>> {
     let head = &xml[..xml.len().min(4096)];
     let root_declares_palette = String::from_utf8_lossy(head)
         .split_once("<document")
@@ -6558,7 +6562,10 @@ fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<
         .is_some_and(|(open, _)| {
             open.contains("xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"")
         });
-    if !root_declares_palette || ibcmd_form_writer::xml_2_21_in_layout_8_3() {
+    if !root_declares_palette
+        || (ibcmd_form_writer::xml_2_21_in_layout_8_3()
+            && !source.is_some_and(MetadataSourceContext::is_fresh_import_2_21))
+    {
         return Ok(packed);
     }
     let plain = crate::module_blob::inflate_raw(&packed)
@@ -12404,6 +12411,26 @@ mod tests {
 </ExtPicture>
 "#
         )
+    }
+
+    #[test]
+    fn fresh_spreadsheet_import_uses_modern_fonts_even_with_carried_form_layout() {
+        let xml = br#"<document xmlns:pal="http://v8.1c.ru/8.1/data/ui/colors/palette"/>"#;
+        let original = b"MOXCEL\xef\xbb\xbf{0,\r\n{7,3,2,90,1,100},\"keep\"}";
+        let modern = b"MOXCEL\xef\xbb\xbf{0,\r\n{8,3,2,90,1,100},\"keep\"}";
+        let mut source = MetadataSourceContext::new(std::path::PathBuf::new());
+        let compile = |xml: &[u8], source: &MetadataSourceContext| {
+            let packed = crate::module_blob::deflate_raw(original).unwrap();
+            let output =
+                super::spreadsheet_template_for_platform(xml, packed, Some(source)).unwrap();
+            crate::module_blob::inflate_raw(&output).unwrap()
+        };
+        ibcmd_form_writer::with_container_settings(Vec::new, true, || {
+            assert_eq!(compile(xml, &source), original.as_slice());
+            source.enable_fresh_import_2_21();
+            assert_eq!(compile(xml, &source), modern.as_slice());
+            assert_eq!(compile(b"<document/>", &source), original.as_slice());
+        });
     }
 
     fn sample_spreadsheet_template_xml() -> &'static [u8] {

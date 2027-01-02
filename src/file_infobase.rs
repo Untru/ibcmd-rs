@@ -636,6 +636,7 @@ fn plan_target(
     };
     let mut warnings = Vec::new();
     let fresh_import = base_free && published.is_empty();
+    let mut added_forms = Vec::new();
     let mut entries = if base_free {
         crate::mssql::base_free_cf::file_import_entries(
             source_root,
@@ -644,7 +645,14 @@ fn plan_target(
             &mut warnings,
         )?
     } else {
-        load_onto_target(source_root, published, source_version, args, &mut warnings)?
+        load_onto_target(
+            source_root,
+            published,
+            source_version,
+            args,
+            &mut warnings,
+            &mut added_forms,
+        )?
     };
     for service in ["root", "version", "versions"] {
         if !entries.contains_key(service) {
@@ -697,6 +705,7 @@ fn plan_target(
                     source_root,
                     tree: crate::mssql::TreeFiles::Unlisted,
                     original: None,
+                    added_forms: &added_forms,
                     removed: &[],
                     path_prefix: &[],
                     source_version: Some(source_version),
@@ -1030,6 +1039,7 @@ fn load_onto_target(
     source_version: InfobaseConfigSourceVersion,
     args: &InfobaseConfigImportArgs,
     warnings: &mut Vec<String>,
+    added_forms: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let scratch = scratch_dir(args)?;
     let result = (|| {
@@ -1040,6 +1050,7 @@ fn load_onto_target(
         match crate::load::load_file_edit(source_root, &base, &output, source_version, None) {
             Ok(report) => {
                 warnings.extend(report.warnings);
+                *added_forms = report.added_forms;
                 read_cf_entries(&output)
             }
             // The tree is the target's configuration: the stage is its rows.

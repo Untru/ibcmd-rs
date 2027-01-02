@@ -492,6 +492,7 @@ fn prepare_locked(
                 source_root: &tree,
                 tree: crate::mssql::TreeFiles::Unlisted,
                 original: None,
+                added_forms: &[],
                 removed: &[],
                 path_prefix: &[],
                 source_version: Some(version),

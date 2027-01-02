@@ -167,6 +167,128 @@ pub(super) fn layout<'a>(text: &'a str, fields: &[Range<usize>]) -> Option<Layou
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct EmptyRestriction {
+    pub(super) kind: FormTableUseRestrictions,
+    pub(super) picture: bool,
+}
+
+/// Unknown layouts have no reliable bag offset. Only inspect direct typed
+/// documents here. Nested tables are visited separately by the caller.
+fn unknown_table_has_unverified_restrictions(text: &str, fields: &[Range<usize>]) -> bool {
+    fields.iter().any(|range| {
+        let value = text[range.clone()].trim();
+        value
+            .strip_prefix('{')
+            .and_then(|rest| rest.trim_start().strip_prefix("\"#\""))
+            .is_some_and(|rest| rest.trim_start().starts_with(','))
+            && FormTableUseRestrictions::may_be_present(value)
+            && [
+                FormTableUseRestrictions::Fields,
+                FormTableUseRestrictions::Parameters,
+            ]
+            .into_iter()
+            .all(|kind| !one_c_values_equal_ignoring_ws(value, &empty_table_restrictions(kind).1))
+    })
+}
+
+/// The document UUID alone cannot identify a restriction with a damaged value.
+/// Follow the table kind as well, including tables inside other controls.
+pub(super) fn empty_restrictions(root: &str) -> Result<BTreeMap<String, EmptyRestriction>> {
+    use ibcmd_form_schema::FormControlFramingSchema as Frame;
+
+    let mut result = BTreeMap::new();
+    let table_kind =
+        native_child_kind_uuid(FormTableSchema::XML_TAG).context("missing native Table kind")?;
+    let mut pending = vec![(root, false)];
+    while let Some((text, tagged)) = pending.pop() {
+        let fields = scan_braced_fields(text, 0)
+            .context(StoredFormRootAdmissionError("invalid stored table framing"))?;
+        let mut follows_kind = false;
+        for range in &fields {
+            let value = text[range.clone()].trim();
+            if value
+                .strip_prefix('{')
+                .is_some_and(|rest| !rest.starts_with('#'))
+            {
+                pending.push((value, follows_kind));
+            }
+            follows_kind = value.eq_ignore_ascii_case(table_kind);
+        }
+        if !tagged
+            && !fields
+                .first()
+                .is_some_and(|range| FormTableSchema::is_table_wrapper(text[range.clone()].trim()))
+        {
+            continue;
+        }
+        // A nested identity or count can start with a table revision too.
+        let Some(table) = layout(text, &fields) else {
+            anyhow::ensure!(
+                !unknown_table_has_unverified_restrictions(text, &fields),
+                StoredFormRootAdmissionError("unsupported stored table layout for restrictions")
+            );
+            continue;
+        };
+        let values = &table.values;
+        let (start, end) =
+            FormTableSchema
+                .patch_bag_bounds(values)
+                .ok_or(StoredFormRootAdmissionError(
+                    "invalid stored table property bag",
+                ))?;
+        // The counted pairs end immediately before the braced event block.
+        anyhow::ensure!(
+            values.get(end).is_some_and(|value| value.starts_with('{')),
+            StoredFormRootAdmissionError("invalid stored table property count")
+        );
+        let (pairs, remainder) = values[start..end].as_chunks::<2>();
+        anyhow::ensure!(
+            remainder.is_empty(),
+            StoredFormRootAdmissionError("incomplete stored table property pair")
+        );
+        for [key, value] in pairs {
+            let Some(kind) = FormTableUseRestrictions::from_key(key) else {
+                continue;
+            };
+            let (_, uuid, xml) = kind.empty_document();
+            anyhow::ensure!(
+                one_c_values_equal_ignoring_ws(value, &dynamic_list::document_field(uuid, &xml)),
+                StoredFormRootAdmissionError("unsupported stored table restrictions")
+            );
+            let identity = values[Frame::IDENTITY_SLOT];
+            let ids = scan_braced_fields(identity, 0).context(StoredFormRootAdmissionError(
+                "invalid restricted table identity",
+            ))?;
+            let id = ids
+                .get(Frame::IDENTITY_ID_SLOT)
+                .ok_or(StoredFormRootAdmissionError("missing restricted table id"))?;
+            let picture = pairs
+                .iter()
+                .find(|[k, _]| *k == TableBagKey::PicturePathString.key());
+            anyhow::ensure!(
+                picture.is_none_or(|[_, value]| one_c_values_equal_ignoring_ws(
+                    value,
+                    TableBagKey::EMPTY_STRING
+                )),
+                StoredFormRootAdmissionError("unsupported picture path beside stored restrictions")
+            );
+            let previous = result.insert(
+                identity[id.clone()].trim().to_owned(),
+                EmptyRestriction {
+                    kind,
+                    picture: picture.is_some(),
+                },
+            );
+            anyhow::ensure!(
+                previous.is_none(),
+                StoredFormRootAdmissionError("ambiguous stored table restrictions")
+            );
+        }
+    }
+    Ok(result)
+}
+
 pub(crate) fn snapshot_bar_flag(
     text: &str,
     fields: &[Range<usize>],
@@ -177,6 +299,85 @@ pub(crate) fn snapshot_bar_flag(
         .snapshot_bar_flag(&table.values, &table.tail, bar)
         .map_err(anyhow::Error::msg)?;
     Ok(slot.map(|slot| fields[fields.len() - table.tail.len() + slot].clone()))
+}
+
+pub(super) fn require_default_visibility(item: &FormXmlChildItem) -> Result<()> {
+    if let Some(rights) = &item.user_visible {
+        anyhow::ensure!(
+            rights.common == Some(true) && rights.values.is_empty(),
+            "unsupported Table UserVisible without a stored visibility record"
+        );
+    }
+    Ok(())
+}
+
+fn table_visibility(
+    item: &FormXmlChildItem,
+    stored: &str,
+    bindings: &mut Bindings<'_>,
+) -> Result<Option<String>> {
+    let Some(mut rights) = item.user_visible.clone() else {
+        // Export omits the default, so an absent block may mean a removed
+        // restriction. Keep the stored record and name it.
+        if OverlayTableBindings::visibility_roles(stored, true).is_none_or(|old| !old.is_empty()) {
+            bindings.warn(item, "UserVisible");
+        }
+        return Ok(None);
+    };
+    let common = rights.common.context("Table UserVisible lacks Common")?;
+    let mut missing = Vec::new();
+    for (name, _) in &mut rights.values {
+        let Some(role) = name.strip_prefix("Role.") else {
+            continue;
+        };
+        anyhow::ensure!(
+            ibcmd_1c_text::is_source_path_segment(role),
+            "invalid Table UserVisible role {name}"
+        );
+        if let Some(source) = bindings.source {
+            match source.resolve_simple_metadata_uuid(name, "Role", "Roles", "Role.") {
+                Ok(uuid) => {
+                    anyhow::ensure!(
+                        is_uuid_like_ascii(uuid.as_bytes()),
+                        "invalid Table UserVisible UUID for {name}"
+                    );
+                    *name = uuid;
+                    continue;
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(error) => return Err(error).context("cannot resolve Table UserVisible role"),
+            }
+        }
+        missing.push(name.clone());
+    }
+    if missing.is_empty() {
+        return native_rights(&rights, "Table UserVisible", None).map(Some);
+    }
+
+    // Only the UUID at an unresolved position is unknown. Never encode a
+    // replacement using a stored UUID as a guess for the missing role.
+    let matches = OverlayTableBindings::visibility_roles(stored, common).is_some_and(|old| {
+        old.len() == rights.values.len()
+            && old
+                .iter()
+                .zip(&rights.values)
+                .all(|((uuid, before), (name, after))| {
+                    Some(*before) == *after
+                        && (missing.contains(name) || name.eq_ignore_ascii_case(uuid))
+                })
+    });
+    anyhow::ensure!(
+        matches,
+        "unsupported change to Table UserVisible with unresolved roles: {}",
+        missing.join(", ")
+    );
+    for name in missing {
+        bindings.warn(item, &format!("UserVisible ({name})"));
+    }
+    Ok(None)
 }
 
 pub(super) fn edits(
@@ -211,6 +412,22 @@ pub(super) fn edits(
     };
     let compare = FormTableSchema::is_revision_54(wrapper, fields.len());
     let mut edits = Vec::new();
+    if let Some(prefix) = prefix {
+        // The prefix itself is absent from the normalized slot map.
+        let raw = fields[prefix.prefix_slot()].clone();
+        let stored = &text[raw.clone()];
+        if let Some(rights) = table_visibility(item, stored, bindings)?
+            && !one_c_values_equal_ignoring_ws(stored, &rights)
+        {
+            anyhow::ensure!(
+                !compare,
+                "unsupported change to Table UserVisible on revision 54"
+            );
+            edits.push((raw, rights));
+        }
+    } else {
+        require_default_visibility(item)?;
+    }
     let mut put = |property: P, slot: usize, value: &str| -> Result<()> {
         let old = values[slot];
         if old != value && !one_c_values_equal_ignoring_ws(old, value) {
@@ -556,6 +773,205 @@ fn flag(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_table_checks_only_direct_documents() -> Result<()> {
+        let kind = native_child_kind_uuid(FormTableSchema::XML_TAG).unwrap();
+        let (_, uuid, xml) = ibcmd_form_schema::FormTableUseRestrictions::Fields.empty_document();
+        let value = dynamic_list::document_field(uuid, &xml);
+        let mut fields = vec!["0"; 99];
+        fields[0] = FormTableSchema::REVISION;
+        fields[1] = "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+        fields[5] = r#""Outer""#;
+        fields[23] = "unknown";
+        fields[55..61].copy_from_slice(&["{0}", "{0}", "1", "{0}", "1", "{0}"]);
+        let wrap = |fields: &[&str]| format!("{{1,{kind},{{{}}}}}", fields.join(","));
+        assert!(empty_restrictions(&wrap(&fields))?.is_empty());
+
+        let event = format!("{{1,{uuid},\"Handler\"}}");
+        let mut prefixed = fields.clone();
+        prefixed[4] = "1";
+        prefixed[55] = &event;
+        prefixed.insert(5, r#"{0,{0,{"B",1},0}}"#);
+        assert!(empty_restrictions(&wrap(&prefixed))?.is_empty());
+        prefixed[55] = "1";
+        prefixed.splice(56..56, ["0", value.as_str()]);
+        assert!(empty_restrictions(&wrap(&prefixed))?.is_empty());
+        let nonempty = dynamic_list::document_field(uuid, "<Restrictions><Field/></Restrictions>");
+        prefixed[57] = &nonempty;
+        assert!(matches!(
+            empty_restrictions(&wrap(&prefixed)),
+            Err(error) if error.is::<StoredFormRootAdmissionError>()
+        ));
+
+        let mut nested = fields.clone();
+        nested[1] = "{2,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+        nested[5] = r#""Inner""#;
+        nested[23] = "0";
+        nested[54] = "1";
+        nested.splice(55..55, ["0", value.as_str()]);
+        let mut shorter = nested.clone();
+        shorter.remove(23);
+        let mut longer = nested.clone();
+        longer.insert(23, "0");
+        for (mut shifted, document) in [(shorter, 55), (longer, 57)] {
+            assert!(empty_restrictions(&wrap(&shifted))?.is_empty());
+            shifted[document] = &nonempty;
+            assert!(matches!(
+                empty_restrictions(&wrap(&shifted)),
+                Err(error) if error.is::<StoredFormRootAdmissionError>()
+                    && error.to_string().contains("unsupported stored table layout for restrictions")
+            ));
+        }
+        let child = format!("{{{}}}", nested.join(","));
+        fields[61] = "1";
+        fields.splice(62..62, [kind, child.as_str()]);
+        let found = empty_restrictions(&wrap(&fields))?;
+        assert_eq!(found.len(), 1);
+        assert!(found.contains_key("2"));
+
+        fields[54] = "1";
+        fields.splice(55..55, ["0", nonempty.as_str()]);
+        assert!(matches!(
+            empty_restrictions(&wrap(&fields)),
+            Err(error) if error.is::<StoredFormRootAdmissionError>()
+        ));
+        Ok(())
+    }
+
+    fn stored_table(visibility: Option<&str>) -> String {
+        let mut fields = vec!["0"; 99];
+        fields[0] = FormTableSchema::REVISION;
+        fields[1] = "{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb}";
+        fields[5] = r#""Rows""#;
+        fields[55..61].copy_from_slice(&["{0}", "{0}", "1", "{0}", "1", "{0}"]);
+        if let Some(record) = visibility {
+            fields[4] = "1";
+            fields.insert(5, record);
+        }
+        format!("{{{}}}", fields.join(","))
+    }
+
+    fn patch_visibility(
+        original: &str,
+        common: bool,
+        roles: &[(&str, bool)],
+    ) -> Result<(String, Option<String>)> {
+        use std::fmt::Write;
+        let mut values = String::new();
+        for (name, value) in roles {
+            write!(values, r#"<xr:Value name="{name}">{value}</xr:Value>"#)?;
+        }
+        patch_table(
+            original,
+            &format!("<UserVisible><xr:Common>{common}</xr:Common>{values}</UserVisible>"),
+        )
+    }
+
+    fn patch_table(original: &str, block: &str) -> Result<(String, Option<String>)> {
+        let xml = format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+                <ChildItems><Table name="Rows" id="1">
+                    {block}
+                </Table></ChildItems>
+            </Form>"#
+        );
+        let properties =
+            adopted_form::parse_template_form_for(xml.as_bytes(), FormReadMode::Stored)?;
+        let attributes = BTreeMap::new();
+        let mut bindings = Bindings::new(original, &properties, None, &attributes);
+        let mut table = original.to_owned();
+        assert!(patch_form_layout_table(
+            LayoutTarget::Stored,
+            &mut table,
+            &properties.child_items[0],
+            None,
+            Some(&mut bindings),
+        )?);
+        Ok((table, bindings.summary()))
+    }
+
+    #[test]
+    fn stored_table_patches_only_changed_role_visibility() -> Result<()> {
+        let role = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let old = format!(r#"{{0, {{0,{{"B",1}},1,{role},{{"B",0}}}}}}"#);
+        let original = stored_table(Some(&old));
+        assert_eq!(
+            patch_visibility(&original, true, &[(role, false)])?.0,
+            original
+        );
+        let changed = format!(r#"{{0,{{0,{{"B",1}},1,{role},{{"B",1}}}}}}"#);
+        assert_eq!(
+            patch_visibility(&original, true, &[(role, true)])?.0,
+            original.replace(&old, &changed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_role_keeps_only_matching_stored_visibility() -> Result<()> {
+        let first = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let second = "cccccccc-cccc-4ccc-accc-cccccccccccc";
+        let old = format!(r#"{{0, {{0,{{"B",1}},2,{first},{{"B",0}},{second},{{"B",1}}}}}}"#);
+        let original = stored_table(Some(&old));
+        let missing = ("Role.Missing", false);
+        let known = (second, true);
+        let (table, warning) = patch_visibility(&original, true, &[missing, known])?;
+        assert_eq!(table, original);
+        let warning = warning.context("missing visibility warning")?;
+        assert!(warning.contains("UserVisible") && warning.contains("Role.Missing"));
+
+        for (common, roles) in [
+            (false, vec![missing, known]),
+            (true, vec![missing]),
+            (true, vec![("Role.Missing", true), known]),
+            (true, vec![missing, (second, false)]),
+            (true, vec![missing, (first, true)]),
+        ] {
+            let error = patch_visibility(&original, common, &roles).unwrap_err();
+            assert!(error.to_string().contains("UserVisible"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_visibility_keeps_and_names_a_stored_restriction() -> Result<()> {
+        for (record, named) in [
+            (r#"{0,{0,{"B",1},0}}"#, false),
+            (r#"{0,{0,{"B",0},0}}"#, true),
+            (
+                r#"{0,{0,{"B",1},1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,{"B",0}}}"#,
+                true,
+            ),
+        ] {
+            let original = stored_table(Some(record));
+            let (table, warning) = patch_table(&original, "")?;
+            assert_eq!(table, original);
+            assert_eq!(
+                warning.is_some_and(|text| text.contains("UserVisible")),
+                named
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_table_without_visibility_accepts_only_the_default() -> Result<()> {
+        let full = stored_table(None);
+        let short = r#"{55,{1,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb},0,0,0,"Rows"}"#;
+        for original in [full.as_str(), short] {
+            let (table, warning) = patch_visibility(original, true, &[])?;
+            assert_eq!(table, original);
+            assert_eq!(warning, None);
+            for result in [
+                patch_visibility(original, false, &[]),
+                patch_visibility(original, true, &[("Role.Missing", false)]),
+            ] {
+                assert!(result.unwrap_err().to_string().contains("UserVisible"));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn revision_54_refuses_explicit_empty_strings_by_property() -> Result<()> {

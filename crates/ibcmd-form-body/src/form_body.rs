@@ -10336,6 +10336,35 @@ fn query_parameter_group(tokens: &[String]) -> Option<bool> {
     Some(group)
 }
 
+// Temporary-table producers contribute parameters to the search, but
+// only the final SELECT contributes result names. Keep other batches out.
+fn single_list_result(tokens: &[String], batches: &[Vec<String>]) -> bool {
+    let Some((result, producers)) = batches.split_last() else {
+        return false;
+    };
+    if result
+        .iter()
+        .any(|token| is_1c_query_keyword(token, Q_INTO))
+        || tokens
+            .iter()
+            .filter(|token| ibcmd_form_schema::automatic_list::batch_separator(token))
+            .count()
+            != producers.len()
+    {
+        return false;
+    }
+    let select = |batch: &[String]| {
+        batch
+            .first()
+            .is_some_and(|token| is_1c_query_keyword(token, Q_SELECT))
+    };
+    producers.is_empty()
+        || (select(result)
+            && producers
+                .iter()
+                .all(|batch| select(batch) && is_1c_query_temp_batch(batch)))
+}
+
 fn parse_form_dynamic_list_query_selection_projected(
     query_text: &str,
     diagnostic_projection: bool,
@@ -10442,12 +10471,8 @@ fn parse_form_dynamic_list_query_selection_projected(
         parameter_group: diagnostic_projection
             .then(|| query_parameter_group(&tokens))
             .flatten(),
-        implicit_results: (diagnostic_projection
-            && batches.len() == 1
-            && !tokens.iter().any(|token| {
-                is_1c_query_keyword(token, Q_INTO) || automatic_list::batch_separator(token)
-            }))
-        .then(BTreeSet::new),
+        implicit_results: (diagnostic_projection && single_list_result(&tokens, &batches))
+            .then(BTreeSet::new),
         has_union: diagnostic_projection
             && tokens
                 .iter()
@@ -12339,7 +12364,8 @@ pub fn parse_form_localized_strings(field: &str) -> Vec<(String, String)> {
     parse_1c_synonyms(field)
 }
 
-pub(super) fn parse_form_localized_strings_complete(field: &str) -> Option<Vec<(String, String)>> {
+/// Decode a complete localized value, rejecting partial language/content pairs.
+pub fn parse_form_localized_strings_complete(field: &str) -> Option<Vec<(String, String)>> {
     let field = field.trim();
     (scan_1c_braced_value(field, 0)? == field.len()).then_some(())?;
     let fields = split_1c_braced_fields(field, 0)?;
@@ -23247,6 +23273,14 @@ pub(super) fn initial_table_properties(wrapper: &str, tag: &str, fields: &[&str]
         let Ok(members) = crate::strict::fields(value) else {return false};
         use ibcmd_form_schema::FormRootVariant;
         let Some(variant) = FormRootVariant::from_fields(&members) else {return false};
+        if let Some(restrictions) = ibcmd_form_schema::FormTableUseRestrictions::from_key(key) {
+            let FormRootVariant::Reference { type_uuid, payload } = variant else { return false };
+            let (_, kind, xml) = restrictions.empty_document();
+            return type_uuid == kind && payload.strip_prefix("{#base64:")
+                .and_then(|data| data.strip_suffix('}'))
+                .and_then(decode_base64_mime)
+                .is_some_and(|bytes| bytes.strip_prefix(b"\xef\xbb\xbf") == Some(xml.as_bytes()));
+        }
         if key == FORM_TABLE_SETTINGS_VIEW_MODE_BAG_KEY {
             return form_table_settings_view_mode_from_members(&members).is_some();
         }
@@ -23909,7 +23943,9 @@ pub fn form_conditional_group_schema(
     )
 }
 
-fn form_conditional_table_schema(
+/// Shared with the writer so role overrides shift the same table members.
+#[doc(hidden)]
+pub fn form_conditional_table_schema(
     wrapper: &str,
     fields: &[&str],
 ) -> Option<FormConditionalTableSchema> {
@@ -23917,9 +23953,11 @@ fn form_conditional_table_schema(
         wrapper,
         fields.len(),
         fields
-            .get(5)
+            .get(FormConditionalTableSchema::PREFIX_SLOT)
             .and_then(|field| parse_form_conditional_user_visible_common(field)),
-        fields.get(4).map(|field| field.trim()),
+        fields
+            .get(FormConditionalTableSchema::MARKER_SLOT)
+            .map(|field| field.trim()),
     )
 }
 
@@ -30309,6 +30347,18 @@ pub struct OverlayTableBindings {
 }
 
 impl OverlayTableBindings {
+    /// Compare the common flag and keep the overrides in export order, with
+    /// bare UUIDs even when the overlay has only a partial configuration.
+    pub fn visibility_roles(field: &str, common: bool) -> Option<Vec<(String, bool)>> {
+        if !crate::strict::valid_rights(field) {
+            return None;
+        }
+        match parse_form_rights_setting(field, &BTreeMap::new())? {
+            Some(rights) => (rights.common == common).then_some(rights.role_values),
+            None => common.then(Vec::new),
+        }
+    }
+
     pub fn from_body(body: &ParsedFormBodyBlob, names_by_id: &BTreeMap<&str, &str>) -> Self {
         let mut attributes = extract_form_body_attributes_with_dcs_type_index(
             &body.trailing,

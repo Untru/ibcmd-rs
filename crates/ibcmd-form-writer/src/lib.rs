@@ -716,7 +716,7 @@ use ibcmd_form_schema::{
     FormRootItemReferenceSchema, FormRootPropertyBagSchema, FormRootVariantAppearanceSchema,
     FormRootVerticalAlign, FormRootVerticalAlignSchema, FormTableCurrentRowUse,
     FormTableHorizontalScrollBar, FormTableInitialListView, FormTablePropertyBagKey as TableBagKey,
-    FormTableSchema, FormTableSearchOnInput, FormTooltipRepresentation,
+    FormTableSchema, FormTableSearchOnInput, FormTableUseRestrictions, FormTooltipRepresentation,
     FormWarningOnEditRepresentation, encode_form_table_command_bar_location,
     form_text_document_context_menu_child_is_valid, form_tooltip_representation_schema,
     form_tooltip_representation_supports_xml_tag, normalize_form_table_command_bar_location_xml,
@@ -4049,10 +4049,9 @@ fn format_native_table_record(
         }
         None if data_paths.fresh_modern => {
             let script = source
-                .and_then(dynamic_list::automatic::configuration)
-                .and_then(|config| {
-                    ConfigurationScriptVariant::from_metadata_name(&config.script_variant)
-                })
+                .and_then(|source| source.configuration_xml().ok())
+                .and_then(|xml| ibcmd_xml::source_defaults::table_bar_script(&xml))
+                .map(|(_, script)| script)
                 .ok_or_else(|| missing_service("a table with no command bar or known script"))?;
             let name =
                 ibcmd_schema::form_source_defaults::implicit_table_bar_name(&item.name, script);
@@ -4284,7 +4283,8 @@ fn format_native_table_record(
     let mut bag = native_table_property_bag(item, items, data_paths.attributes)?;
     // On a fresh 8.5 service table its own handlers materialize the empty
     // picture path. A handler on the field or form does not.
-    if nested_in_field {
+    let target = items.get(&item.name);
+    if nested_in_field && target.is_none_or(|target| target.stored_restriction.is_none()) {
         use ibcmd_format_schema::form_v85_rules::ServiceTableDefaults;
         let defaults = if data_paths.fresh_modern && !item.events.is_empty() {
             ServiceTableDefaults::for_handler(direct_table_type(item, data_paths.attributes))
@@ -4308,7 +4308,6 @@ fn format_native_table_record(
 
     // `{<count>,<uuid>…}` in uuid order, the shape the form root's set takes,
     // with each name resolved among the table's own standard commands.
-    let target = items.get(&item.name);
     let dynamic_list = target.is_some_and(|target| target.dynamic_list);
     let main_table_kind = target.and_then(|target| target.main_table_kind.as_deref());
     let mut excluded = item
@@ -4389,6 +4388,9 @@ pub(crate) struct RootPatchDefaults {
     empty_report_references: BTreeSet<&'static str>,
     catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
     report_values: Vec<(&'static str, String)>,
+    stored_empty_bag: bool,
+    table_restrictions: BTreeMap<String, stored_table::EmptyRestriction>,
+    escaped_titles: BTreeMap<String, String>,
     stored_keys: Vec<String>,
 }
 
@@ -4496,7 +4498,11 @@ impl RootPatchDefaults {
 
     fn read_base(blob: &[u8], xml_2_22: bool) -> Result<Self> {
         let body = parse_form_body_blob(blob).context("cannot read stored Form root defaults")?;
-        if let Some(defaults) = Self::read_known_layout(&body.layout)? {
+        if let Some(mut defaults) = Self::read_known_layout(&body.layout)? {
+            defaults.table_restrictions = stored_table::empty_restrictions(&body.layout)?;
+            if let Some(section) = body.trailing.first() {
+                defaults.escaped_titles = stored_escaped_titles(section);
+            }
             return Ok(defaults);
         }
         let fields = scan_braced_fields(&body.layout, 0)?;
@@ -4604,6 +4610,7 @@ impl RootPatchDefaults {
             catalog_storage_values: CATALOG_STORAGE_DEFAULTS
                 .map(|(key, _)| values.get(key).map(|value| (*value).to_owned())),
             report_values,
+            stored_empty_bag: keys.is_empty(),
             stored_keys: keys.into_iter().map(str::to_owned).collect(),
             ..Self::default()
         })
@@ -4736,7 +4743,8 @@ fn root_action(properties: &FormXmlBodyProperties, class: &str) -> bool {
     match class {
         FormRootPropertyBagSchema::CATALOG_OBJECT_TYPE
         | ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE => {
-            properties.group_list.is_none() && has_child_action(properties)
+            properties.group_list.is_none()
+                && (has_child_action(properties) || !properties.command_interface_items.is_empty())
         }
         FormRootPropertyBagSchema::REPORT_OBJECT_TYPE => has_child_action(properties),
         class if FormRootPropertyBagSchema::uses_fixed_object_storage(class) => {
@@ -4785,6 +4793,17 @@ fn native_root_property_bag(
     let write_defaults = defaults.fresh_ordinary
         && !main_attribute_class.is_empty()
         && root_action(properties, main_attribute_class);
+    // An explicit document or exchange plan can have no storage switches.
+    // A command declaration alone does not activate them.
+    let quiet_object = || {
+        defaults.fresh_ordinary
+            && !main_attribute_class.is_empty()
+            && properties.auto_fill_check.is_none()
+            && properties.events.is_empty()
+            && properties.command_set_excluded_commands.is_empty()
+            && properties.command_interface_items.is_empty()
+            && !has_child_action(properties)
+    };
     let main_attribute_class = effective_form_attribute_class(properties, main_attribute_class);
     defaults.validate_native_destination(properties, main_attribute_class)?;
     match main_attribute_class {
@@ -4818,9 +4837,17 @@ fn native_root_property_bag(
                     u8::from(properties.repost_on_write.unwrap_or(true))
                 ),
             ));
-            bag.push(("24", "{\"B\",0}".to_string()));
-            bag.push(("25", "{\"U\"}".to_string()));
-            bag.push(("26", "{\"B\",1}".to_string()));
+            // Destination admission has already excluded partial storage sets.
+            let stored_short = defaults.stored_keys.len()
+                == FormRootPropertyBagSchema::DOCUMENT_PROPERTY_KEYS.len();
+            if !stored_short
+                && (properties.auto_time.is_none()
+                    || properties.use_posting_mode.is_none()
+                    || properties.repost_on_write.is_none()
+                    || !quiet_object())
+            {
+                bag.extend(CATALOG_STORAGE_DEFAULTS.map(|(key, value)| (key, value.to_owned())));
+            }
         }
         CATALOG_OBJECT | CHARACTERISTIC_TYPE_OBJECT => {
             if let Some(folders) = properties.use_for_folders_and_items {
@@ -4857,6 +4884,8 @@ fn native_root_property_bag(
                 }
             }
         }
+        FormRootPropertyBagSchema::EXCHANGE_PLAN_OBJECT_TYPE
+            if defaults.stored_empty_bag || quiet_object() => {}
         class if FormRootPropertyBagSchema::uses_fixed_object_storage(class) => {
             // Both the short and complete stored sets have fixed values.
             // validate_destination checked the entire set before this point.
@@ -5299,6 +5328,55 @@ fn directly_bound_record_set(item: &FormXmlChildItem, attributes: &[FormXmlAttri
         })
 }
 
+fn composer_path<'a>(path: &'a str, attributes: &[FormXmlAttribute]) -> Option<&'a str> {
+    use ibcmd_schema::{
+        GeneratedMetadataOwnerFamily as Family, GeneratedMetadataOwnerRole as Role,
+    };
+
+    let (name, path) = path.split_once('.')?;
+    let mut matches = attributes.iter().filter(|attr| attr.name == name);
+    let attr = matches.next()?;
+    let [ty] = attr.types.as_slice() else {
+        return None;
+    };
+    if matches.next().is_some() || !attr.type_sets.is_empty() {
+        return None;
+    }
+    if ty == FormRootPropertyBagSchema::SETTINGS_COMPOSER_TYPE {
+        return Some(path);
+    }
+    if ty == FormRootPropertyBagSchema::REPORT_OBJECT_TYPE
+        || ibcmd_schema::parse_generated_metadata_owner(ty)
+            .is_some_and(|owner| owner.role() == Role::Object && owner.family() == Family::Report)
+    {
+        return path.strip_prefix("SettingsComposer.");
+    }
+    None
+}
+
+fn table_restriction_kind(
+    path: &str,
+    items: &BTreeMap<String, NativeItemTarget>,
+    attributes: &[FormXmlAttribute],
+) -> Option<FormTableUseRestrictions> {
+    if let Some(path) = path.strip_prefix("Items.") {
+        let (name, field) = path.split_once(".CurrentData.")?;
+        let parent = items.get(name)?;
+        if parent.tag != FormTableSchema::XML_TAG {
+            return None;
+        }
+        let owner = composer_path(parent.data_path.as_deref()?, attributes)?;
+        FormTableUseRestrictions::for_current_row(owner, field)
+    } else {
+        FormTableUseRestrictions::for_composer(composer_path(path, attributes)?)
+    }
+}
+
+fn empty_table_restrictions(restrictions: FormTableUseRestrictions) -> (&'static str, String) {
+    let (key, kind, xml) = restrictions.empty_document();
+    (key, dynamic_list::document_field(kind, &xml))
+}
+
 /// The keyed property bag of a `{55,…}` table record.
 ///
 /// Measured over all 10 738 tables of ERP УХ that split: every key that is not
@@ -5336,6 +5414,12 @@ fn native_table_property_bag(
     // lists alone).
     let target = items.get(&item.name);
     let bound_to_list = target.is_some_and(|target| target.dynamic_list);
+    let stored = target.and_then(|target| target.stored_restriction);
+    let binding = || {
+        item.data_path
+            .as_deref()
+            .and_then(|path| table_restriction_kind(path, items, attributes))
+    };
     let table_defaults = target.and_then(|target| target.fresh_table_defaults);
     let dynamic_list = bound_to_list
         || item.auto_refresh_period.is_some()
@@ -5530,7 +5614,7 @@ fn native_table_property_bag(
                 TableBagKey::AllowGettingCurrentRowUrl.key(),
                 flag("AllowGettingCurrentRowURL", true),
             ));
-        } else {
+        } else if stored.is_none() {
             // An explicit settings presentation on a nested path omits
             // the string even with handlers. On a direct value table an
             // active standard command still materializes it.
@@ -5552,12 +5636,32 @@ fn native_table_property_bag(
                 }
                 None => false,
             };
-            if !omit_picture {
+            if table_defaults == Some(true)
+                && bag.is_empty()
+                && item.row_picture_data_path.is_none()
+                && let Some(kind) = binding()
+            {
+                bag.push(empty_table_restrictions(kind));
+            } else if !omit_picture {
                 bag.push((
                     TableBagKey::PicturePathString.key(),
                     r#"{"S",""}"#.to_owned(),
                 ));
             }
+        }
+    }
+    if let Some(stored) = stored {
+        // Only empty documents reach here. Prefer the new binding when known.
+        let kind = binding().unwrap_or(stored.kind);
+        bag.insert(0, empty_table_restrictions(kind));
+        let picture = TableBagKey::PicturePathString.key();
+        if stored.picture && !bag.iter().any(|(key, _)| *key == picture) {
+            // Only the current-row URL flag sorts after the picture path.
+            let position = bag
+                .iter()
+                .position(|(key, _)| *key == TableBagKey::AllowGettingCurrentRowUrl.key())
+                .unwrap_or(bag.len());
+            bag.insert(position, (picture, TableBagKey::EMPTY_STRING.to_owned()));
         }
     }
     Ok(bag)
@@ -5875,6 +5979,7 @@ struct NativeItemTarget {
     /// Only a fresh ordinary table derives storage defaults from its handlers,
     /// excluded commands and buttons that run a standard command on it.
     fresh_table_defaults: Option<bool>,
+    stored_restriction: Option<stored_table::EmptyRestriction>,
     /// Whether the item is bound to an attribute of type `cfg:DynamicList`,
     /// which is what tells two uuids of the same command name apart.
     dynamic_list: bool,
@@ -9082,6 +9187,11 @@ fn format_native_form_body_with_bindings(
             NativeItemTarget {
                 tag: item.tag.clone(),
                 id: item.id.clone(),
+                stored_restriction: defaults
+                    .table_restrictions
+                    .get(&item.id)
+                    .filter(|_| item.tag == FormTableSchema::XML_TAG)
+                    .copied(),
                 fresh_table_defaults: (defaults.fresh_ordinary
                     && item.tag == FormTableSchema::XML_TAG)
                     .then_some(!item.events.is_empty() || !item.excluded_commands.is_empty()),
@@ -9108,6 +9218,7 @@ fn format_native_form_body_with_bindings(
             tag: "Form".to_string(),
             id: "0".to_string(),
             fresh_table_defaults: None,
+            stored_restriction: None,
             dynamic_list: main_attribute_class
                 == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE,
             main_table_kind: form_main_table_kind(bindings),
@@ -9249,6 +9360,7 @@ fn format_native_form_body_with_bindings(
         .collect::<Vec<_>>();
 
     let fresh_layout = defaults.fresh_ordinary;
+    let mut escaped_titles = std::mem::take(&mut defaults.escaped_titles);
     let projected_from_xml_2_22 = defaults.projected_from_xml_2_22;
     let one_slot_commands = defaults.one_slot_commands;
     if defaults.fresh_ordinary
@@ -9323,7 +9435,29 @@ fn format_native_form_body_with_bindings(
     let mut attributes = String::new();
     for attribute in &properties.attributes {
         let pattern = format_form_attribute_type_pattern(attribute, source)?;
-        let title = format_form_title_value(&attribute.title);
+        let title = if let Some(stored) = escaped_titles.remove(&attribute.id) {
+            // A single title can mix literal characters and UTF-16 escapes.
+            let decoded =
+                ibcmd_form_body::form_body::parse_form_localized_strings_complete(&stored).ok_or(
+                    StoredFormRootAdmissionError("invalid escaped attribute title"),
+                )?;
+            if decoded.len() == attribute.title.len()
+                && decoded
+                    .iter()
+                    .zip(&attribute.title)
+                    .all(|((lang, text), value)| {
+                        lang == &value.lang
+                            && (text == &value.content
+                                || *text == ibcmd_1c_text::crlf_line_breaks(&value.content))
+                    })
+            {
+                stored
+            } else {
+                format_form_attribute_title(attribute, false)
+            }
+        } else {
+            format_form_attribute_title(attribute, fresh_layout)
+        };
         // Member 13 is the column count and members 14.. the column records;
         // `format_form_attribute` reads both off this vector.
         let mut columns = Vec::with_capacity(attribute.columns.len());
@@ -19742,12 +19876,51 @@ fn form_text_chunk(text: &quick_xml::events::BytesText<'_>, path: &[String]) -> 
 }
 
 fn format_form_title_value(title: &[LocalizedString]) -> String {
+    format_form_title_with(title, format_1c_string)
+}
+
+// A title edit elsewhere must preserve both literal and escaped stored text.
+fn stored_escaped_titles(section: &str) -> BTreeMap<String, String> {
+    use ibcmd_1c_text::split_1c_braced_fields as fields;
+    use ibcmd_form_schema::{FormBodyFieldRole, InitialFormAttribute, form_body_section_records};
+
+    let mut titles = BTreeMap::new();
+    if section.contains('\\')
+        && let Some(items) = fields(section, 0)
+        && let Some(records) = form_body_section_records(FormBodyFieldRole::Attributes, &items)
+    {
+        for record in &items[records] {
+            if let Some(members) = fields(record, 0)
+                && let Some(attr) = InitialFormAttribute::from_raw(&members)
+                && attr.title.contains('\\')
+                && let Some(identity) = fields(attr.identity, 0)
+                && let [id] = identity.as_slice()
+            {
+                titles.insert(id.trim().to_owned(), attr.title.to_owned());
+            }
+        }
+    }
+    titles
+}
+
+fn format_form_attribute_title(attribute: &FormXmlAttribute, fresh: bool) -> String {
+    if fresh
+        && attribute.type_sets.is_empty()
+        && ibcmd_form_schema::attribute_title_uses_utf16_escapes(&attribute.types)
+    {
+        format_form_title_with(&attribute.title, ibcmd_1c_text::format_1c_string_utf16)
+    } else {
+        format_form_title_value(&attribute.title)
+    }
+}
+
+fn format_form_title_with(title: &[LocalizedString], quote: fn(&str) -> String) -> String {
     let mut output = format!("{{1,{}", title.len());
     for value in title {
         output.push_str(",{");
         output.push_str(&format_1c_string(&value.lang));
         output.push(',');
-        output.push_str(&format_1c_string(&value.content));
+        output.push_str(&quote(&value.content));
         output.push('}');
     }
     output.push('}');
@@ -20503,6 +20676,7 @@ fn patch_form_layout_table(
             }
         } else {
             if target == LayoutTarget::Stored {
+                stored_table::require_default_visibility(item)?;
                 if item.table_command_bar_location.is_some()
                     || item.scalars.contains_key(FormTableSchema::CHANGE_ROW_ORDER)
                 {
@@ -22389,34 +22563,6 @@ fn form_layout_field_warning_on_edit_representation_range(
     matches!(text[range.clone()].trim(), "0" | "1" | "2").then_some(range)
 }
 
-fn parse_form_layout_conditional_user_visible_common(value: &str) -> Option<bool> {
-    let value = value.trim();
-    let outer = scan_braced_fields(value, 0).ok()?;
-    if outer.len() != 2 || value[outer[0].clone()].trim() != "0" {
-        return None;
-    }
-    let condition_text = value[outer[1].clone()].trim();
-    let condition = scan_braced_fields(condition_text, 0).ok()?;
-    if condition.len() != 3
-        || condition_text[condition[0].clone()].trim() != "0"
-        || condition_text[condition[2].clone()].trim() != "0"
-    {
-        return None;
-    }
-    let typed_value_text = condition_text[condition[1].clone()].trim();
-    let typed_value = scan_braced_fields(typed_value_text, 0).ok()?;
-    if typed_value.len() != 2
-        || parse_1c_quoted_string(&typed_value_text[typed_value[0].clone()]).ok()? != "B"
-    {
-        return None;
-    }
-    match typed_value_text[typed_value[1].clone()].trim() {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
-    }
-}
-
 fn patch_table_measured_properties(
     text: &str,
     fields: &[Range<usize>],
@@ -22664,13 +22810,9 @@ fn normalize_table_fields(
         if FormTableSchema::from_raw_layout(wrapper, "Table", &raw_fields).is_some() {
             None
         } else {
-            Some(FormConditionalTableSchema::from_raw_layout(
+            Some(ibcmd_form_body::form_body::form_conditional_table_schema(
                 wrapper,
-                raw_fields.len(),
-                raw_fields
-                    .get(5)
-                    .and_then(|field| parse_form_layout_conditional_user_visible_common(field)),
-                raw_fields.get(4).map(|field| field.trim()),
+                &raw_fields,
             )?)
         };
     if let Some(conditional) = conditional_schema {
@@ -29565,6 +29707,161 @@ mod tests {
     }
 
     #[test]
+    fn fresh_attribute_title_escapes_both_utf16_units() -> anyhow::Result<()> {
+        for ty in ["xs:string", "xs:boolean"] {
+            let xml = format!(
+                "{FORM_XML_HEAD}<Attributes><Attribute name='Note' id='1'>\
+                 <Title><v8:item><v8:lang>en</v8:lang><v8:content>A\"🚀,B</v8:content>\
+                 </v8:item></Title><Type><v8:Type>{ty}</v8:Type></Type></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let attribute = &props.attributes[0];
+            let title = super::format_form_attribute_title(attribute, true);
+            assert_eq!(title, r#"{1,1,{"en","A"""\d83d"\de80,B"}}"#);
+            let stored = super::form::load_8_5_1::format_8_3_form_storage(&title)?;
+            assert_eq!(
+                ibcmd_form_body::form_body::parse_form_localized_strings(&stored),
+                [("en".to_owned(), "A\"🚀,B".to_owned())]
+            );
+            assert_eq!(
+                super::format_form_attribute_title(attribute, false),
+                r#"{1,1,{"en","A""🚀,B"}}"#
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn patch_keeps_the_stored_scalar_title_spelling() -> anyhow::Result<()> {
+        let xml = format!(
+            r#"{FORM_XML_HEAD}<AutoCommandBar name="Bar" id="-1"/>
+            <Attributes><Attribute name="Note" id="1">
+            <Title><v8:item><v8:lang>en</v8:lang><v8:content>A🚀,B🚀</v8:content></v8:item></Title>
+            <Type><v8:Type>xs:string</v8:Type></Type></Attribute></Attributes></Form>"#
+        );
+        let body = super::compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let escaped = r#"A"\d83d"\de80,B"\d83d"\de80"#;
+        let literal = "A🚀,B🚀";
+        let edit = xml.replace(
+            "<AutoCommandBar",
+            "<ReadOnly>true</ReadOnly><AutoCommandBar",
+        );
+        assert!(body.contains(escaped));
+        let mixed = r#"A"\d83d"\de80,B🚀"#;
+        for spelling in [escaped, literal, mixed] {
+            let prior =
+                super::form::load_8_5_1::format_8_3_form_storage(&body.replace(escaped, spelling))?;
+            let stored = super::deflate_raw(prior.as_bytes())?;
+            let patched = super::pack_native_form_body_blob_for_patch(
+                edit.as_bytes(),
+                None,
+                None,
+                None,
+                Some(&stored),
+            )?;
+            let raw = super::inflate_raw(&patched.blob)?;
+            let title = format!("{{1,1,\r\n{{\"en\",\"{spelling}\"}}\r\n}}");
+            assert!(prior.contains(&title));
+            assert!(std::str::from_utf8(&raw)?.contains(&title));
+
+            let renamed = super::pack_native_form_body_blob_for_patch(
+                edit.replace(literal, "Changed").as_bytes(),
+                None,
+                None,
+                None,
+                Some(&stored),
+            )?;
+            let raw = super::inflate_raw(&renamed.blob)?;
+            assert!(std::str::from_utf8(&raw)?.contains(r#"{"en","Changed"}"#));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn report_composer_resolves_the_generic_and_the_generated_type() -> anyhow::Result<()> {
+        for (ty, expected) in [
+            ("cfg:ReportObject", Some("Settings")),
+            ("cfg:ReportObject.Probe", Some("Settings")),
+            ("cfg:DocumentObject.Probe", None),
+        ] {
+            let xml = format!(
+                "{FORM_XML_HEAD}<Attributes><Attribute name='Data' id='1'>\
+                 <Type><v8:Type>{ty}</v8:Type></Type></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            assert_eq!(
+                super::composer_path("Data.SettingsComposer.Settings", &props.attributes),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn active_composer_tables_store_their_own_empty_restrictions() -> anyhow::Result<()> {
+        let head = FORM_XML_HEAD.replace(
+            "version=",
+            "xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" version=",
+        );
+        for (path, key, root, size) in [
+            (
+                "Data.Settings.Filter.FilterAvailableFields",
+                "0",
+                "AvailableFieldUseRestrictions",
+                234,
+            ),
+            (
+                "Data.Settings.DataParameters",
+                "1",
+                "AvailableParameterUseRestrictions",
+                238,
+            ),
+            (
+                "Items.Parent.CurrentData.ItemOutputParameters",
+                "1",
+                "AvailableParameterUseRestrictions",
+                238,
+            ),
+        ] {
+            let xml = format!(
+                r#"{head}<ChildItems><Table name="View" id="1">
+                <DataPath>{path}</DataPath>
+                <Events><Event name="OnActivateRow">Click</Event></Events>
+                </Table></ChildItems><Attributes><Attribute name="Data" id="2">
+                <Type><v8:Type>dcsset:SettingsComposer</v8:Type></Type></Attribute></Attributes></Form>"#
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let item = &props.child_items[0];
+            let target = |id: &str, path: &str| super::NativeItemTarget {
+                tag: item.tag.clone(),
+                id: id.into(),
+                fresh_table_defaults: Some(true),
+                stored_restriction: None,
+                dynamic_list: false,
+                main_table_kind: None,
+                data_path: Some(path.into()),
+            };
+            let mut items = std::collections::BTreeMap::from([
+                (item.name.clone(), target("1", path)),
+                ("Parent".into(), target("3", "Data.Settings")),
+            ]);
+            let bag = super::native_table_property_bag(item, &items, &props.attributes)?;
+            assert_eq!(bag.len(), 1);
+            assert_eq!(bag[0].0, key);
+            let payload = bag[0].1.split_once("#base64:").unwrap().1;
+            let data = super::decode_base64_mime(payload.trim_end_matches('}')).unwrap();
+            assert_eq!(data.len(), size);
+            assert!(String::from_utf8(data)?.contains(root));
+            items.get_mut(&item.name).unwrap().fresh_table_defaults = Some(false);
+            assert!(super::native_table_property_bag(item, &items, &props.attributes)?.is_empty());
+            let patch =
+                super::native_table_property_bag(item, &Default::default(), &props.attributes)?;
+            assert_eq!(patch, [("19", r#"{"S",""}"#.to_owned())]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn active_register_table_retains_only_its_row_filter() -> anyhow::Result<()> {
         for (ty, picture) in [
             ("cfg:InformationRegisterRecordSet.Probe", false),
@@ -29585,6 +29882,7 @@ mod tests {
                 tag: item.tag.clone(),
                 id: item.id.clone(),
                 fresh_table_defaults: Some(!item.events.is_empty()),
+                stored_restriction: None,
                 dynamic_list: false,
                 main_table_kind: None,
                 data_path: item.data_path.clone(),
@@ -29651,6 +29949,7 @@ mod tests {
             tag: item.tag.clone(),
             id: item.id.clone(),
             fresh_table_defaults: Some(false),
+            stored_restriction: None,
             dynamic_list: false,
             main_table_kind: None,
             data_path: item.data_path.clone(),
@@ -30579,6 +30878,10 @@ mod tests {
         assert!(Schema::admits_stored_patch_keys(&["0", "24"]));
         assert!(Schema::admits_stored_patch_keys(&["1"]));
         assert!(Schema::admits_stored_patch_keys(&Schema::DOCUMENT_KEYS));
+        assert!(Schema::admits_stored_patch_keys(
+            &Schema::DOCUMENT_PROPERTY_KEYS
+        ));
+        assert!(!Schema::admits_stored_patch_keys(&["2", "3", "4", "24"]));
         assert!(!Schema::admits_stored_patch_keys(&["0", "1"]));
         assert!(!Schema::admits_stored_patch_keys(&["2", "24"]));
         assert!(!Schema::admits_stored_patch_keys(&["24", "24"]));
@@ -31493,6 +31796,41 @@ mod tests {
     }
 
     #[test]
+    fn interface_items_activate_catalog_storage_and_group_list() -> anyhow::Result<()> {
+        for panel in ["", "CommandBar", "NavigationPanel"] {
+            let interface = if panel.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<CommandInterface><{panel}><Item><Command>Form.Command.Action</Command>\
+                     <Type>Added</Type><DefaultVisible>true</DefaultVisible></Item></{panel}>\
+                     </CommandInterface>"
+                )
+            };
+            let xml = format!(
+                "{FORM_XML_HEAD}<Commands><Command name='Action' id='1'><Action>Run</Action>\
+                 </Command></Commands>{interface}</Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            for class in ["cfg:DynamicList", "cfg:CatalogObject"] {
+                let bag = |defaults| {
+                    super::native_root_property_bag(
+                        &props,
+                        &[],
+                        &Default::default(),
+                        class,
+                        defaults,
+                    )
+                };
+                let fresh = bag(super::RootPatchDefaults::for_new_form(xml.as_bytes()))?;
+                assert_eq!(fresh.is_empty(), panel.is_empty());
+                assert!(bag(Default::default())?.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn child_actions_activate_fresh_list_and_catalog_roots() -> anyhow::Result<()> {
         for (control, active) in [
             ("<Button name='Run' id='1'/>", false),
@@ -31527,6 +31865,40 @@ mod tests {
                 assert!(list.is_empty() && catalog.is_empty());
             }
             assert!(bag("cfg:CatalogObject", Default::default())?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_fresh_objects_keep_only_explicit_document_properties() -> anyhow::Result<()> {
+        for (class, head, keys, stored_len) in [
+            (
+                "cfg:DocumentObject",
+                "<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode>\
+                 <RepostOnWrite>true</RepostOnWrite>",
+                vec!["2", "3", "4"],
+                6,
+            ),
+            ("cfg:ExchangePlanObject", "", vec![], 1),
+        ] {
+            let xml = format!(
+                "{FORM_XML_HEAD}{head}<ChildItems><Button name='Blank' id='1'/></ChildItems>\
+                 <Attributes><Attribute name='Data' id='1'><Type><v8:Type>{class}.Probe</v8:Type>\
+                 </Type><MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+            );
+            let props = super::parse_form_xml_body_properties(xml.as_bytes())?;
+            let bag = |defaults| {
+                super::native_root_property_bag(
+                    &props,
+                    &props.attributes,
+                    &Default::default(),
+                    class,
+                    defaults,
+                )
+            };
+            let fresh = bag(super::RootPatchDefaults::for_new_form(xml.as_bytes()))?;
+            assert_eq!(fresh.iter().map(|pair| pair.0).collect::<Vec<_>>(), keys);
+            assert_eq!(bag(Default::default())?.len(), stored_len);
         }
         Ok(())
     }

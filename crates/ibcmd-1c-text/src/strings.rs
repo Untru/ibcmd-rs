@@ -132,6 +132,28 @@ pub fn format_1c_string(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// A quoted literal with the paired UTF-16 escapes read by
+/// `parse_1c_quoted_string_with_len`.
+pub fn format_1c_string_utf16(value: &str) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else if ch.len_utf16() == 1 {
+            out.push(ch);
+        } else {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                write!(out, "\"\\{unit:04x}").expect("writing to a String cannot fail");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Every line feed not preceded by a carriage return becomes CR LF.
 ///
 /// A line break inside a stored string is CRLF, while the XML hands its text
@@ -168,6 +190,14 @@ mod tests {
             assert_eq!(format_1c_string(value), expected);
             assert_eq!(parse_1c_quoted_string(expected).as_deref(), Some(value));
         }
+    }
+
+    #[test]
+    fn paired_escapes_round_trip_alongside_quotes_and_bmp_text() {
+        let value = "A\"\u{10000}\u{e0032}Я";
+        let encoded = format_1c_string_utf16(value);
+        assert_eq!(encoded, r#""A"""\d800"\dc00"\db40"\dc32Я""#);
+        assert_eq!(parse_1c_quoted_string(&encoded).as_deref(), Some(value));
     }
 
     #[test]

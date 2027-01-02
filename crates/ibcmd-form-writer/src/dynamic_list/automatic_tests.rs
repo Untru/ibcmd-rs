@@ -241,6 +241,114 @@ fn hidden_keys_depend_on_the_physical_table() {
 }
 
 #[test]
+fn list_keys_follow_the_physical_source_even_under_an_alias() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let keys = |kind: &str, source: &str, member: &str| {
+        let xml = format!(
+            "<MetaDataObject><{kind}><Properties><Name>Probe</Name>\
+             <RegisterType>Balance</RegisterType></Properties></{kind}></MetaDataObject>"
+        );
+        let text = format!("ВЫБРАТЬ T.{member} КАК X, 1 КАК Z ИЗ {source}.Probe КАК T");
+        projection(
+            &parse(&text)?,
+            &format!("{kind}.Probe"),
+            &xml,
+            &Declarations::default(),
+        )
+    };
+    assert_eq!(
+        keys("DocumentJournal", "ЖурналДокументов", "Ссылка").unwrap(),
+        BTreeSet::from(["Date", "DeletionMark", "Posted", "X", "Z"].map(String::from))
+    );
+    for (kind, source) in [("BusinessProcess", "БизнесПроцесс"), ("Task", "Задача")]
+    {
+        assert_eq!(
+            keys(kind, source, "Ссылка").unwrap(),
+            BTreeSet::from(["Date", "DeletionMark", "X", "Z"].map(String::from))
+        );
+        assert!(keys(kind, source, "Дата").is_none());
+    }
+    assert_eq!(
+        keys("AccumulationRegister", "РегистрНакопления", "Регистратор").unwrap(),
+        BTreeSet::from(["LineNumber", "Period", "X", "Z"].map(String::from))
+    );
+    assert!(keys("AccountingRegister", "РегистрБухгалтерии", "Регистратор").is_none());
+}
+
+#[test]
+fn plan_and_characteristic_queries_keep_physical_keys_and_implicit_version() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    for (kind, source, hierarchy) in [
+        ("ExchangePlan", "ПланОбмена", false),
+        (
+            "ChartOfCharacteristicTypes",
+            "ПланВидовХарактеристик",
+            false,
+        ),
+        ("ChartOfCharacteristicTypes", "ПланВидовХарактеристик", true),
+    ] {
+        let xml = format!(
+            "<MetaDataObject><{kind}><Properties><Name>Probe</Name>\
+             <Hierarchical>{hierarchy}</Hierarchical></Properties></{kind}></MetaDataObject>"
+        );
+        let fields = |member: &str| {
+            let query = format!("ВЫБРАТЬ T.{member} КАК X, T.ВерсияДанных ИЗ {source}.Probe КАК T");
+            projection(
+                &parse(&query)?,
+                &format!("{kind}.Probe"),
+                &xml,
+                &Declarations::default(),
+            )
+        };
+        let mut expected = BTreeSet::from(["DataVersion", "DeletionMark", "X"].map(String::from));
+        if hierarchy {
+            expected.extend(["IsFolder", "Parent"].map(String::from));
+        }
+        assert_eq!(fields("Ссылка").unwrap(), expected);
+        assert!(fields("Код").is_none());
+    }
+}
+
+#[test]
+fn register_filter_keeps_unselected_dimensions_in_the_search() {
+    use super::available::{Declarations, manual_map};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let xml = "<MetaDataObject><InformationRegister><Properties><Name>Rates</Name>\
+               <WriteMode>Independent</WriteMode>\
+               <InformationRegisterPeriodicity>Second</InformationRegisterPeriodicity>\
+               </Properties><ChildObjects><Dimension><Properties><Name>Factor</Name>\
+               </Properties></Dimension><Dimension><Properties><Name>ObjectKey</Name>\
+               </Properties></Dimension></ChildObjects></InformationRegister></MetaDataObject>";
+    let text = "ВЫБРАТЬ 0 КАК A, 0 КАК H, T.Price КАК Q, 0 КАК Z, 0 КАК Я \
+                ИЗ РегистрСведений.Rates КАК T {ГДЕ T.Factor = &K}";
+    let paths = ["Rows.A", "Rows.H", "Rows.Q", "Rows.Z", "Rows.Я"]
+        .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+    let search = |text: &str| {
+        manual_map(
+            &parse(text)?,
+            "InformationRegister.Rates",
+            xml,
+            &Declarations::default(),
+            false,
+            &paths,
+        )
+    };
+    let map = search(text).unwrap();
+    assert_eq!(
+        paths
+            .each_ref()
+            .map(|(_, path)| map.required_id(path).unwrap()),
+        ["1", "3", "7", "11", "15"]
+    );
+    assert!(search(&text.replace(" ИЗ", " {ВЫБРАТЬ A, Z} ИЗ")).is_none());
+}
+
+#[test]
 fn marked_standard_names_resolve_only_when_the_canonical_field_is_available() {
     use super::available::{Declarations, manual_map};
     use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
@@ -552,6 +660,84 @@ fn a_query_only_union_binds_by_the_first_result_names() {
 }
 
 #[test]
+fn automatic_list_standards_depend_on_the_declared_table_kind() {
+    use super::automatic::table_fields_for_search;
+
+    let fields = |kind: &str, props: &str, child: &str| {
+        let xml = format!(
+            "<MetaDataObject><{kind}><Properties><Name>Probe</Name>{props}</Properties>\
+             <ChildObjects><{child}><Properties><Name>Extra</Name></Properties></{child}>\
+             </ChildObjects></{kind}></MetaDataObject>"
+        );
+        table_fields_for_search(&xml, kind, "Probe", true)
+    };
+    let names = |text: &str| {
+        text.split_whitespace()
+            .map(String::from)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(fields("Enum", "", "EnumValue").unwrap(), names("Order Ref"));
+    assert_eq!(
+        fields("DocumentJournal", "", "Column").unwrap(),
+        names("Date DeletionMark Extra Number Posted Ref Type")
+    );
+    let number = "<NumberLength>9</NumberLength>";
+    assert_eq!(
+        fields("BusinessProcess", number, "Attribute").unwrap(),
+        names("Completed Date DeletionMark Extra HeadTask Number Ref Started")
+    );
+    assert!(fields("BusinessProcess", "", "Attribute").is_none());
+    let kind = "ChartOfCharacteristicTypes";
+    let props = "<CodeLength>9</CodeLength><DescriptionLength>25</DescriptionLength>\
+                 <Hierarchical>true</Hierarchical>";
+    let mut expected =
+        names("Code DeletionMark Description Extra Predefined PredefinedDataName Ref ValueType");
+    assert_eq!(
+        fields(kind, &props.replace("true", "false"), "Attribute").unwrap(),
+        expected
+    );
+    expected.extend(["IsFolder", "Parent"].map(String::from));
+    assert_eq!(fields(kind, props, "Attribute").unwrap(), expected);
+}
+
+#[test]
+fn automatic_movement_search_counts_point_in_time_and_the_applicable_record_type() {
+    use super::automatic::table_fields_for_search;
+
+    let fields = |kind: &str, plain| {
+        let xml = format!(
+            "<MetaDataObject><AccumulationRegister><Properties><Name>Totals</Name>\
+             <RegisterType>{kind}</RegisterType></Properties><ChildObjects><Resource>\
+             <Properties><Name>Amount</Name></Properties></Resource></ChildObjects>\
+             </AccumulationRegister></MetaDataObject>"
+        );
+        table_fields_for_search(&xml, "AccumulationRegister", "Totals", plain)
+    };
+    let mut balance = fields("Balance", true).unwrap();
+    assert!(balance.contains("PointInTime"));
+    let paths = [
+        "Rows.Period",
+        "Rows.Active",
+        "Rows.Recorder",
+        "Rows.LineNumber",
+        "Rows.RecordType",
+        "Rows.Amount",
+    ]
+    .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+    let map = FieldMap::from_query_fields(balance.clone(), &paths).unwrap();
+    assert_eq!(
+        paths
+            .each_ref()
+            .map(|(_, path)| map.required_id(path).unwrap()),
+        ["4", "5", "9", "11", "14", "15"]
+    );
+    assert!(balance.remove("RecordType"));
+    assert_eq!(fields("Turnovers", true).unwrap(), balance);
+    assert!(fields("Balance", false).is_none());
+    assert!(fields("Unknown", true).is_none());
+}
+
+#[test]
 fn automatic_search_accounts_for_number_length_and_recorder_fields() {
     use super::automatic::table_fields_for_search;
 
@@ -578,6 +764,31 @@ fn automatic_search_accounts_for_number_length_and_recorder_fields() {
     assert_eq!(map.required_id(&paths[1].1).as_deref(), Some("8"));
     assert!(search(&xml.replace("Second", "RecorderPosition")).is_none());
     assert!(search(&xml.replace("RecorderSubordinate", "Unknown")).is_none());
+}
+
+#[test]
+fn document_search_retains_a_joined_register_result_without_adding_register_keys() {
+    use super::available::{Declarations, projection};
+    use ibcmd_form_body::form_body::parse_form_dynamic_list_query_selection_diagnostic as parse;
+
+    let xml = "<MetaDataObject><Document><Properties><Name>Invoice</Name></Properties>\
+               </Document></MetaDataObject>";
+    let fields = |table: &str, field: &str| {
+        let query = parse(&format!(
+            "ВЫБРАТЬ T.Ссылка КАК X, {field} ИЗ Документ.Invoice КАК T \
+             ЛЕВОЕ СОЕДИНЕНИЕ {table} КАК U ПО ИСТИНА"
+        ))?;
+        projection(&query, "Document.Invoice", xml, &Declarations::default())
+    };
+    let table = "РегистрСведений.Rates";
+    assert_eq!(
+        fields(table, "U.Price").unwrap(),
+        BTreeSet::from(["X", "Price", "Date", "DeletionMark", "Posted"].map(String::from))
+    );
+    for field in ["U.Период", "U.Period", "U.Дата", "V.Price"] {
+        assert!(fields(table, field).is_none());
+    }
+    assert!(fields("Справочник.Items", "U.Price").is_none());
 }
 
 #[test]

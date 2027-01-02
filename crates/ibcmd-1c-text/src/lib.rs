@@ -46,16 +46,16 @@ pub use braced::{
 };
 pub use fields::{
     asset_base64_token, base64_value, decode_base64_mime, decode_base64_mime_lenient,
-    encode_base64, extract_base64_payload, format_1c_date_time, is_uuid_like_ascii, is_uuid_text,
-    parse_1c_bool_field, parse_1c_bool_field_or_default, parse_1c_bool_flag, parse_1c_u32_field,
-    parse_non_zero_uuid, parse_uuid_field, platform_base64, platform_base64_token,
-    uuid_like_values, uuid_like_values_in_text_order,
+    encode_base64, extract_base64_payload, format_1c_date_time, grouped_base64, is_uuid_like_ascii,
+    is_uuid_text, parse_1c_bool_field, parse_1c_bool_field_or_default, parse_1c_bool_flag,
+    parse_1c_u32_field, parse_non_zero_uuid, parse_uuid_field, platform_base64,
+    platform_base64_token, uuid_like_values, uuid_like_values_in_text_order,
 };
 pub use namespaces::{PALETTE_COLORS_NS, declare_palette_namespace_beside_style};
 pub use paths::{is_source_path_segment, sanitize_source_path_segment};
 pub use strings::{
-    crlf_line_breaks, format_1c_string, parse_1c_quoted_string, parse_1c_quoted_string_with_len,
-    parse_1c_string, parse_1c_synonyms,
+    crlf_line_breaks, format_1c_string, format_1c_string_utf16, parse_1c_quoted_string,
+    parse_1c_quoted_string_with_len, parse_1c_string, parse_1c_synonyms,
 };
 pub use xml::{
     escape_xml_character_data, escape_xml_element_text, escape_xml_text, is_ncname, xml_bool,
