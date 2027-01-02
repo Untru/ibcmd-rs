@@ -268,6 +268,10 @@ pub(crate) fn admit_ordinary_maps(
 /// Params. This checks existing state only; it does not generate it.
 pub fn require_ordinary_stage_context(source: &ConfigurationSnapshot) -> Result<()> {
     source.validate_schema()?;
+    require_ordinary_params(source)
+}
+
+pub(crate) fn require_ordinary_params(source: &ConfigurationSnapshot) -> Result<()> {
     ensure!(
         !source
             .params

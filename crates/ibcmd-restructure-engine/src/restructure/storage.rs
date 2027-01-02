@@ -15,8 +15,10 @@
 //! `DBSchema.SerializedData`) and the empty marker `{0,{0}}` into `NewGenCreated` and `NewGenDropped`.
 //! `NewGenCreated` is a mini `DBSchema` (`{0,{<n>,<table entry>...}}`) with the new definitions of the
 //! `NG` tables created so far. `NewGenDropped` was never anything but the marker in the traced cases.
+//! With a schema serial the empty marker has a trailing zero serial. The
+//! `NewGen.AdditionalIndexes` property can survive a successful publication.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 
 use crate::metadata_model::brace::Brace;
 use crate::restructure::schema::DbSchema;
@@ -30,6 +32,14 @@ pub const NEW_GENERATION_SUFFIX: &str = "NG";
 
 /// `NewGenCreated` / `NewGenDropped` when nothing is in flight: BOM + `{0,` CRLF `{0}` CRLF `}`.
 pub const EMPTY_GENERATION: &[u8] = b"\xEF\xBB\xBF{0,\r\n{0}\r\n}";
+const EXTENDED_EMPTY_GENERATION: &[u8] = b"\xef\xbb\xbf{0,\r\n{0},0}";
+
+#[derive(Clone, Copy)]
+pub enum SchemaUse {
+    Standard,
+    /// Classic File partial import writes only ConfigSave.
+    PartialFileStage,
+}
 
 /// A `SchemaStorage` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,10 +56,33 @@ impl SchemaStorageRow {
     /// restructure may start from.
     pub fn is_idle(&self) -> bool {
         let empty = match DbSchema::parse_strict(&self.current_schema) {
-            Ok(schema) if schema.generation().is_some() => &b"\xef\xbb\xbf{0,\r\n{0},0}"[..],
+            Ok(schema) if schema.generation().is_some() => EXTENDED_EMPTY_GENERATION,
             _ => EMPTY_GENERATION,
         };
+        self.has_idle_markers(empty)
+    }
+
+    fn has_idle_markers(&self, empty: &[u8]) -> bool {
         self.status == STATUS_IDLE && self.new_gen_created == empty && self.new_gen_dropped == empty
+    }
+
+    /// Check the schema itself even when its two stored copies agree.
+    /// A partial File stage can preserve extended index declarations that
+    /// the restructure planner cannot generate.
+    pub fn validate_idle(&self, usage: SchemaUse) -> Result<()> {
+        if matches!(usage, SchemaUse::PartialFileStage)
+            && self.schema_id == 0
+            && self.has_idle_markers(EXTENDED_EMPTY_GENERATION)
+        {
+            return DbSchema::validate_extended_file_stage(&self.current_schema);
+        }
+        ensure!(
+            self.is_idle(),
+            "SchemaStorage {} has an unfinished generation",
+            self.schema_id
+        );
+        DbSchema::parse(&self.current_schema)?;
+        Ok(())
     }
 }
 
