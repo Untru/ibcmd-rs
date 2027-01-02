@@ -1019,6 +1019,49 @@ pub(super) fn prepare_cf_bootstrap(
     )
 }
 
+// Native 8.3.27.2214 can copy one chart's section synonym to every chart.
+// Identical inputs gave different results (docs/evidence/empty-lang.md).
+// Report one conflicting pair in descriptor order. Never pick a winner.
+fn warn_chart_synonyms(context: &EmptyStageContext, objects: &mut [EmptyStageObject]) {
+    use crate::metadata_model::xml::MetadataXml;
+
+    if !context.fresh_import || context.version != "2.20" {
+        return;
+    }
+    let mut charts = objects
+        .iter_mut()
+        .filter(|object| object.kind == ibcmd_schema::metadata_kind::CHART_OF_ACCOUNTS_KIND)
+        .filter_map(|object| {
+            let source = context.descriptors.source.read_source(&object.xml).ok()?;
+            let normalized = ibcmd_xml::import_synonyms::fresh::normalize(&source);
+            let xml = normalized
+                .as_ref()
+                .map_or(&*source, |(bytes, _)| bytes.as_slice());
+            let document = MetadataXml::parse(xml).ok()?;
+            let section = document
+                .object()
+                .ok()?
+                .path(&["Properties", "StandardTabularSections"])?
+                .children_named("StandardTabularSection")
+                .find(|s| s.attr("name") == Some("ExtDimensionTypes"))?;
+            Some((object, section.child("Synonym")?.localized()))
+        });
+    let Some((first, synonym)) = charts.next() else {
+        return;
+    };
+    if let Some((other, _)) = charts.find(|(_, value)| *value != synonym) {
+        other.warnings.push(crate::extension::build::BuildIssue {
+            code: "chart_section_synonym_conflict",
+            element: other.relative.clone(),
+            message: format!(
+                "{} and {} have different ExtDimensionTypes synonyms. Native 8.3.27.2214 \
+                 can copy one synonym to all charts. Each chart kept its own value.",
+                first.relative, other.relative
+            ),
+        });
+    }
+}
+
 fn prepare_stage(
     root: &Path,
     version: Option<&str>,
@@ -1084,7 +1127,7 @@ fn prepare_stage(
     let started = std::time::Instant::now();
     // One task per source XML, each mostly waiting for its files: the
     // file-bound pool, heaviest first.
-    let objects = map_heaviest_first(root, &paths, |path| {
+    let mut objects = map_heaviest_first(root, &paths, |path| {
         prepare_object(
             &context,
             path,
@@ -1093,6 +1136,7 @@ fn prepare_stage(
             bootstrap_templates.is_some() || context.extension,
         )
     })?;
+    warn_chart_synonyms(&context, &mut objects);
     if stage_timing::enabled() {
         eprintln!(
             "{}",

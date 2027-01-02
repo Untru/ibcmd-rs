@@ -3122,6 +3122,77 @@ mod tests {
             .to_string()
     }
 
+    fn fresh_charts_keep_separate_section_synonyms() {
+        use super::super::empty_stage::{prepare_cf_bootstrap, prepare_fresh_import};
+
+        let tree = scratch("fresh-charts");
+        let mut root = fs::read_to_string(fixture().join("Configuration.xml")).unwrap();
+        let start = root.find("<ChildObjects>").unwrap() + "<ChildObjects>".len();
+        let end = root.find("</ChildObjects>").unwrap();
+        root.replace_range(
+            start..end,
+            "<Language>Русский</Language><ChartOfAccounts>CorpusAccounts</ChartOfAccounts>\
+             <ChartOfAccounts>OtherAccounts</ChartOfAccounts>",
+        );
+        fs::write(tree.join("Configuration.xml"), root).unwrap();
+        copy_tree(&fixture().join("Languages"), &tree.join("Languages"));
+        let charts = tree.join("ChartsOfAccounts");
+        fs::create_dir(&charts).unwrap();
+        let original = include_str!(
+            "../../tests/fixtures/native-evidence/8.3.27.2214/register-generated-types/native/ChartsOfAccounts/CorpusAccounts.xml"
+        );
+        fs::write(charts.join("CorpusAccounts.xml"), original).unwrap();
+        let mut other = original.replace("CorpusAccounts", "OtherAccounts");
+        for (i, id) in original
+            .split(['"', '<', '>'])
+            .filter(|s| uuid::Uuid::try_parse(s).is_ok())
+            .enumerate()
+        {
+            other = other.replace(id, &format!("10000000-0000-4000-8000-{i:012}"));
+        }
+        let second = charts.join("OtherAccounts.xml");
+        // A translation omitted on fresh import makes no conflict.
+        let empty = "<v8:item><v8:lang>ru</v8:lang><v8:content/></v8:item>";
+        fs::write(
+            &second,
+            other.replacen("</xr:Synonym>", &format!("{empty}</xr:Synonym>"), 1),
+        )
+        .unwrap();
+        let code = "chart_section_synonym_conflict";
+        let equal = prepare_fresh_import(&tree, "2.20").unwrap();
+        let failures = equal.failures().collect::<Vec<_>>();
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(equal.warnings().all(|w| w.code != code));
+        drop(equal);
+
+        let start = other.find("<xr:Synonym>").unwrap();
+        let end = other.find("</xr:Synonym>").unwrap() + "</xr:Synonym>".len();
+        other.replace_range(start..end, "<xr:Synonym/>");
+        fs::write(&second, &other).unwrap();
+        for stage in [
+            prepare_cf_bootstrap(&tree, "2.20", &BTreeMap::new()).unwrap(),
+            prepare_fresh_import(&tree, "2.20").unwrap(),
+        ] {
+            assert_eq!(stage.warnings().filter(|w| w.code == code).count(), 1);
+            for (name, expected) in [("CorpusAccounts.xml", true), ("OtherAccounts.xml", false)] {
+                let owner = stage
+                    .objects
+                    .iter()
+                    .find(|o| o.xml == charts.join(name))
+                    .unwrap();
+                assert!(owner.failures.is_empty(), "{:?}", owner.failures);
+                let row = owner
+                    .rows
+                    .iter()
+                    .find(|r| r.family == "descriptor")
+                    .unwrap();
+                let raw = crate::module_blob::inflate_raw(&row.blob).unwrap();
+                let text = std::str::from_utf8(&raw).unwrap();
+                assert_eq!(text.contains(r#"{1,"","Extra dimension types"}"#), expected);
+            }
+        }
+    }
+
     fn fresh_import_omits_only_the_empty_translation() {
         use super::super::empty_stage::{prepare_cf_bootstrap, prepare_fresh_import};
 
@@ -3528,6 +3599,7 @@ mod tests {
             );
             return;
         }
+        fresh_charts_keep_separate_section_synonyms();
         fresh_import_omits_only_the_empty_translation();
         a_stage_that_exports_back_to_its_tree_passes();
         a_change_the_stage_does_not_carry_is_refused_and_named();
