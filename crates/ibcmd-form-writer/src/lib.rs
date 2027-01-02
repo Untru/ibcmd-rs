@@ -23,6 +23,11 @@ pub mod dynamic_list;
 mod embedded_spreadsheet;
 pub mod form_chart;
 pub mod form_planner;
+mod replace;
+pub use replace::{
+    FormModule, FormTarget, overlay_form_xml_equal, replace_form_body,
+    replace_form_body_for_target, replace_form_module,
+};
 
 /// The 2.21/2.22 (platform 8.5) route of the writer.
 pub mod form {
@@ -2373,7 +2378,21 @@ impl NativeDataPaths<'_> {
                 );
             }
         }
-        binding.ok_or_else(|| anyhow!("<{tag}> binds to {path}, which the writer cannot place"))
+        binding.ok_or_else(|| {
+            let message = format!("<{tag}> binds to {path}, which the writer cannot place");
+            let root = path.trim().split('.').next().unwrap_or_default();
+            if root.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                && root.chars().all(|c| c == '_' || c.is_alphanumeric())
+                && !path
+                    .trim()
+                    .starts_with(ibcmd_form_schema::FORM_ITEMS_PATH_PREFIX)
+                && !self.attributes.iter().any(|attr| attr.name == root)
+            {
+                missing_declaration(path, message)
+            } else {
+                anyhow!(message)
+            }
+        })
     }
 
     // Older exports can spell the last segment with the editor's name.
@@ -5908,9 +5927,12 @@ fn native_button_command(
         return Ok("{0}".to_string());
     };
     if let Some(name) = path.strip_prefix("Form.Command.") {
-        let id = command_ids
-            .get(name)
-            .ok_or_else(|| anyhow!("a button runs {path}, which the form does not declare"))?;
+        let id = command_ids.get(name).ok_or_else(|| {
+            missing_declaration(
+                path,
+                format!("a button runs {path}, which the form does not declare"),
+            )
+        })?;
         return Ok(format!("{{{id},{}}}", native::FORM_COMMAND_NAMESPACE_UUID));
     }
     if let Some(name) = form_standard_command_name(path) {
@@ -10186,6 +10208,25 @@ pub fn pack_form_body_blob_from_form_xml_base_free_through(
         return pack_new_form_2_22(form_xml, module_text, source, None);
     }
     pack_compact_form(form_xml, module_text, source)
+}
+
+#[derive(Debug)]
+struct MissingFormDeclaration {
+    path: String,
+    message: String,
+}
+
+impl std::fmt::Display for MissingFormDeclaration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn missing_declaration(path: &str, message: String) -> anyhow::Error {
+    anyhow::Error::msg(MissingFormDeclaration {
+        path: path.to_owned(),
+        message,
+    })
 }
 
 #[derive(Debug)]
@@ -17664,8 +17705,9 @@ pub fn native_command_interface_command(
             .find(|command| command.name == name)
             .map(|command| command.id.as_str())
             .ok_or_else(|| {
-                anyhow!(
-                    "a command interface item names {reference}, which the form does not declare"
+                missing_declaration(
+                    reference,
+                    format!("a command interface item names {reference}, which the form does not declare"),
                 )
             })?;
         return Ok(format!("{{{id},{FORM_COMMANDS}}}"));

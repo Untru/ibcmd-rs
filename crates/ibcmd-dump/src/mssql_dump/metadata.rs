@@ -178,6 +178,19 @@ pub(super) fn audit_with_original(
             );
         }
     };
+    audit_plain(file_name, blob, prepare_xml, selected, inflated)
+}
+
+pub(super) fn audit_plain(
+    file_name: &str,
+    blob: Cow<'_, [u8]>,
+    prepare_xml: bool,
+    selected: bool,
+    inflated: Vec<u8>,
+) -> (
+    MetadataTextRowAudit,
+    Option<Box<model_export::DescriptorInput>>,
+) {
     let text = match String::from_utf8(inflated) {
         Ok(value) => value,
         Err(_) => {

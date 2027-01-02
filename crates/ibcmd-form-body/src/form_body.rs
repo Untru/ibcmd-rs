@@ -5127,6 +5127,11 @@ pub fn extract_form_item_assets(bytes: &[u8]) -> Vec<FormItemAsset> {
 }
 
 pub fn extract_form_item_assets_from_text(text: &str) -> Vec<FormItemAsset> {
+    dedup_form_item_assets(form_item_assets_before_dedup(text))
+}
+
+/// Overlay must check collisions before flattening the two owners into Items.
+pub fn form_item_assets_before_dedup(text: &str) -> Vec<FormItemAsset> {
     // Each marker is placed by scanning every value that opens before it.
     let _brace_jumps = register_brace_jumps([text]);
     let mut assets = Vec::new();
@@ -5152,7 +5157,7 @@ pub fn extract_form_item_assets_from_text(text: &str) -> Vec<FormItemAsset> {
         offset = payload_end + 1;
     }
 
-    dedup_form_item_assets(assets)
+    assets
 }
 
 #[doc(hidden)]

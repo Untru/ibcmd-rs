@@ -624,7 +624,7 @@ impl ExtensionContext {
         }
     }
 
-    fn form_event_error(&self, row: &str) -> Option<String> {
+    pub(super) fn form_event_error(&self, row: &str) -> Option<String> {
         self.form_event_errors.lock().ok()?.get(row).cloned()
     }
 
@@ -2204,16 +2204,44 @@ pub fn validate_cfe_root_descriptor(packed: &[u8], root_name: &str) -> Result<()
     Ok(())
 }
 
+/// The same descriptor normalization as a full extension export, without
+/// retaining unrequested bodies or producing an extension source tree.
+pub(super) fn overlay_descriptors(
+    rows: &mut BTreeMap<String, Vec<u8>>,
+    batch: &super::form_overlay::Batch<'_>,
+) -> Result<ExtensionGuard> {
+    let mut headers = Vec::new();
+    let mut root = None;
+    for (name, bytes) in rows {
+        let row = match batch.plain(name, bytes) {
+            Some(plain) => normalize_plain(plain)?,
+            None => normalize_row(bytes)?,
+        };
+        if let Some(row) = row {
+            if row.is_root {
+                root = row.adopted.first().map(|header| header.uuid.clone());
+            }
+            headers.extend(row.adopted);
+            *bytes = row.packed;
+        }
+    }
+    activate(ExtensionContext::new(headers).with_root_header(root))
+}
+
 fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
     let Ok(plain) = inflate_raw_deflate(packed) else {
         return Ok(None);
     };
-    let Ok(text) = String::from_utf8(plain) else {
+    normalize_plain(&plain)
+}
+
+fn normalize_plain(plain: &[u8]) -> Result<Option<NormalizedRow>> {
+    let Ok(text) = std::str::from_utf8(plain) else {
         return Ok(None);
     };
     let (bom, body) = match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
-        None => ("", text.as_str()),
+        None => ("", text),
     };
     let normalized = normalize_descriptor(body)?;
     if normalized.adopted.is_empty() {
