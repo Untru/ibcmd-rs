@@ -37,6 +37,16 @@ const CONFIGINFO_KEY: &str = "configinfo";
 /// returned payload must be in the same representation as the corresponding
 /// base entry (`stored` or complete raw DEFLATE).
 pub trait OverlayCodec {
+    /// In-memory overlays apply entries in request order after preflight.
+    /// Dependent codecs can inspect the replacements already materialized.
+    fn prepare_needs_base(
+        &mut self,
+        _target: &StoragePatchTarget,
+        _entries: &[StorageEntry],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Resolves a compiler outcome that explicitly requires one base entry.
     fn resolve_needs_base(
         &mut self,
@@ -460,11 +470,14 @@ pub fn apply_overlay<C: OverlayCodec>(
         let packed = match patch_entry.outcome() {
             StoragePatchOutcome::Compiled(payload) => payload.bytes().to_vec(),
             StoragePatchOutcome::NeedsBase { required, .. } => codec
-                .resolve_needs_base(
-                    patch_entry.target(),
-                    required,
-                    &entries[planned.required_base_index.expect("preflighted base")],
-                )
+                .prepare_needs_base(patch_entry.target(), &entries)
+                .and_then(|()| {
+                    codec.resolve_needs_base(
+                        patch_entry.target(),
+                        required,
+                        &entries[planned.required_base_index.expect("preflighted base")],
+                    )
+                })
                 .map_err(|message| OverlayError::NeedsBaseCodec {
                     logical_key: patch_entry.target().key().as_str().to_owned(),
                     required: required.as_str().to_owned(),

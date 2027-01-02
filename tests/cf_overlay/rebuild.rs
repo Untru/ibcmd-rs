@@ -484,3 +484,46 @@ fn only_the_requested_body_is_rendered_and_supplies_its_own_picture() {
         b"unreadable unselected form"
     );
 }
+
+#[test]
+fn same_batch_role_rename_is_visible_to_the_form_writer() {
+    let dir = common::Scratch::new("overlay-role-rename");
+    let src = dir.join("src");
+    let base = dir.join("base.cf");
+    let before = dir.join("before");
+    let out = dir.join("changed.cf");
+    let after = dir.join("after");
+    let platform = "8.3.27";
+    tree(&src, "2.20", "Version8_3_27");
+    bootstrap(&src, &base, platform);
+    export(&base, &before, platform);
+    let role = src.join("Roles/Reader.xml");
+    let descriptor = fs::read_to_string(&role).unwrap();
+    fs::write(&role, descriptor.replace(">Reader<", ">Reviewer<")).unwrap();
+    let xml = fs::read_to_string(before.join(FORM)).unwrap();
+    assert!(xml.contains("Role.Reader"));
+    let edit = xml
+        .replace("Role.Reader", "Role.Reviewer")
+        .replace("BeforeTitle", "BatchTitle");
+    fs::write(src.join(FORM), &edit).unwrap();
+    success(
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "overlay", "--platform", platform])
+            .arg(&base)
+            .arg(&out)
+            .arg("--form-xml")
+            .arg(format!("{KEY}={}", src.join(FORM).display()))
+            .arg("--metadata-xml")
+            .arg(format!(
+                "c1000000-0000-4000-8000-000000000020={}",
+                role.display()
+            ))
+            .output()
+            .unwrap(),
+    );
+    export(&out, &after, platform);
+    assert!(ibcmd_xml::equal_ignoring_source_formatting(
+        edit.as_bytes(),
+        &fs::read(after.join(FORM)).unwrap()
+    ));
+}

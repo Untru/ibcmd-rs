@@ -239,7 +239,7 @@ fn row(name: &str, binary: Vec<u8>) -> Result<ConfigRow> {
 /// One index per invocation. No unselected form, BSL, template or help
 /// payload enters the source exporter.
 pub fn rebuild_overlay_forms(
-    image: &StorageImage,
+    entries: &[StorageEntry],
     requests: BTreeMap<&str, &[u8]>,
     extension: bool,
 ) -> Result<OverlayForms> {
@@ -253,7 +253,7 @@ pub fn rebuild_overlay_forms(
         promote_to: None,
     };
     let mut descriptors = BTreeMap::new();
-    for entry in image.entries() {
+    for entry in entries {
         let name = entry.logical_key().as_str();
         anyhow::ensure!(
             batch.entries.insert(name, entry).is_none(),
