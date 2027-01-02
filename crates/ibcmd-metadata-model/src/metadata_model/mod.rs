@@ -1057,7 +1057,7 @@ pub fn compile_target_descriptor(
             _ => false,
         };
     if measured {
-        return layout.compile(xml_path, xml, context);
+        return compile_descriptor_with_layout(kind, xml_path, xml, context, Layout::Fresh(layout));
     }
     compile_descriptor(kind, xml_path, xml, context)
 }
@@ -1123,6 +1123,7 @@ pub fn matches_report_writer_layout(
 
 enum Layout {
     Normal,
+    Fresh(RecordLayout),
     Record(RecordLayout),
     Writer,
     ImportChart,
@@ -1164,7 +1165,7 @@ fn compile_descriptor_with_layout(
     if let Some(codec) = ir_codec::for_kind(kind) {
         let tree = ir_codec::compile_row_from_xml(codec, xml, context, &layout)?;
         let version = match layout {
-            Layout::Record(record) => record.header_profile().xml_version(),
+            Layout::Fresh(record) | Layout::Record(record) => record.header_profile().xml_version(),
             _ => &context.version,
         };
         return Ok(serialize_row(&descriptor_for_dialect(tree, version)));

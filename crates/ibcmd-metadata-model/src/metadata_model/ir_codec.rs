@@ -264,7 +264,7 @@ pub(super) fn compile_row_from_xml(
     use ibcmd_format_schema::basic_db_object::F_STANDARD_TABULAR_SECTIONS;
     use ibcmd_ir::ir::IrValue;
 
-    let writer_layout = matches!(layout, Layout::Writer | Layout::Record(_));
+    let writer_layout = matches!(layout, Layout::Writer | Layout::Fresh(_));
     if codec == IrCodec::WebSocketClient {
         let document = ibcmd_xml::XmlReader::from_slice(xml)?;
         ibcmd_xml::metadata::validate_websocket_client_headers_namespaces(&document)?;
@@ -273,7 +273,7 @@ pub(super) fn compile_row_from_xml(
         super::interface::validate_source(xml, &context.version)?;
     }
     let (read_profile, profile) = match layout {
-        Layout::Record(record) => (
+        Layout::Fresh(record) | Layout::Record(record) => (
             profile_for_codec(codec, context)?
                 .max(record.profile)
                 .max(ProfileId::V8_5_1),
@@ -290,7 +290,7 @@ pub(super) fn compile_row_from_xml(
         true,
         &resolver,
     )?;
-    if matches!(layout, Layout::Record(_)) {
+    if matches!(layout, Layout::Fresh(_) | Layout::Record(_)) {
         check_record_fields(&object, profile)?;
     }
     // Ordinary conversion preserves these entries (v010_std_ts_synonym).
@@ -318,7 +318,18 @@ pub(super) fn compile_row_from_xml(
     let mut row = match codec {
         IrCodec::Db(_) => {
             let compat = db_write_compat(kind.xml_name(), context, writer_layout);
-            encode_db_row(codec, &object, profile, compat, &resolver)?
+            if kind == ObjectKind::Report && matches!(layout, Layout::Record(_)) {
+                // A retained Report can have a newer owner than its nested
+                // attributes. Bind only the owner to the selected schema.
+                let mut spec = *db_wire_spec(kind).expect("registered Report descriptor");
+                spec.legacy_owner_tag =
+                    ibcmd_format_schema::ResolvedSchema::resolve_cached(kind, profile)
+                        .revision
+                        .revision_tag;
+                db_object_codec::encode_db_object_row(&object, &spec, profile, compat, &resolver)?
+            } else {
+                encode_db_row(codec, &object, profile, compat, &resolver)?
+            }
         }
         _ => encode_row_ir(codec, &object, profile, &resolver)?,
     };

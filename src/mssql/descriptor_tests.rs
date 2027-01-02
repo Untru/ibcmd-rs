@@ -132,3 +132,68 @@ fn a_full_rebuild_does_not_read_the_previous_descriptor() -> Result<()> {
     assert_eq!(rebuilt[ENUM], expected[ENUM]);
     Ok(())
 }
+
+#[test]
+fn retained_standard_attributes_follow_version_8324() -> Result<()> {
+    let root = tree()?;
+    let configuration = root.join("Configuration.xml");
+    fs::write(
+        &configuration,
+        fs::read_to_string(&configuration)?.replace("Version8_3_27", "Version8_3_24"),
+    )?;
+    let catalog = include_str!(
+        "../../tests/fixtures/native-export-commands/owned/shallow/Catalogs/CorpusList.xml"
+    );
+    let start = catalog
+        .find(r#"<xr:StandardAttribute name="Ref">"#)
+        .unwrap();
+    let end = catalog[start..].find("</xr:StandardAttribute>").unwrap();
+    let attributes = format!(
+        r#"<StandardAttributes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">{}</xr:StandardAttribute></StandardAttributes>"#,
+        &catalog[start..start + end]
+    );
+    let enumeration = status("2.20", "").replace(
+        "<Characteristics/>",
+        &format!("{attributes}<Characteristics/>"),
+    );
+    let section = format!(
+        r#"<TabularSection uuid="10000000-0000-4000-8000-000000000201">
+        <InternalInfo>
+        <xr:GeneratedType name="ReportTabularSection.FilterProbeReport.Rows" category="TabularSection">
+        <xr:TypeId>10000000-0000-4000-8000-000000000211</xr:TypeId>
+        <xr:ValueId>10000000-0000-4000-8000-000000000212</xr:ValueId></xr:GeneratedType>
+        <xr:GeneratedType name="ReportTabularSectionRow.FilterProbeReport.Rows" category="TabularSectionRow">
+        <xr:TypeId>10000000-0000-4000-8000-000000000213</xr:TypeId>
+        <xr:ValueId>10000000-0000-4000-8000-000000000214</xr:ValueId></xr:GeneratedType>
+        </InternalInfo><Properties><Name>Rows</Name><Synonym/><Comment/><ToolTip/>
+        <FillChecking>DontCheck</FillChecking>{}</Properties><ChildObjects/></TabularSection>"#,
+        attributes.replace("\"Ref\"", "\"LineNumber\"")
+    );
+    let report = fs::read_to_string(root.join(REPORT_XML))?
+        .replace("</ChildObjects>", &format!("{section}</ChildObjects>"));
+    let files = [(
+        configuration.clone(),
+        std::sync::Arc::new(fs::read(configuration)?),
+    )];
+    let cx = crate::metadata_model::DescriptorContext::with_closed_files(
+        &root,
+        "2.20",
+        &files,
+        crate::metadata_model::root::ConfigurationShape::V68,
+    )?;
+    for (kind, path, source) in [
+        ("Enum", ENUM_XML, enumeration),
+        ("Report", REPORT_XML, report),
+    ] {
+        let path = root.join(path);
+        let compile =
+            |xml: &str| crate::metadata_model::compile_descriptor(kind, &path, xml.as_bytes(), &cx);
+        let old = parse_row_strict(&compile(&source)?)?;
+        let edited = source.replacen("<Comment/>", "<Comment>changed</Comment>", 1);
+        let expected = compile(&edited)?;
+        assert!(String::from_utf8_lossy(&expected).contains("{13,24,"));
+        let layout = RecordLayout::stored(kind, &old)?.unwrap();
+        assert_eq!(layout.compile(&path, edited.as_bytes(), &cx)?, expected);
+    }
+    Ok(())
+}
