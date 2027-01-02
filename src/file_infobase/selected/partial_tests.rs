@@ -940,6 +940,12 @@ fn partial_85_schema_rewrites_a_carried_template_without_a_source_palette() -> R
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains(ibcmd_1c_text::PALETTE_COLORS_NS), "{build}");
         assert_ne!(bytes, crate::module_blob::inflate_raw(&before[&key])?);
+        let mixed = BTreeMap::from([
+            (SCHEMA.to_owned(), files[SCHEMA].clone()),
+            (FORM.to_owned(), files[FORM].clone()),
+        ]);
+        let error = partial::check_mixed_layouts(target.xml_version(), &files, &mixed).unwrap_err();
+        assert!(error.to_string().contains(SCHEMA) && error.to_string().contains(FORM));
     }
     Ok(())
 }

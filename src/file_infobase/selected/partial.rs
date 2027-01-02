@@ -30,6 +30,56 @@ pub(super) fn template_layout(
     Ok(platform.form_layout())
 }
 
+pub(super) fn template_kind(xml: &[u8]) -> Result<TemplateKind> {
+    let doc = crate::metadata_model::xml::MetadataXml::parse(xml)?;
+    let name = doc
+        .object()?
+        .child("Properties")
+        .context("missing template properties")?
+        .explicit_scalar("TemplateType")?
+        .context("missing template type")?;
+    Ok(TemplateKind::parse(name)?)
+}
+
+/// On 8.5 a versionless schema in the same request as a versioned layout
+/// can leave temporary members even on native failure. Refuse the whole
+/// combination independently of the order in which owners were resolved.
+pub(super) fn check_mixed_layouts(
+    version: InfobaseConfigSourceVersion,
+    files: &Files,
+    inputs: &Files,
+) -> Result<()> {
+    if version == InfobaseConfigSourceVersion::V2_20 {
+        return Ok(());
+    }
+    let mut schema = None;
+    let mut layout = None;
+    for path in inputs.keys() {
+        if path.ends_with("/Ext/Form.xml") {
+            layout = Some(path);
+        }
+        let Some(folder) = path.strip_suffix("/Ext/Template.xml") else {
+            continue;
+        };
+        let descriptor = files
+            .get(&format!("{folder}.xml"))
+            .with_context(|| format!("no published template for {path}"))?;
+        match template_kind(descriptor)? {
+            TemplateKind::DataCompositionSchema
+            | TemplateKind::DataCompositionAppearanceTemplate
+            | TemplateKind::GeographicalSchema => schema = Some(path),
+            TemplateKind::GraphicalSchema | TemplateKind::HtmlDocument => layout = Some(path),
+            _ => {}
+        }
+    }
+    if let (Some(schema), Some(layout)) = (schema, layout) {
+        return Err(refuse(format!(
+            "unsafe mixed XML versions in partial import of {schema} and {layout}"
+        )));
+    }
+    Ok(())
+}
+
 /// An editor selection covers the top-level object. A partial import needs
 /// the exact descriptor at the end of the stored ownership chain.
 pub(super) fn owner_name(path: &str) -> Option<String> {
@@ -288,21 +338,11 @@ impl Assets<'_> {
         use crate::compiler::bodies::template::{
             TemplateSource, compile_evidenced_template, compile_scalar_source_template,
         };
-        let declared = |xml: &[u8]| -> Result<TemplateKind> {
-            let doc = crate::metadata_model::xml::MetadataXml::parse(xml)?;
-            let name = doc
-                .object()?
-                .child("Properties")
-                .context("missing template properties")?
-                .explicit_scalar("TemplateType")?
-                .context("missing template type")?;
-            Ok(TemplateKind::parse(name)?)
-        };
-        let kind = declared(xml)?;
+        let kind = template_kind(xml)?;
         let layout = template_layout(kind, platform, shape, self.source.version)?;
         let modern = layout >= crate::platform::FormLayout::V8_5_1;
         ensure!(
-            kind == declared(retained)?,
+            kind == template_kind(retained)?,
             "selected template type differs from the retained descriptor"
         );
         let path = format!("{}/Ext/{}", owner.folder, kind.source_file());

@@ -668,6 +668,7 @@ fn verify_selection(
     let checked = originals.keys().cloned().collect::<Vec<_>>();
     let mut warnings = Vec::new();
     let (tree, expected_files) = if let Some(files) = &mut before {
+        partial::check_mixed_layouts(source.version, files, &originals)?;
         warnings = partial::missing_help_attachments(files, &originals, source.held.baseline());
         files.extend(originals.clone());
         (
