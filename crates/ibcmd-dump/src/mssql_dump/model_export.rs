@@ -1033,11 +1033,15 @@ impl ModelExport {
                 && ibcmd_1c_text::is_source_path_segment(&header.name)
             {
                 headers.insert(id.as_str(), header.name.as_str());
-                if partial_types.contains(kind)
+                let defines_pattern = matches!(kind, "DefinedType" | "ChartOfCharacteristicTypes");
+                if (defines_pattern || partial_types.contains(kind))
                     && let Ok(tree) = metadata::descriptor_tree(&row.text, plan.inputs.get(id))
                     && let Ok(identity) = object_names(kind, &tree)
                     && identity.uuid == *id
                 {
+                    if defines_pattern {
+                        names.add(&identity);
+                    }
                     for ty in identity.types {
                         if !types.contains_key(&ty.type_id) {
                             names.insert_type(&ty.type_id, &ty.name);
