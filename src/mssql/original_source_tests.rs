@@ -816,7 +816,7 @@ fn stored_list_readback_failures_warn_after_a_successful_edit() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn stored_form_edit() -> (String, String) {
+pub(crate) fn stored_form_edit() -> (String, String) {
     let original = field_form(
         "2.20",
         "Object",

@@ -19905,3 +19905,5 @@ mod onecdec_tests;
 
 #[cfg(test)]
 mod original_source_tests;
+#[cfg(test)]
+pub(crate) use original_source_tests::stored_form_edit;
