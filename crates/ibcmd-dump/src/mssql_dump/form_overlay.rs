@@ -276,14 +276,16 @@ impl MemoryFiles {
     }
 }
 
+type Requests<'a> = BTreeMap<&'a str, &'a [u8]>;
+
 pub(super) struct Batch<'a> {
     entries: BTreeMap<&'a str, &'a StorageEntry>,
-    requests: BTreeMap<&'a str, &'a [u8]>,
+    groups: Vec<(Version, Requests<'a>)>,
     files: Arc<MemoryFiles>,
     result: OverlayForms,
     platform: Option<PlatformSpec>,
-    // None during comparison, before the writer needs a Configuration tuple.
-    configuration: Option<Version>,
+    extension: bool,
+    started: Instant,
 }
 
 #[derive(Default)]
@@ -301,7 +303,7 @@ fn row(name: &str, binary: Vec<u8>) -> Result<ConfigRow> {
     }))
 }
 
-/// Share indexes by request dialect. No unselected form, BSL, template or help
+/// Share indexes across all request dialects. No unselected form, BSL, template or help
 /// payload enters the source exporter.
 pub fn rebuild_overlay_forms(
     entries: &[StorageEntry],
@@ -331,11 +333,15 @@ pub fn rebuild_overlay_forms(
     }
     let mut batch = Batch {
         entries: BTreeMap::new(),
-        requests: BTreeMap::new(),
+        groups: groups
+            .into_iter()
+            .filter(|(_, group)| !group.is_empty())
+            .collect(),
         files: Arc::default(),
         result: OverlayForms::default(),
         platform,
-        configuration: None,
+        extension,
+        started: Instant::now(),
     };
     let mut descriptors = BTreeMap::new();
     for entry in entries {
@@ -351,49 +357,22 @@ pub fn rebuild_overlay_forms(
     let _extension = extension
         .then(|| extension::overlay_descriptors(&mut descriptors))
         .transpose()?;
-    // Export only XML first. A descriptor that cannot be compiled, an
-    // ambiguous Items path or an incompatible target cannot veto a no-op.
-    for (version, group) in &mut groups {
-        batch.requests = std::mem::take(group);
-        batch.prepare(*version, &descriptors)?;
-        *group = std::mem::take(&mut batch.requests);
-    }
-    if groups.iter().any(|(_, group)| !group.is_empty()) {
-        batch.configuration = Some(batch.configuration_version(extension, &descriptors)?);
-        for (version, group) in groups {
-            batch.requests = group;
-            batch.prepare(version, &descriptors)?;
+    let mut rows = descriptors
+        .into_iter()
+        .map(|(name, bytes)| row(&name, bytes))
+        .collect::<Result<Vec<_>>>()?;
+    for (_, group) in &batch.groups {
+        for &name in group.keys() {
+            rows.push(batch.row(name)?);
         }
     }
+    let version = batch.groups.first().context("missing request dialect")?.0;
+    batch.prepare(version, rows)?;
     Ok(batch.result)
 }
 
 impl Batch<'_> {
-    pub(super) fn comparing(&self) -> bool {
-        self.configuration.is_none()
-    }
-
-    // A modern Configuration descriptor needs its own decoder even when
-    // the selected forms are viewed through XML 2.20.
-    pub(super) fn descriptor_version(&self, request: Version) -> Version {
-        match (self.configuration, request) {
-            (Some(Version::V2_22), _) => Version::V2_22,
-            (Some(Version::V2_21), Version::V2_20) => Version::V2_21,
-            _ => request,
-        }
-    }
-
-    fn prepare(&mut self, version: Version, descriptors: &BTreeMap<String, Vec<u8>>) -> Result<()> {
-        if self.requests.is_empty() {
-            return Ok(());
-        }
-        let mut rows = descriptors
-            .iter()
-            .map(|(name, bytes)| row(name, bytes.clone()))
-            .collect::<Result<Vec<_>>>()?;
-        for &name in self.requests.keys() {
-            rows.push(self.row(name)?);
-        }
+    fn prepare(&mut self, version: Version, rows: Vec<ConfigRow>) -> Result<()> {
         let _ = prepare_dump_rows(
             Path::new("overlay"),
             false,
@@ -426,18 +405,14 @@ impl Batch<'_> {
         row(name, self.entry(name)?.packed_payload().to_vec())
     }
 
-    fn configuration_version(
-        &self,
-        extension: bool,
-        descriptors: &BTreeMap<String, Vec<u8>>,
-    ) -> Result<Version> {
+    fn configuration_version(&self, plan: &model_export::ModelPlan) -> Result<Version> {
         use ibcmd_format_schema::configuration as cfg;
         use ibcmd_mssql_extensions::mssql_extension_stage::validate_overlay_configinfo_manifest;
         use ibcmd_restructure::configuration_service::{parse_root_plain, parse_version_plain};
 
         // The version row follows compatibility. A modern Configuration
         // tuple can coexist with 8.3 compatibility in an 8.5 archive.
-        let (id, compatibility) = if extension {
+        let (id, compatibility) = if self.extension {
             let info =
                 validate_overlay_configinfo_manifest(self.entry("configinfo")?.unpacked_payload())?;
             (
@@ -450,11 +425,9 @@ impl Batch<'_> {
             (root.configuration_uuid, service.compatibility)
         };
         ibcmd_restructure::configuration_service::CompatibilityMode::from_stored(compatibility)?;
-        let descriptor = descriptors
-            .get(&id)
+        let text = plan
+            .stored_text(&id)
             .with_context(|| format!("missing Configuration descriptor {id}"))?;
-        let plain = inflate_raw_deflate(descriptor)?;
-        let text = std::str::from_utf8(&plain)?.trim_start_matches('\u{feff}');
         refs::parse_configuration_reference_text_for_row(text, &id)
             .with_context(|| format!("cannot resolve Configuration descriptor {id}"))?;
         // Only a recognized modern tuple can promote a classic form. A
@@ -498,8 +471,8 @@ impl Batch<'_> {
             .is_some_and(|platform| platform.writes_default_button_importance())
     }
 
-    fn compare(&mut self, context: &DumpRowContext<'_>) -> Result<()> {
-        for (name, xml) in std::mem::take(&mut self.requests) {
+    fn compare(&mut self, context: &DumpRowContext<'_>, requests: &mut Requests<'_>) -> Result<()> {
+        for (name, xml) in std::mem::take(requests) {
             let stored = self.entry(name)?.packed_payload();
             let matches = |importance| -> Result<bool> {
                 let (path, _) = render(context, name, stored, &self.files, true, importance)
@@ -517,7 +490,7 @@ impl Batch<'_> {
                 let packed = stored.to_vec();
                 self.result.rows.insert(name.to_owned(), packed);
             } else {
-                self.requests.insert(name, xml);
+                requests.insert(name, xml);
             }
         }
         Ok(())
@@ -527,12 +500,79 @@ impl Batch<'_> {
         &mut self,
         context: &DumpRowContext<'_>,
         rows: &[ConfigRow],
+        texts: &[MetadataTextRow],
+        plan: model_export::ModelPlan,
     ) -> Result<()> {
-        let Some(configuration) = self.configuration else {
-            return self.compare(context);
-        };
+        let prepared = Instant::now();
+        let mut groups = std::mem::take(&mut self.groups);
+        for (version, requests) in &mut groups {
+            with_dialect(context, texts, *version, |view| {
+                self.compare(view, requests)
+            })?;
+        }
+        let compared = Instant::now();
+        let changed = groups.iter().map(|(_, group)| group.len()).sum::<usize>();
+        if changed > 0 {
+            anyhow::ensure!(
+                texts
+                    .iter()
+                    .filter(|row| is_configuration_metadata_row(row))
+                    .take(2)
+                    .count()
+                    == 1,
+                "cannot determine descriptor ownership without a unique Configuration root"
+            );
+            let configuration = self.configuration_version(&plan)?;
+            let mut model = model_export::ModelExport::for_overlay(
+                plan,
+                texts,
+                context.form_object_refs,
+                context.type_index,
+                extension::active().as_deref(),
+            );
+            for (version, requests) in groups {
+                if requests.is_empty() {
+                    continue;
+                }
+                let descriptor_version = match (configuration, version) {
+                    (Version::V2_22, _) => Version::V2_22,
+                    (Version::V2_21, Version::V2_20) => Version::V2_21,
+                    _ => version,
+                };
+                model.overlay_version(descriptor_version);
+                let descriptor_context = DumpRowContext {
+                    source_version: descriptor_version,
+                    model_export: Some(&model),
+                    asset_names: model.names(),
+                    ..*context
+                };
+                let descriptors = DescriptorIndex::new(&descriptor_context, rows);
+                with_dialect(context, texts, version, |view| {
+                    self.edit(view, &requests, configuration, &descriptors)
+                })?;
+            }
+        }
+        if config_dump_info::profile_native_inventory() {
+            eprintln!(
+                "cf overlay forms: rows={} changed={changed} prepare_ms={} compare_ms={} edit_ms={}",
+                rows.len(),
+                prepared.duration_since(self.started).as_millis(),
+                compared.duration_since(prepared).as_millis(),
+                compared.elapsed().as_millis()
+            );
+        }
+        Ok(())
+    }
+
+    fn edit(
+        &mut self,
+        context: &DumpRowContext<'_>,
+        requests: &Requests<'_>,
+        configuration: Version,
+        descriptors: &DescriptorIndex<'_>,
+    ) -> Result<()> {
         let mut originals = BTreeMap::new();
-        for (&name, &xml) in &self.requests {
+        for (&name, &xml) in requests {
             if let Some(reason) = context.orphans.uncertainty_for(name) {
                 bail!("{name}: cannot determine form ownership: {reason}");
             }
@@ -570,17 +610,12 @@ impl Batch<'_> {
                 .with_context(|| failure_context(name))?;
             originals.insert(name, (path, original, evidence, requested, layout));
         }
-        let descriptor_context = DumpRowContext {
-            source_version: self.descriptor_version(context.source_version),
-            ..*context
-        };
-        let descriptors = DescriptorIndex::new(&descriptor_context, rows);
         let source = MetadataSourceWithReader::from_container(
             context.output_dir.to_owned(),
             self.files.take()?,
         )
-        .with_container_descriptors(&descriptors);
-        for (&name, &xml) in &self.requests {
+        .with_container_descriptors(descriptors);
+        for (&name, &xml) in requests {
             let (path, original, stored, requested, layout) =
                 originals.remove(name).context("missing stored Form.xml")?;
             let items = path.with_extension("").join("Items");
@@ -680,6 +715,31 @@ impl Batch<'_> {
         }
         Ok(())
     }
+}
+
+fn with_dialect<T>(
+    context: &DumpRowContext<'_>,
+    texts: &[MetadataTextRow],
+    version: Version,
+    run: impl FnOnce(&DumpRowContext<'_>) -> Result<T>,
+) -> Result<T> {
+    if context.source_version == version {
+        return run(context);
+    }
+    let mode = configuration_compatibility_mode_from_texts(texts, version);
+    let compatibility = form_compatibility_from_texts(texts, version);
+    let fields = context
+        .metadata_field_declarations
+        .clone()
+        .written_as(version)
+        .withholding_register_dimensions(!compatibility.no_main_table_default_picture_marked);
+    run(&DumpRowContext {
+        source_version: version,
+        metadata_field_declarations: &fields,
+        forms_declare_dcs_schema_namespace: forms_declare_dcs_schema_namespace(mode.as_deref()),
+        form_compatibility: compatibility,
+        ..*context
+    })
 }
 
 struct EditLayout {

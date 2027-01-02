@@ -535,6 +535,12 @@ impl ModelPlan {
         }
     }
 
+    pub(super) fn stored_text(&self, id: &str) -> Option<&str> {
+        self.inputs
+            .get(id)
+            .map(|input| input.raw.trim_start_matches('\u{feff}'))
+    }
+
     pub(super) fn has_root(&self) -> bool {
         self.root.is_some()
     }
@@ -1034,6 +1040,28 @@ impl ModelExport {
             #[cfg(test)]
             rows_reusing_headers: Default::default(),
         }
+    }
+
+    /// Only the descriptor decoder depends on this spelling. The
+    /// ownership graph and names are shared by all forms in the batch.
+    pub(super) fn overlay_version(&mut self, version: InfobaseConfigSourceVersion) {
+        if self.plan.version == version.as_str() {
+            return;
+        }
+        let mode = self
+            .plan
+            .root
+            .as_deref()
+            .and_then(|id| self.plan.stored_text(id))
+            .and_then(|text| configuration_modes(text, version)?.own);
+        let [major, minor, patch] =
+            ibcmd_platform_spec::platform::of_xml_dialect(version.as_str()).release();
+        self.context.compat = mode
+            .as_deref()
+            .and_then(Compat::parse)
+            .unwrap_or(Compat(major, minor, patch));
+        self.plan.version = version.as_str().to_owned();
+        self.context.version.clone_from(&self.plan.version);
     }
 
     /// The name index and the decoders' context for one export.

@@ -4486,9 +4486,6 @@ fn prepare_dump_rows(
         .iter()
         .map(|row| row.file_name.clone())
         .collect::<BTreeSet<_>>();
-    let comparing_forms = overlay
-        .as_deref()
-        .is_some_and(form_overlay::Batch::comparing);
     let overlay_inputs = if let Some(batch) = overlay.as_deref() {
         let inputs = audit_for_model(&rows, extract_metadata_xml);
         batch.add_predefined(&inputs.0.rows, &mut rows, &mut file_names_owned)?;
@@ -4566,31 +4563,16 @@ fn prepare_dump_rows(
     let configuration_module_groups =
         configuration_module_groups(&file_names_owned, metadata_texts);
     let active_extension = extension::active();
-    let model_plan = extract_metadata_xml.then(|| {
+    let mut model_plan = extract_metadata_xml.then(|| {
         model_export::ModelPlan::from_rows(
             &rows,
             metadata_texts,
-            overlay.as_deref().map_or(source_version, |batch| {
-                batch.descriptor_version(source_version)
-            }),
+            source_version,
             true,
             std::mem::take(&mut descriptor_inputs),
             (inventory_verified && active_extension.is_none()).then_some(&file_names_owned),
         )
     });
-    // Without a unique configuration root the standalone model would seed
-    // top-level names from descriptors that no container owner claimed.
-    if overlay.is_some()
-        && !comparing_forms
-        && metadata_texts
-            .iter()
-            .filter(|row| is_configuration_metadata_row(row))
-            .take(2)
-            .count()
-            != 1
-    {
-        bail!("cannot determine descriptor ownership without a unique Configuration root");
-    }
     // Detached entries can be a subset. A standalone extension has its own
     // manifest and runs with the extension context active.
     // Overlay selects bodies but has the complete descriptor inventory.
@@ -5178,16 +5160,13 @@ fn prepare_dump_rows(
     }
 
     let mut field_rows = Vec::new();
-    let model_export = if let Some(plan) = model_plan.filter(|_| !comparing_forms) {
-        if overlay.is_some() {
-            Some(model_export::ModelExport::for_overlay(
-                plan,
-                metadata_texts,
-                &form_object_refs,
-                &type_index,
-                active_extension.as_deref(),
-            ))
-        } else if plan.has_descriptors() {
+    let overlay_plan = if overlay.is_some() {
+        model_plan.take()
+    } else {
+        None
+    };
+    let model_export = if let Some(plan) = model_plan {
+        if plan.has_descriptors() {
             let predefined_names = plan.predefined_body_file_names();
             if matches!(source, SourceOrigin::CfUpdate(_))
                 && !predefined_names.is_disjoint(&file_names_owned)
@@ -5339,7 +5318,12 @@ fn prepare_dump_rows(
     };
     if let Some(batch) = overlay {
         // Reuse the complete export indexes, before any filesystem operation.
-        batch.rebuild(&context, &rows)?;
+        batch.rebuild(
+            &context,
+            &rows,
+            metadata_texts,
+            overlay_plan.context("missing overlay plan")?,
+        )?;
         return Ok(None);
     }
     for row in &rows {

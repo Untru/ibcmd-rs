@@ -666,6 +666,46 @@ fn unchanged_xml_skips_writer_admission_even_with_an_older_explicit_target() {
 }
 
 #[test]
+fn mixed_dialects_share_one_preparation() {
+    let dir = common::Scratch::new("overlay-mixed-dialects");
+    let src = dir.join("src");
+    tree(&src, "2.20", "Version8_3_27");
+    add_other(&src);
+    let base = dir.join("base.cf");
+    bootstrap(&src, &base, "8.3.27");
+    let classic = dir.join("classic");
+    let modern = dir.join("modern");
+    export(&base, &classic, "8.3.27");
+    export(&base, &modern, "8.5.1");
+    let out = dir.join("out.cf");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
+        .args(["cf", "overlay"])
+        .arg(&base)
+        .arg(&out)
+        .env("IBCMD_RS_PROFILE_NATIVE_INVENTORY", "1");
+    for (key, file) in [
+        (KEY, classic.join(FORM)),
+        (OTHER, modern.join("CommonForms/Other/Ext/Form.xml")),
+    ] {
+        let original = fs::read_to_string(&file).unwrap();
+        fs::write(&file, original.replace("BeforeTitle", "MultiTitle")).unwrap();
+        command
+            .arg("--form-xml")
+            .arg(format!("{key}={}", file.display()));
+    }
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    success(output);
+    assert_eq!(stderr.matches("cf overlay forms:").count(), 1, "{stderr}");
+    assert!(stderr.contains("changed=2"), "{stderr}");
+    for (key, marker) in [(KEY, "{50,"), (OTHER, "{59,")] {
+        let text = layout(&out, key);
+        assert!(text.starts_with(marker) && text.contains("MultiTitle"));
+    }
+}
+
+#[test]
 fn mixed_roots_under_tuple_68_keep_their_own_layout_for_xml_2_20() {
     let dir = common::Scratch::new("overlay-mixed");
     let src = dir.join("src");
